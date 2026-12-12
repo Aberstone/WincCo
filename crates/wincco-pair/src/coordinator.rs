@@ -581,7 +581,7 @@ impl PairSessionState {
 }
 
 /// 单次 [`PairSession::poll`] 推进后的统计摘要。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PollReport {
     /// 本次拉取并处理的智能体事件数。
     pub events_processed: usize,
@@ -593,6 +593,9 @@ pub struct PollReport {
     pub suppressed_relays: usize,
     /// 本次新发现的并发文件同步冲突数。
     pub new_conflicts: usize,
+    /// 本次同步或删除操作实际更新了 `dev-worktree/` 的相对文件路径列表（已去重），
+    /// 包括通过 `notify` 文件监视器直接落盘同步的文件，供编辑器即时重读已打开缓冲区。
+    pub synced_dev_files: Vec<PathBuf>,
 }
 
 /// 每个伙伴的流式缓冲与防乒乓局部状态。
@@ -1015,6 +1018,22 @@ impl PairSession {
     /// 当会话尚未进入 [`PairSessionState::ReadyForDelivery`]、存在未解决冲突或 Git 交付失败时
     /// 返回 [`PairError`]。
     pub fn deliver_branch(mut self, commit_message: &str) -> Result<DeliveredBranch, PairError> {
+        self.try_deliver_branch(commit_message)
+    }
+
+    /// 借用式交付本地单提交分支：失败时保留活跃会话、沙盒目录与文件监视器，支持修改提交信息重试
+    /// 或调用 [`Self::resume_development`] 继续开发。
+    ///
+    /// 仅当目标分支在主仓库中创建成功并完成沙盒清理时返回 `Ok(DeliveredBranch)`。
+    ///
+    /// # Errors
+    ///
+    /// 当会话尚未进入 [`PairSessionState::ReadyForDelivery`]、存在未解决冲突或 Git 交付失败时
+    /// 返回 [`PairError`]。
+    pub fn try_deliver_branch(
+        &mut self,
+        commit_message: &str,
+    ) -> Result<DeliveredBranch, PairError> {
         self.ensure_state(PairSessionState::ReadyForDelivery)?;
         let conflicts = self.sync_engine.conflicts();
         if !conflicts.is_empty() {
@@ -1022,9 +1041,18 @@ impl PairSession {
                 conflicts.into_iter().map(|c| c.rel_path).collect(),
             ));
         }
-        // Windows 清理沙盒前先释放 `notify` 监视句柄。
+        // Windows 清理沙盒前先释放 `notify` 监视句柄；若交付失败则在返回前重新启动监视器。
+        let had_watcher = self.sync_engine.is_watcher_running();
         self.sync_engine.stop_watcher();
-        self.sandbox.deliver_local_branch(commit_message)
+        match self.sandbox.try_deliver_local_branch(commit_message) {
+            Ok(delivered) => Ok(delivered),
+            Err(err) => {
+                if had_watcher {
+                    let _ = self.sync_engine.start_watcher();
+                }
+                Err(err)
+            }
+        }
     }
 
     /// 取消结对会话，中止双方智能体、释放文件监视器并清理整个三目录沙盒。
@@ -1447,25 +1475,64 @@ impl PairSession {
         report: &mut PollReport,
     ) {
         match outcome {
-            SyncOutcome::Synced { edit_spans, .. } => {
+            SyncOutcome::Synced {
+                written_sites,
+                edit_spans,
+            } => {
                 report.files_synced += 1;
+                let dev_updated = written_sites.contains(&ReplicaSite::Dev);
+                if dev_updated && !report.synced_dev_files.iter().any(|p| p == rel) {
+                    report.synced_dev_files.push(rel.to_path_buf());
+                }
                 self.apply_edit_spans_to_presence(rel, &edit_spans);
-                if let Some(peer) = actor_peer {
-                    let line = edit_spans
+                let inferred_peer = actor_peer.or_else(|| {
+                    edit_spans.iter().find_map(|s| match s.site {
+                        ReplicaSite::AgentA => Some(PairPeer::AgentA),
+                        ReplicaSite::AgentB => Some(PairPeer::AgentB),
+                        ReplicaSite::Dev => None,
+                    })
+                });
+                let edit_line = inferred_peer.and_then(|peer| {
+                    edit_spans
                         .iter()
                         .find(|s| s.site == peer.replica_site())
-                        .map(|s| s.active_lines.0);
+                        .map(|s| s.active_lines.0)
+                });
+                if let Some(peer) = inferred_peer {
                     self.dual_track.upsert_edit(
                         peer,
                         format!("已同步 {}", display_rel_path(rel)),
                         rel.to_path_buf(),
-                        line,
+                        edit_line,
                         true,
                     );
                 }
+                // 由文件监视器直接捕获并写回 `dev-worktree/` 的改动（无前置 `FileWritten` 事件），
+                // 补充写入一条 `CodeEdit` 时间线记录以便界面展示与跳转。
+                if actor_peer.is_none() && dev_updated {
+                    self.consecutive_relays_without_edit = 0;
+                    let actor = inferred_peer.map_or(TimelineActor::System, TimelineActor::Peer);
+                    let jump = JumpLocation {
+                        rel_path: rel.to_path_buf(),
+                        line: edit_line.unwrap_or(1).max(1),
+                    };
+                    self.push_timeline(
+                        TrackKind::Edit,
+                        actor,
+                        TimelineEventKind::CodeEdit {
+                            rel_path: rel.to_path_buf(),
+                        },
+                        format!("同步更新 `{}`", display_rel_path(rel)),
+                        Some(jump),
+                    );
+                }
             }
-            SyncOutcome::Deleted { .. } => {
+            SyncOutcome::Deleted { deleted_sites } => {
                 report.files_synced += 1;
+                let dev_deleted = deleted_sites.contains(&ReplicaSite::Dev);
+                if dev_deleted && !report.synced_dev_files.iter().any(|p| p == rel) {
+                    report.synced_dev_files.push(rel.to_path_buf());
+                }
                 if let Some(peer) = actor_peer {
                     self.dual_track.upsert_edit(
                         peer,
@@ -1473,6 +1540,17 @@ impl PairSession {
                         rel.to_path_buf(),
                         None,
                         true,
+                    );
+                } else if dev_deleted {
+                    self.consecutive_relays_without_edit = 0;
+                    self.push_timeline(
+                        TrackKind::Edit,
+                        TimelineActor::System,
+                        TimelineEventKind::CodeEdit {
+                            rel_path: rel.to_path_buf(),
+                        },
+                        format!("同步删除 `{}`", display_rel_path(rel)),
+                        None,
                     );
                 }
             }

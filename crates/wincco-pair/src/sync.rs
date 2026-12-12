@@ -336,6 +336,12 @@ impl SyncEngine {
         self.watcher = None;
     }
 
+    /// 返回当前是否正在运行实时文件系统监视器。
+    #[must_use]
+    pub const fn is_watcher_running(&self) -> bool {
+        self.watcher.is_some()
+    }
+
     /// 排空当前已到达的实时监视器事件并立即执行三向同步，返回每个已处理路径的结果。
     ///
     /// # Errors

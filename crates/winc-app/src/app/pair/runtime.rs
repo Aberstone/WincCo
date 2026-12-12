@@ -403,9 +403,13 @@ fn run_worker(
                     }
                 }
                 PairCommand::DeliverBranch { commit_message } => {
-                    if let Some(active) = running.take() {
-                        match active.session.deliver_branch(&commit_message) {
+                    let outcome = running
+                        .as_mut()
+                        .map(|active| active.session.try_deliver_branch(&commit_message));
+                    if let Some(result) = outcome {
+                        match result {
                             Ok(delivered) => {
+                                let _ = running.take();
                                 emit_ui(
                                     &ui_tx,
                                     &proxy,
@@ -613,7 +617,13 @@ fn poll_active_session(
     };
 
     let dev_root = active.session.sandbox().dev_worktree();
-    let mut dev_paths_changed = Vec::new();
+    let mut dev_paths_changed: Vec<PathBuf> = Vec::new();
+    for rel in &report.synced_dev_files {
+        let abs = dev_root.join(rel);
+        if !dev_paths_changed.contains(&abs) {
+            dev_paths_changed.push(abs);
+        }
+    }
     for entry in &active.session.timeline()[prev_timeline..] {
         if let wincco_pair::TimelineEventKind::CodeEdit { ref rel_path } = entry.kind {
             let abs = dev_root.join(rel_path);

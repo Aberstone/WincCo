@@ -1214,3 +1214,116 @@ fn default_storage_root_uses_sibling_pair_directory() {
 
     sandbox.cleanup().unwrap();
 }
+
+#[test]
+fn failed_try_deliver_branch_preserves_session_for_resume_and_retry() {
+    let tmp = TempDirGuard::new("retry-deliver");
+    let repo = tmp.path().join("repo");
+    let storage = tmp.path().join("sandboxes");
+    init_temp_repo(&repo, &[("src/main.rs", b"fn main() {}\n")]);
+
+    let sandbox =
+        PairSandbox::create(&repo, None, "feature/retry-deliver", Some(&storage)).unwrap();
+    let (agent_a, handle_a) = MockPairAgent::new();
+    let (agent_b, _handle_b) = MockPairAgent::new();
+    let mut session = PairSession::start(
+        sandbox,
+        Box::new(agent_a),
+        Box::new(agent_b),
+        PairSessionConfig::new("验证交付失败后保留会话"),
+    )
+    .unwrap();
+    session.sync_engine_mut().start_watcher().unwrap();
+    assert!(session.sync_engine().is_watcher_running());
+
+    // 尚未改动任何文件时完成验证并尝试交付：应返回 `EmptyDelivery`，且会话、沙盒与监视器完好保留。
+    let preview = session.request_finish(None).unwrap();
+    assert!(preview.changed_files.is_empty());
+    let err = session.try_deliver_branch("feat: should fail empty");
+    assert!(matches!(err, Err(PairError::EmptyDelivery)));
+    assert_eq!(session.state(), PairSessionState::ReadyForDelivery);
+    assert!(session.sandbox().dev_worktree().is_dir());
+    assert!(session.sync_engine().is_watcher_running());
+
+    // 恢复开发、补充修改后再次完成并成功交付本地分支。
+    session
+        .resume_development(Some("补充实现后再交付"))
+        .unwrap();
+    assert_eq!(session.state(), PairSessionState::Active);
+
+    fs::write(
+        session.sandbox().agent_a_dir().join("src/main.rs"),
+        "fn main() { println!(\"retried\"); }\n",
+    )
+    .unwrap();
+    handle_a.push_event(PairAgentEvent::FileWritten(PathBuf::from("src/main.rs")));
+    let rep = session.poll().unwrap();
+    assert!(rep.synced_dev_files.contains(&PathBuf::from("src/main.rs")));
+
+    let preview2 = session.request_finish(None).unwrap();
+    assert_eq!(preview2.changed_files.len(), 1);
+
+    let delivered = session
+        .try_deliver_branch("feat: delivered after retry")
+        .unwrap();
+    assert_eq!(delivered.target_branch, "feature/retry-deliver");
+    assert!(!session.sandbox().storage_dir().exists());
+
+    let branch_oid = run_git(&repo, &["rev-parse", "refs/heads/feature/retry-deliver"]);
+    assert_eq!(branch_oid.trim(), delivered.commit_oid);
+}
+
+#[test]
+fn watcher_synced_disk_edit_populates_poll_report_synced_dev_files() {
+    let tmp = TempDirGuard::new("watcher-poll-report");
+    let repo = tmp.path().join("repo");
+    let storage = tmp.path().join("sandboxes");
+    init_temp_repo(&repo, &[("src/lib.rs", b"pub fn v() -> i32 { 1 }\n")]);
+
+    let sandbox =
+        PairSandbox::create(&repo, None, "feature/watcher-reload", Some(&storage)).unwrap();
+    let (agent_a, _handle_a) = MockPairAgent::new();
+    let (agent_b, _handle_b) = MockPairAgent::new();
+    let mut session = PairSession::start(
+        sandbox,
+        Box::new(agent_a),
+        Box::new(agent_b),
+        PairSessionConfig::new("验证监视器直接同步文件上报 PollReport"),
+    )
+    .unwrap();
+    session.sync_engine_mut().start_watcher().unwrap();
+
+    // 直接通过磁盘写入 `agent-a/src/lib.rs`（不发送 `PairAgentEvent::FileWritten`），模拟 shell/formatter 改动。
+    let updated = "pub fn v() -> i32 { 42 }\n";
+    fs::write(session.sandbox().agent_a_dir().join("src/lib.rs"), updated).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut reported_synced = false;
+    while Instant::now() < deadline {
+        let rep = session.poll().unwrap();
+        if rep
+            .synced_dev_files
+            .iter()
+            .any(|p| p == Path::new("src/lib.rs"))
+        {
+            reported_synced = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+
+    assert!(
+        reported_synced,
+        "PollReport::synced_dev_files 应包含经 notify 监视器同步到 dev-worktree 的文件"
+    );
+    assert_eq!(
+        fs::read_to_string(session.sandbox().dev_worktree().join("src/lib.rs")).unwrap(),
+        updated
+    );
+    assert!(session.timeline().iter().any(|e| matches!(
+        &e.kind,
+        TimelineEventKind::CodeEdit { rel_path } if rel_path == Path::new("src/lib.rs")
+    )));
+
+    session.cancel().unwrap();
+}
