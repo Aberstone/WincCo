@@ -1026,6 +1026,8 @@ impl App {
                 self.run_file_saved(id);
                 self.exclude_file_saved(id);
                 self.config_file_saved(id);
+                let saved_path = self.editor.document(id).and_then(|d| d.path.clone());
+                self.pair_file_saved(saved_path.as_deref());
                 if saved_as {
                     if let Some((other, _)) = other {
                         self.close_documents(&[other]);

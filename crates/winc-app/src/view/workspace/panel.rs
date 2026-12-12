@@ -98,6 +98,9 @@ pub(super) fn draw_view_tabs(app: &App, frame: &mut Frame<'_>) {
         match view {
             SidebarView::Files => icons::files(frame, center(rect), scale, color, clip),
             SidebarView::Search => icons::search(frame, center(rect), scale, color, clip),
+            SidebarView::Pair => {
+                super::pair::draw_pair_tab_icon(frame, center(rect), scale, color, clip)
+            }
             SidebarView::Commit => icons::git(frame, center(rect), scale, color, clip),
         }
         if view == SidebarView::Commit && share >= 1.0 && app.commit_count_text().is_some() {

@@ -359,6 +359,7 @@ impl App {
             match view {
                 SidebarView::Files => self.show_files(),
                 SidebarView::Search => self.show_global_search(false, None),
+                SidebarView::Pair => self.show_pair(),
                 SidebarView::Commit => self.show_commit(),
             }
 

@@ -16,6 +16,7 @@ use crate::theme::*;
 
 mod dialog;
 mod overlays;
+pub(crate) mod pair;
 mod settings;
 #[cfg(test)]
 mod tests;

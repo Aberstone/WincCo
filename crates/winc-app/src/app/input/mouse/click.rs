@@ -80,6 +80,12 @@ impl App {
         self.end_pane_hold_of(button);
         let pressed_tab = self.pointer.pressed_tab.take();
         let (x, y) = self.pointer.mouse;
+        if self.pair_handle_click(x, y, button) {
+            return;
+        }
+        if self.layout.text.contains(x, y) {
+            self.pair_detach_follow();
+        }
         // 就地重命名期间的按下先确认重命名；等待应答时语言提示卡片上的按下不起作用：快速修复的
         // 编辑会被拒绝。
         if self.lsp_renaming() {

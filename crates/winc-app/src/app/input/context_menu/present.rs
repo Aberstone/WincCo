@@ -445,6 +445,10 @@ impl App {
                     menu.extend(lsp);
                     menu.extend(self.lsp_editor_commands(*id));
                 }
+                if self.pair_active() && !doc.selection.is_empty() {
+                    menu.push(MenuEntry::Separator);
+                    menu.push(MenuEntry::Item(MenuCommand::PairSendSelection, true));
+                }
                 // 三栏审阅：右键在哪一栏就只给那一栏的「逐行追溯」，与并排差异同一个入口。
                 if let Some(part) = self
                     .git

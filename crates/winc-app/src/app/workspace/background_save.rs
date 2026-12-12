@@ -128,6 +128,7 @@ impl App {
                 self.run_file_saved(id);
                 self.exclude_file_saved(id);
                 self.config_file_saved(id);
+                self.pair_file_saved(path.as_deref());
                 if let Some(path) = &path
                     && self
                         .editor

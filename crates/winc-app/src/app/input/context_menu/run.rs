@@ -902,6 +902,7 @@ impl App {
             MenuCommand::RemoveBookmark => self.set_bookmark(false),
             MenuCommand::ListBookmarks => self.list_bookmarks(),
             MenuCommand::CopyReference => self.copy_reference(false),
+            MenuCommand::PairSendSelection => self.pair_send_selection(),
             _ => {}
         }
     }

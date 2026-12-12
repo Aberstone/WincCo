@@ -153,6 +153,7 @@ impl App {
         self.overlays.alert.is_some()
             || self.popup().is_some()
             || self.overlays.form_dialog.is_some()
+            || self.pair_modal_open()
             || self.settings.open
             || (self.overlays.picker.open && self.layout.picker.contains(x, y))
     }
@@ -174,6 +175,19 @@ impl App {
             return;
         }
         self.dismiss_hover_card();
+        let pair_dy = match delta {
+            MouseScrollDelta::LineDelta(_, lines) => -lines * 42.0,
+            MouseScrollDelta::PixelDelta(p) => {
+                let scale = (self.frame.renderer.as_ref()).map_or(1.0, |renderer| renderer.scale());
+                -(p.y as f32) / scale
+            }
+        };
+        if self.pair_handle_wheel(x, y, pair_dy) {
+            return;
+        }
+        if self.layout.editor.contains(x, y) {
+            self.pair_detach_follow();
+        }
         // 在文件中查找的对话框（或辅助栏的「搜索」）在鼠标下、上面没有盖着别的东西时才交给它：
         // 设置、对话框、提示框、菜单和命令面板都在它上面。
         let search =

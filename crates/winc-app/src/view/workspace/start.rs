@@ -731,15 +731,16 @@ fn draw_switch(
         SETTINGS_SWITCH_H,
     );
     let setting = match module {
-        Module::Git => Setting::GitModule,
-        Module::Terminal => Setting::TerminalModule,
-        Module::Remote => Setting::RemoteModule,
-        Module::Lsp => Setting::LspModule,
+        Module::Git => Some(Setting::GitModule),
+        Module::Terminal => Some(Setting::TerminalModule),
+        Module::Remote => Some(Setting::RemoteModule),
+        Module::Lsp => Some(Setting::LspModule),
+        Module::Pair => None,
     };
     // 开启程度：0 为关闭，1 为开启，切换途中从原状态过渡到新状态。
     let end = if on { 1.0 } else { 0.0 };
     let t = match app.settings.switch_slide {
-        Some((sliding, clock)) if sliding == setting => clock.between(1.0 - end, end),
+        Some((sliding, clock)) if Some(sliding) == setting => clock.between(1.0 - end, end),
         _ => end,
     };
     crate::view::controls::switch(frame, &app.palette, track, t, clip);

@@ -259,6 +259,7 @@ impl App {
         let focus = match self.panels.sidebar.view {
             SidebarView::Files => Focus::Tree,
             SidebarView::Search => Focus::GlobalQuery,
+            SidebarView::Pair => Focus::Pair,
             SidebarView::Commit => self.commit_view_focus(),
         };
         self.set_focus(focus);
@@ -889,12 +890,17 @@ impl App {
             }
             StartAction::Module(module) => {
                 use crate::keymap::Module;
-                self.settings_toggle(match module {
-                    Module::Git => Setting::GitModule,
-                    Module::Terminal => Setting::TerminalModule,
-                    Module::Remote => Setting::RemoteModule,
-                    Module::Lsp => Setting::LspModule,
-                });
+                match module {
+                    Module::Git => self.settings_toggle(Setting::GitModule),
+                    Module::Terminal => self.settings_toggle(Setting::TerminalModule),
+                    Module::Remote => self.settings_toggle(Setting::RemoteModule),
+                    Module::Lsp => self.settings_toggle(Setting::LspModule),
+                    Module::Pair => {
+                        self.config.module_pair = Some(!self.pair_enabled());
+                        self.relayout();
+                        self.request_redraw();
+                    }
+                }
             }
             StartAction::Recent(index) => {
                 let Some(folder) = self.state.recent.get(index).cloned() else {

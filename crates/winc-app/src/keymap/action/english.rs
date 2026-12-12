@@ -360,6 +360,12 @@ impl Action {
             ShowPreviewOnly => "Show Preview Only",
             ToggleReadOnly => "Toggle Read-Only",
             ToggleReadOnlyAll => "Toggle Read-Only for All Files",
+            ShowPair => "Pair: Show Pair Programming",
+            CreatePair => "Pair: Create Pair Session",
+            PairSendSelection => "Pair: Send Selection to Pair Agents",
+            PairFinish => "Pair: Finish Development",
+            PairFollowA => "Pair: Follow Agent A",
+            PairFollowB => "Pair: Follow Agent B",
         }
     }
 

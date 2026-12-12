@@ -126,6 +126,7 @@ pub(super) const SECTIONS: &[(&str, &[Field])] = &[
     ("format", FORMAT),
     ("files", FILES),
     ("lsp", LSP),
+    ("pair", PAIR),
 ];
 
 /// 顶层的单值设置，写在各节之后。
@@ -656,6 +657,9 @@ const TERMINAL: &[Field] = &[
         },
     },
 ];
+
+/// `pair` 一节：双智能体结对编程模块开关。
+const PAIR: &[Field] = &[bool_field!("enabled", module_pair)];
 
 /// `git` 一节。
 const GIT: &[Field] = &[

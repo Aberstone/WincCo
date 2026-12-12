@@ -34,6 +34,7 @@ mod fields;
 mod find_bar;
 mod git;
 mod overlays;
+pub(crate) mod pair;
 mod popover;
 mod popup_menu;
 pub(crate) mod preview;
@@ -151,6 +152,7 @@ pub fn draw(app: &mut App, frame: &mut Frame<'_>) {
     // 上一帧没有绘制或内容已改变的语言提示卡片回到顶部，其中的选区清除。
     app.lsp_tips_settle();
     app.hits.clear();
+    app.pair.clear_hits();
     frame.base(&base(app));
     let layout = app.layout;
     app.panels.tree.overflow = tree_overflow(app, frame);
@@ -260,6 +262,12 @@ pub fn draw(app: &mut App, frame: &mut Frame<'_>) {
             let rect = app.layout.picker;
             draw_moving_card(app, frame, Card::Picker, rect, draw_picker);
         }
+        draw_modal(app, frame);
+        return;
+    }
+
+    if app.pair_modal_open() {
+        pair::draw_pair_modals(app, frame);
         draw_modal(app, frame);
         return;
     }
