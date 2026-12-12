@@ -1,0 +1,23 @@
+[package]
+name = "wincco-pair"
+description = "双智能体实时结对编程：单工作树三目录沙盒、纯 Rust 序列 CRDT 三向文件同步、双轨时间线与 Steering 协调器。"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+winc-core.workspace = true
+winc-config.workspace = true
+ropey.workspace = true
+ignore.workspace = true
+notify.workspace = true
+
+# Windows 上子进程隐藏控制台窗口所需的 `CREATE_NO_WINDOW` 常量（无需 `unsafe`）。
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_Threading"] }
+
+[lints]
+workspace = true

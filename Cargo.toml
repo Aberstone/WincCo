@@ -29,6 +29,7 @@ winc-typeset = { path = "crates/winc-typeset" }
 winc-vim = { path = "crates/winc-vim" }
 winc-watch = { path = "crates/winc-watch" }
 wincco-agent = { path = "crates/wincco-agent" }
+wincco-pair = { path = "crates/wincco-pair" }
 
 # CPUI 的渲染层：文字整形、字形光栅化和 CPU 合成。
 cpui-render = "0.2.1"

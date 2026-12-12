@@ -1,0 +1,1216 @@
+//! `wincco-pair` 单元测试与端到端集成测试套件。
+//!
+//! 覆盖：
+//! 1. 单工作树三目录沙盒隔离、忽略目录排除、主仓库分支与未提交改动保护；
+//! 2. 纯 Rust RGA 序列 CRDT 任意乱序排列收敛与合并坐标系行号映射；
+//! 3. `SearchBox.tsx` 三方并发编辑收敛、Windows `\r\n` 换行保留与零回声循环；
+//! 4. 新建文件、删除传播、二进制跳过与 `notify` 实时监视器同步；
+//! 5. 整文件并发覆写冲突保留双方原文与手动裁决收敛；
+//! 6. 平等结对伙伴交互协议、防乒乓循环保护与实时 `PeerPresence` 更新；
+//! 7. 完整模拟 `SearchBox` `a` vs `ab` 异步高亮竞态结对会话、验证、恢复开发与本地单提交分支交付。
+
+use std::collections::VecDeque;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use wincco_pair::{
+    ChangedFileKind, CrdtDoc, CrdtOp, JumpLocation, OpId, PairAgent, PairAgentEvent, PairError,
+    PairPeer, PairSandbox, PairSession, PairSessionConfig, PairSessionState, PeerActivityKind,
+    PeerIntentKind, RelayPolicy, ReplicaSite, SelectionContext, SyncEngine, SyncOutcome,
+    TargetPeer, TimelineEventKind, build_initial_framing_prompt, diff_to_ops, extract_peer_intents,
+};
+
+static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// 临时测试根目录句柄，离开作用域时尽量自动清理。
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        let millis = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "wincco-pair-test-{prefix}-{millis}-{}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("创建临时测试目录失败");
+        Self { path: dir }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// 清理父进程继承的 `GIT_*` 变量并执行 `git`，返回标准输出字符串。
+fn run_git(cwd: &Path, args: &[&str]) -> String {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(cwd).args(args);
+    for var in [
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CONFIG",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_GRAFT_FILE",
+        "GIT_INDEX_FILE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_PREFIX",
+        "GIT_SHALLOW_FILE",
+        "GIT_COMMON_DIR",
+    ] {
+        cmd.env_remove(var);
+    }
+    let output = cmd.output().expect("执行 git 失败");
+    assert!(
+        output.status.success(),
+        "git {:?} 失败：stdout={}, stderr={}",
+        args,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+/// 在 `dir` 中初始化一个位于 `main` 分支的临时 Git 测试仓库并写入初始文件。
+fn init_temp_repo(dir: &Path, files: &[(&str, &[u8])]) -> String {
+    fs::create_dir_all(dir).expect("创建仓库目录失败");
+    run_git(dir, &["init", "-b", "main"]);
+    run_git(dir, &["config", "user.name", "WincCo Test"]);
+    run_git(dir, &["config", "user.email", "test@wincco.local"]);
+    run_git(dir, &["config", "core.autocrlf", "false"]);
+
+    for (rel, content) in files {
+        let abs = dir.join(rel);
+        if let Some(parent) = abs.parent() {
+            fs::create_dir_all(parent).expect("创建父目录失败");
+        }
+        fs::write(&abs, content).expect("写入初始文件失败");
+    }
+
+    run_git(dir, &["add", "-A"]);
+    run_git(dir, &["commit", "-m", "chore: initial commit"]);
+    run_git(dir, &["rev-parse", "HEAD"])
+}
+
+/// 测试用可脚本化模拟智能体，记录收到的 `prompt`、`steer` 与 `cancel` 调用。
+#[derive(Debug, Default)]
+struct MockAgentState {
+    prompts: Vec<String>,
+    steers: Vec<(String, bool)>,
+    cancelled: usize,
+    turn_active: bool,
+    events: VecDeque<PairAgentEvent>,
+}
+
+#[derive(Clone, Default)]
+struct MockAgentHandle(Arc<Mutex<MockAgentState>>);
+
+impl MockAgentHandle {
+    fn push_event(&self, event: PairAgentEvent) {
+        self.0.lock().unwrap().events.push_back(event);
+    }
+
+    fn set_turn_active(&self, active: bool) {
+        self.0.lock().unwrap().turn_active = active;
+    }
+
+    fn prompts(&self) -> Vec<String> {
+        self.0.lock().unwrap().prompts.clone()
+    }
+
+    fn steers(&self) -> Vec<(String, bool)> {
+        self.0.lock().unwrap().steers.clone()
+    }
+
+    fn cancelled_count(&self) -> usize {
+        self.0.lock().unwrap().cancelled
+    }
+}
+
+struct MockPairAgent {
+    state: MockAgentHandle,
+}
+
+impl MockPairAgent {
+    fn new() -> (Self, MockAgentHandle) {
+        let handle = MockAgentHandle::default();
+        (
+            Self {
+                state: handle.clone(),
+            },
+            handle,
+        )
+    }
+}
+
+impl PairAgent for MockPairAgent {
+    fn prompt(&mut self, text: &str) -> Result<(), PairError> {
+        let mut guard = self.state.0.lock().unwrap();
+        guard.prompts.push(text.to_owned());
+        guard.turn_active = true;
+        Ok(())
+    }
+
+    fn steer(&mut self, text: &str, interrupt: bool) -> Result<(), PairError> {
+        let mut guard = self.state.0.lock().unwrap();
+        guard.steers.push((text.to_owned(), interrupt));
+        Ok(())
+    }
+
+    fn cancel(&mut self) -> Result<(), PairError> {
+        let mut guard = self.state.0.lock().unwrap();
+        guard.cancelled += 1;
+        guard.turn_active = false;
+        Ok(())
+    }
+
+    fn try_recv(&mut self) -> Option<PairAgentEvent> {
+        self.state.0.lock().unwrap().events.pop_front()
+    }
+
+    fn is_turn_active(&self) -> bool {
+        self.state.0.lock().unwrap().turn_active
+    }
+}
+
+#[test]
+fn sandbox_creates_single_worktree_and_isolates_repo_and_ignored_dirs() {
+    let tmp = TempDirGuard::new("sandbox");
+    let repo = tmp.path().join("repo");
+    let storage = tmp.path().join("storage");
+
+    let base_oid = init_temp_repo(
+        &repo,
+        &[
+            (".gitignore", b"*.log\nsecret_cache/\n"),
+            (".cargo/config.toml", b"[build]\njobs = 4\n"),
+            ("src/SearchBox.tsx", b"export function search() {}\n"),
+        ],
+    );
+
+    // 在主仓库制造未提交改动和被忽略目录，验证沙盒不会污染或复制它们。
+    fs::write(repo.join("dirty-local.txt"), b"keep me untouched").unwrap();
+    fs::write(
+        repo.join("src/SearchBox.tsx"),
+        b"export function search() { /* local dirty edit */ }\n",
+    )
+    .unwrap();
+    fs::create_dir_all(repo.join("target/debug")).unwrap();
+    fs::write(repo.join("target/debug/out.bin"), b"binary").unwrap();
+    fs::create_dir_all(repo.join("node_modules/pkg")).unwrap();
+    fs::write(
+        repo.join("node_modules/pkg/index.js"),
+        b"module.exports = 1;",
+    )
+    .unwrap();
+    fs::create_dir_all(repo.join(".venv/bin")).unwrap();
+    fs::write(repo.join(".venv/bin/python"), b"py").unwrap();
+    fs::write(repo.join("debug.log"), b"ignored log").unwrap();
+
+    // 非法分支名与已存在分支名必须被拒绝。
+    assert!(matches!(
+        PairSandbox::create(&repo, None, "main", Some(&storage)),
+        Err(PairError::BranchAlreadyExists(_))
+    ));
+    assert!(matches!(
+        PairSandbox::create(&repo, None, "bad..branch", Some(&storage)),
+        Err(PairError::InvalidBranchName(_))
+    ));
+
+    let sandbox =
+        PairSandbox::create(&repo, None, "feature/sandbox-check", Some(&storage)).unwrap();
+    assert_eq!(sandbox.base_oid(), base_oid);
+
+    // 在 dev-worktree 中放入构建产物和被忽略目录，再二次验证初始副本规则。
+    assert!(sandbox.dev_worktree().join(".git").exists());
+    assert!(!sandbox.agent_a_dir().join(".git").exists());
+    assert!(!sandbox.agent_b_dir().join(".git").exists());
+
+    // 非忽略点文件（`.cargo/config.toml`）必须完整保留在两个纯副本中。
+    assert_eq!(
+        fs::read_to_string(sandbox.agent_a_dir().join(".cargo/config.toml")).unwrap(),
+        "[build]\njobs = 4\n"
+    );
+    assert_eq!(
+        fs::read_to_string(sandbox.agent_b_dir().join(".cargo/config.toml")).unwrap(),
+        "[build]\njobs = 4\n"
+    );
+
+    // 排除目录与忽略文件绝不出现在纯副本中。
+    for dir in [sandbox.agent_a_dir(), sandbox.agent_b_dir()] {
+        assert!(!dir.join("target").exists());
+        assert!(!dir.join("node_modules").exists());
+        assert!(!dir.join(".venv").exists());
+        assert!(!dir.join("debug.log").exists());
+        assert!(!dir.join("dirty-local.txt").exists());
+        // 副本来自基线提交 `base_oid`，不含主仓库工作区未提交修改。
+        assert_eq!(
+            fs::read_to_string(dir.join("src/SearchBox.tsx")).unwrap(),
+            "export function search() {}\n"
+        );
+    }
+
+    // 主仓库仍然停留在 `main` 分支，未提交文件原封不动。
+    assert_eq!(run_git(&repo, &["branch", "--show-current"]), "main");
+    assert_eq!(
+        fs::read_to_string(repo.join("dirty-local.txt")).unwrap(),
+        "keep me untouched"
+    );
+    assert!(
+        fs::read_to_string(repo.join("src/SearchBox.tsx"))
+            .unwrap()
+            .contains("local dirty edit")
+    );
+
+    // 主仓库仅多出唯一一个 worktree（`dev-worktree/`）。
+    let wt_list = run_git(&repo, &["worktree", "list", "--porcelain"]);
+    let wt_count = wt_list
+        .lines()
+        .filter(|line| line.starts_with("worktree "))
+        .count();
+    assert_eq!(wt_count, 2, "只能创建 1 个附加工作树，实际：\n{wt_list}");
+
+    let storage_dir = sandbox.storage_dir().to_path_buf();
+    sandbox.cleanup().unwrap();
+    assert!(!storage_dir.exists());
+
+    let wt_after = run_git(&repo, &["worktree", "list", "--porcelain"]);
+    let wt_after_count = wt_after
+        .lines()
+        .filter(|line| line.starts_with("worktree "))
+        .count();
+    assert_eq!(wt_after_count, 1);
+}
+
+#[test]
+fn crdt_converges_under_arbitrary_out_of_order_permutations() {
+    let mut base = CrdtDoc::from_text("ab", ReplicaSite::Dev);
+    let ids = base.visible_ids();
+    assert_eq!(ids.len(), 2);
+
+    // 构造多站点并发插入（含同位置并发插入、链式插入与删除）。
+    let id_a1 = OpId {
+        clock: 10,
+        site: ReplicaSite::AgentA,
+    };
+    let id_a2 = OpId {
+        clock: 11,
+        site: ReplicaSite::AgentA,
+    };
+    let id_b1 = OpId {
+        clock: 10,
+        site: ReplicaSite::AgentB,
+    };
+    let id_b2 = OpId {
+        clock: 12,
+        site: ReplicaSite::AgentB,
+    };
+    let id_d1 = OpId {
+        clock: 10,
+        site: ReplicaSite::Dev,
+    };
+
+    let ops = vec![
+        CrdtOp::Insert {
+            id: id_a1,
+            origin_left: Some(ids[0]),
+            ch: 'X',
+        },
+        CrdtOp::Insert {
+            id: id_a2,
+            origin_left: Some(id_a1),
+            ch: 'Y',
+        },
+        CrdtOp::Insert {
+            id: id_b1,
+            origin_left: Some(ids[0]),
+            ch: '1',
+        },
+        CrdtOp::Insert {
+            id: id_b2,
+            origin_left: Some(id_b1),
+            ch: '2',
+        },
+        CrdtOp::Insert {
+            id: id_d1,
+            origin_left: None,
+            ch: '>',
+        },
+        CrdtOp::Delete { target: ids[1] },
+        CrdtOp::Delete { target: id_a2 },
+    ];
+
+    // 准备多种极端排列：正序、完全逆序（删除早于插入、子插入早于父插入）、奇偶交错、旋转、含重复投递。
+    let mut reversed = ops.clone();
+    reversed.reverse();
+
+    let interleaved = vec![
+        ops[6], ops[1], ops[3], ops[5], ops[2], ops[0], ops[4], ops[0], ops[6],
+    ];
+    let mut rotated = ops.clone();
+    rotated.rotate_left(3);
+
+    let shuffled = vec![ops[3], ops[5], ops[4], ops[1], ops[6], ops[2], ops[0]];
+
+    let permutations = [ops.clone(), reversed, interleaved, rotated, shuffled];
+    let mut expected: Option<String> = None;
+
+    for perm in permutations {
+        let mut doc = base.clone();
+        doc.apply_batch(perm);
+        assert_eq!(doc.pending_count(), 0, "所有依赖满足后不应残留挂起操作");
+        let text = doc.to_text();
+        if let Some(ref exp) = expected {
+            assert_eq!(&text, exp, "不同操作排列必须收敛到完全一致的字符串");
+        } else {
+            expected = Some(text);
+        }
+    }
+
+    // 验证合并结果包含预期并发文本且已移除墓碑字符。
+    let final_text = expected.unwrap();
+    assert!(final_text.starts_with(">a"));
+    assert!(final_text.contains("12"));
+    assert!(final_text.contains('X'));
+    assert!(!final_text.contains('Y'));
+    assert!(!final_text.contains('b'));
+
+    // 确认 `base` 本地编辑 API 正常工作。
+    let _ = base.local_insert_str(ReplicaSite::AgentA, 1, "++");
+    assert_eq!(base.to_text(), "a++b");
+    let _ = base.local_delete(0);
+    assert_eq!(base.to_text(), "++b");
+}
+
+#[test]
+fn crdt_merged_span_shifts_accurately_under_concurrent_top_insert() {
+    let base_text = "line1\nline2\nline3\nline4\nline5\nline6\n";
+    let mut doc = CrdtDoc::from_text(base_text, ReplicaSite::Dev);
+    let base_ids = doc.visible_ids();
+    let mut clock = doc.clock();
+
+    // Dev 在文件最上方插入 3 行，同时 AgentA 修改原来的第 5 行（合并后应落到第 8 行）。
+    let dev_new = "top1\ntop2\ntop3\nline1\nline2\nline3\nline4\nline5\nline6\n";
+    let a_new = "line1\nline2\nline3\nline4\nline5_updated\nline6\n";
+
+    let ops_dev = diff_to_ops(base_text, &base_ids, dev_new, ReplicaSite::Dev, &mut clock);
+    let ops_a = diff_to_ops(base_text, &base_ids, a_new, ReplicaSite::AgentA, &mut clock);
+
+    doc.apply_batch(ops_dev);
+    doc.apply_batch(ops_a.iter().copied());
+
+    let merged = doc.to_text();
+    assert!(merged.contains("top1\ntop2\ntop3\n"));
+    assert!(merged.contains("line5_updated\n"));
+
+    let (caret, active_lines) = doc.merged_span_for_ops(&ops_a).unwrap();
+    // 原第 5 行在上方插入 3 行后，合并坐标系中应精确落在第 8 行。
+    assert_eq!(active_lines, (8, 8));
+    assert_eq!(caret.0, 8);
+    assert!(caret.1 > 6);
+}
+
+#[test]
+fn concurrent_three_way_sync_searchbox_crlf_zero_echo() {
+    let tmp = TempDirGuard::new("sync-crlf");
+    let repo = tmp.path().join("repo");
+    let storage = tmp.path().join("storage");
+
+    let initial_searchbox = concat!(
+        "export interface SearchBoxProps {\r\n",
+        "  placeholder: string;\r\n",
+        "}\r\n",
+        "\r\n",
+        "export function search(query: string): string[] {\r\n",
+        "  return [query];\r\n",
+        "}\r\n",
+        "\r\n",
+        "export function render(items: string[]): string {\r\n",
+        "  return items.join(\",\");\r\n",
+        "}\r\n",
+    );
+
+    init_temp_repo(
+        &repo,
+        &[("src/SearchBox.tsx", initial_searchbox.as_bytes())],
+    );
+    let sandbox = PairSandbox::create(&repo, None, "feature/crdt-sync", Some(&storage)).unwrap();
+    let mut engine = SyncEngine::new(&sandbox).unwrap();
+
+    // 三方同时在各自目录修改互不重叠的区域：
+    // 1. Dev 修改 `SearchBoxProps`（新增 `debounceMs` 字段）；
+    // 2. AgentA 修改 `search()`（加入版本追踪）；
+    // 3. AgentB 修改 `render()`（加入高亮渲染）。
+    let dev_edit = initial_searchbox.replace(
+        "  placeholder: string;\r\n",
+        "  placeholder: string;\r\n  debounceMs?: number;\r\n",
+    );
+    let agent_a_edit = initial_searchbox.replace(
+        "  return [query];\r\n",
+        "  const version = nextVersion();\r\n  return [query, String(version)];\r\n",
+    );
+    let agent_b_edit = initial_searchbox.replace(
+        "  return items.join(\",\");\r\n",
+        "  return items.map((item) => `<mark>${item}</mark>`).join(\",\");\r\n",
+    );
+
+    fs::write(sandbox.dev_worktree().join("src/SearchBox.tsx"), &dev_edit).unwrap();
+    fs::write(
+        sandbox.agent_a_dir().join("src/SearchBox.tsx"),
+        &agent_a_edit,
+    )
+    .unwrap();
+    fs::write(
+        sandbox.agent_b_dir().join("src/SearchBox.tsx"),
+        &agent_b_edit,
+    )
+    .unwrap();
+
+    let rel = Path::new("src/SearchBox.tsx");
+    let outcome = engine.sync_file_from(ReplicaSite::AgentA, rel).unwrap();
+    let edit_spans = match outcome {
+        SyncOutcome::Synced { edit_spans, .. } => edit_spans,
+        other => panic!("期望三方并发无冲突合并，实际：{other:?}"),
+    };
+    assert_eq!(
+        edit_spans.len(),
+        3,
+        "应返回 Dev、AgentA、AgentB 各自的合并坐标系跨度"
+    );
+
+    // 三个目录必须立即收敛为完全一致的字节序列，且同时包含三方改动并保留 CRLF。
+    let raw_dev = fs::read(sandbox.dev_worktree().join(rel)).unwrap();
+    let raw_a = fs::read(sandbox.agent_a_dir().join(rel)).unwrap();
+    let raw_b = fs::read(sandbox.agent_b_dir().join(rel)).unwrap();
+    assert_eq!(raw_dev, raw_a);
+    assert_eq!(raw_a, raw_b);
+
+    let merged = String::from_utf8(raw_dev).unwrap();
+    assert!(merged.contains("debounceMs?: number;\r\n"));
+    assert!(merged.contains("const version = nextVersion();\r\n"));
+    assert!(merged.contains("<mark>${item}</mark>"));
+    // 严格保留 Windows CRLF：没有任何裸 `\n`。
+    assert!(
+        !merged.replace("\r\n", "").contains('\n'),
+        "合并写回后必须严格保留 CRLF 换行风格"
+    );
+
+    // 验证零回声循环：写回触发的回调事件必须被静默抑制，不产生额外写盘。
+    let writes_before = engine.metrics().writeback_count;
+    for site in ReplicaSite::all() {
+        let echo_outcome = engine.sync_file_from(site, rel).unwrap();
+        assert!(
+            matches!(
+                echo_outcome,
+                SyncOutcome::EchoSuppressed | SyncOutcome::NoChange
+            ),
+            "自身写回绝不能触发二次同步：{echo_outcome:?}"
+        );
+    }
+    assert_eq!(engine.metrics().writeback_count, writes_before);
+    assert!(engine.metrics().echo_suppressed_count >= 1);
+    assert!(engine.flush_and_check_converged().unwrap());
+
+    sandbox.cleanup().unwrap();
+}
+
+#[test]
+fn sync_engine_handles_new_file_deletion_binary_skip_and_live_watcher() {
+    let tmp = TempDirGuard::new("sync-ops");
+    let repo = tmp.path().join("repo");
+    let storage = tmp.path().join("storage");
+
+    init_temp_repo(&repo, &[("src/index.ts", b"export const v = 1;\n")]);
+    let sandbox = PairSandbox::create(&repo, None, "feature/sync-ops", Some(&storage)).unwrap();
+    let mut engine = SyncEngine::new(&sandbox).unwrap();
+
+    // 1. 新建文件同步。
+    let new_rel = Path::new("src/utils.ts");
+    fs::write(
+        sandbox.agent_a_dir().join(new_rel),
+        "export const ok = true;\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        engine.sync_file_from(ReplicaSite::AgentA, new_rel).unwrap(),
+        SyncOutcome::Synced { .. }
+    ));
+    assert_eq!(
+        fs::read_to_string(sandbox.dev_worktree().join(new_rel)).unwrap(),
+        "export const ok = true;\n"
+    );
+    assert_eq!(
+        fs::read_to_string(sandbox.agent_b_dir().join(new_rel)).unwrap(),
+        "export const ok = true;\n"
+    );
+
+    // 2. 二进制文件自动跳过。
+    let bin_rel = Path::new("assets/logo.bin");
+    fs::create_dir_all(sandbox.agent_a_dir().join("assets")).unwrap();
+    fs::write(sandbox.agent_a_dir().join(bin_rel), [0u8, 159, 146, 150]).unwrap();
+    assert_eq!(
+        engine.sync_file_from(ReplicaSite::AgentA, bin_rel).unwrap(),
+        SyncOutcome::Skipped
+    );
+
+    // 3. 文件删除传播及回声抑制。
+    fs::remove_file(sandbox.agent_b_dir().join(new_rel)).unwrap();
+    assert!(matches!(
+        engine.sync_file_from(ReplicaSite::AgentB, new_rel).unwrap(),
+        SyncOutcome::Deleted { .. }
+    ));
+    assert!(!sandbox.dev_worktree().join(new_rel).exists());
+    assert!(!sandbox.agent_a_dir().join(new_rel).exists());
+    assert_eq!(
+        engine.sync_file_from(ReplicaSite::Dev, new_rel).unwrap(),
+        SyncOutcome::EchoSuppressed
+    );
+
+    // 4. `notify` 实时文件监视器自动捕捉改动并收敛。
+    engine.start_watcher().unwrap();
+    fs::write(
+        sandbox.agent_a_dir().join("src/index.ts"),
+        "export const v = 42;\n",
+    )
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut synced_via_watcher = false;
+    while Instant::now() < deadline {
+        let events = engine.poll_watcher().unwrap();
+        if events
+            .iter()
+            .any(|(_, outcome)| matches!(outcome, SyncOutcome::Synced { .. }))
+        {
+            synced_via_watcher = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    assert!(synced_via_watcher, "实时文件监视器应自动触发三向同步");
+    assert_eq!(
+        fs::read_to_string(sandbox.dev_worktree().join("src/index.ts")).unwrap(),
+        "export const v = 42;\n"
+    );
+    assert_eq!(
+        fs::read_to_string(sandbox.agent_b_dir().join("src/index.ts")).unwrap(),
+        "export const v = 42;\n"
+    );
+    assert!(engine.flush_and_check_converged().unwrap());
+
+    // Windows 清理沙盒前停止监视器释放目录句柄。
+    engine.stop_watcher();
+    sandbox.cleanup().unwrap();
+}
+
+#[test]
+fn ambiguous_whole_file_overwrite_emits_sync_conflict_and_preserves_both_sides() {
+    let tmp = TempDirGuard::new("sync-conflict");
+    let repo = tmp.path().join("repo");
+    let storage = tmp.path().join("storage");
+
+    let base = "export function calc(x: number) {\n  return x + 1;\n}\n";
+    init_temp_repo(&repo, &[("src/calc.ts", base.as_bytes())]);
+
+    let sandbox = PairSandbox::create(&repo, None, "feature/conflict", Some(&storage)).unwrap();
+    let mut engine = SyncEngine::new(&sandbox).unwrap();
+
+    let side_a = "export class CalculatorA {\n  run(n: number) { return n * 2; }\n}\n";
+    let side_b = "export const calcB = (value: number) => value - 10;\n// complete rewrite\n";
+
+    fs::write(sandbox.agent_a_dir().join("src/calc.ts"), side_a).unwrap();
+    fs::write(sandbox.agent_b_dir().join("src/calc.ts"), side_b).unwrap();
+
+    let rel = Path::new("src/calc.ts");
+    let outcome = engine.sync_file_from(ReplicaSite::AgentA, rel).unwrap();
+    let conflict = match outcome {
+        SyncOutcome::Conflict(c) => c,
+        other => panic!("并发整文件覆写必须触发 SyncConflict，实际：{other:?}"),
+    };
+
+    assert_eq!(conflict.rel_path, PathBuf::from("src/calc.ts"));
+    assert_eq!(conflict.base_text, base);
+    assert_eq!(conflict.side_a_text, side_a);
+    assert_eq!(conflict.side_b_text, side_b);
+    assert!(!conflict.merged_preview.is_empty());
+
+    // 双方磁盘原文必须完整保留，不能被静默覆盖。
+    assert_eq!(
+        fs::read_to_string(sandbox.agent_a_dir().join(rel)).unwrap(),
+        side_a
+    );
+    assert_eq!(
+        fs::read_to_string(sandbox.agent_b_dir().join(rel)).unwrap(),
+        side_b
+    );
+    assert!(!engine.flush_and_check_converged().unwrap());
+    assert_eq!(engine.conflicts().len(), 1);
+
+    // 人工裁决后三目录重新收敛。
+    let resolved = "export function calc(x: number) {\n  return x * 2 - 10;\n}\n";
+    engine.resolve_conflict(rel, resolved).unwrap();
+    assert!(engine.conflicts().is_empty());
+    assert!(engine.flush_and_check_converged().unwrap());
+    for site in ReplicaSite::all() {
+        assert_eq!(
+            fs::read_to_string(sandbox.replica_dir(site).join(rel)).unwrap(),
+            resolved
+        );
+    }
+
+    sandbox.cleanup().unwrap();
+}
+
+#[test]
+fn anti_ping_pong_and_peer_interaction_protocol() {
+    // 1. 引导提示词包含平等协作、实时 CRDT 与结构化标记，且不含任何 Reviewer 相关概念。
+    let framing = build_initial_framing_prompt(
+        PairPeer::AgentA,
+        "Agent A",
+        "Agent B",
+        "修复 SearchBox 异步高亮竞态",
+        Path::new("/tmp/agent-a"),
+    );
+    assert!(framing.contains("[方案]"));
+    assert!(framing.contains("[PROPOSAL]"));
+    assert!(framing.contains("[反例]"));
+    assert!(framing.contains("[COUNTEREXAMPLE]"));
+    assert!(framing.contains("[约定]"));
+    assert!(framing.contains("[CONTRACT]"));
+    assert!(framing.contains("@peer"));
+    assert!(!framing.to_ascii_lowercase().contains("reviewer"));
+
+    // 2. 结构化意图提取支持中英文前缀、`@peer` 与内联 `file:line` 跳转位置。
+    let extracted = extract_peer_intents(
+        "[方案] 采用单调递增版本号\n[COUNTEREXAMPLE] src/SearchBox.tsx:18 过期回调会覆盖高亮\n@peer 请确认 renderResults 签名\n普通思考行不应触发转发",
+        "Agent B",
+    );
+    assert_eq!(extracted.len(), 3);
+    assert_eq!(extracted[0].kind, PeerIntentKind::Proposal);
+    assert_eq!(extracted[1].kind, PeerIntentKind::Counterexample);
+    assert_eq!(
+        extracted[1].jump_target,
+        Some(JumpLocation {
+            rel_path: PathBuf::from("src/SearchBox.tsx"),
+            line: 18,
+        })
+    );
+    assert_eq!(extracted[2].kind, PeerIntentKind::DirectMention);
+
+    // 3. 验证防乒乓保护：空客套过滤、重复去重、回声拦截、无编辑连续转发上限以及代码编辑重置预算。
+    let tmp = TempDirGuard::new("anti-pingpong");
+    let repo = tmp.path().join("repo");
+    let storage = tmp.path().join("storage");
+    init_temp_repo(&repo, &[("src/app.ts", b"export const a = 1;\n")]);
+
+    let sandbox =
+        PairSandbox::create(&repo, None, "feature/anti-pingpong", Some(&storage)).unwrap();
+    let (agent_a, handle_a) = MockPairAgent::new();
+    let (agent_b, handle_b) = MockPairAgent::new();
+
+    let mut cfg = PairSessionConfig::new("测试防乒乓保护");
+    cfg.relay_policy = RelayPolicy {
+        max_consecutive_relays_without_edit: 2,
+        max_relays_per_turn: 3,
+        deduplicate_intents: true,
+        suppress_empty_acks: true,
+    };
+
+    let mut session =
+        PairSession::start(sandbox, Box::new(agent_a), Box::new(agent_b), cfg).unwrap();
+
+    // 空客套发言被抑制，不打扰对端。
+    handle_a.push_event(PairAgentEvent::MessageChunk(
+        "@peer 收到！\n@peer OK\n".into(),
+    ));
+    let r1 = session.poll().unwrap();
+    assert_eq!(r1.steers_relayed, 0);
+    assert_eq!(r1.suppressed_relays, 2);
+    assert!(handle_b.steers().is_empty());
+
+    // 两条有实质内容的往复转发消耗完 2 次无编辑预算；第 3 条无编辑往复与重复提案均被抑制。
+    handle_a.push_event(PairAgentEvent::MessageChunk(
+        "[方案] 第一版状态结构\n".into(),
+    ));
+    handle_a.push_event(PairAgentEvent::MessageChunk(
+        "[方案] 第一版状态结构\n".into(),
+    )); // 重复
+    let r2 = session.poll().unwrap();
+    assert_eq!(r2.steers_relayed, 1);
+    assert_eq!(r2.suppressed_relays, 1);
+
+    // B 原样复述 A 的同一提案 -> 被回声去重拦截。
+    handle_b.push_event(PairAgentEvent::MessageChunk(
+        "[方案] 第一版状态结构\n".into(),
+    ));
+    let r3 = session.poll().unwrap();
+    assert_eq!(r3.steers_relayed, 0);
+    assert_eq!(r3.suppressed_relays, 1);
+
+    // B 发出一条新反例（第 2 次无编辑转发成功）；随后 A 再发新提案（第 3 次）命中无编辑防乒乓上限被抑制。
+    handle_b.push_event(PairAgentEvent::MessageChunk(
+        "[反例] 并发取消时状态会泄漏\n".into(),
+    ));
+    let r4 = session.poll().unwrap();
+    assert_eq!(r4.steers_relayed, 1);
+
+    handle_a.push_event(PairAgentEvent::MessageChunk("[方案] 补充清理回调\n".into()));
+    let r5 = session.poll().unwrap();
+    assert_eq!(r5.steers_relayed, 0);
+    assert_eq!(r5.suppressed_relays, 1);
+
+    // 一旦发生实质代码编辑，无编辑防乒乓预算立即重置，后续新契约可以继续正常转发。
+    fs::write(
+        session.sandbox().agent_a_dir().join("src/app.ts"),
+        "export const a = 2;\n",
+    )
+    .unwrap();
+    handle_a.push_event(PairAgentEvent::FileWritten(PathBuf::from("src/app.ts")));
+    handle_a.push_event(PairAgentEvent::MessageChunk(
+        "[约定] export const a: number\n".into(),
+    ));
+    let r6 = session.poll().unwrap();
+    assert_eq!(r6.files_synced, 1);
+    assert_eq!(r6.steers_relayed, 1);
+    assert!(session.suppressed_relay_count() >= 5);
+
+    session.cancel().unwrap();
+}
+
+#[test]
+fn e2e_searchbox_async_highlight_race_pair_session_and_local_branch_delivery() {
+    let tmp = TempDirGuard::new("e2e-searchbox");
+    let repo = tmp.path().join("repo");
+    let storage = tmp.path().join("storage");
+
+    let initial_searchbox = concat!(
+        "export interface SearchResult {\n",
+        "  text: string;\n",
+        "  highlighted?: string;\n",
+        "}\n",
+        "\n",
+        "let latestQuery = \"\";\n",
+        "\n",
+        "export async function search(query: string, fetchItems: (q: string) => Promise<string[]>) {\n",
+        "  latestQuery = query;\n",
+        "  const items = await fetchItems(query);\n",
+        "  return renderResults(items, query);\n",
+        "}\n",
+        "\n",
+        "export async function renderResults(items: string[], query: string): Promise<SearchResult[]> {\n",
+        "  return items.map((text) => ({\n",
+        "    text,\n",
+        "    highlighted: text.replace(query, `[${query}]`),\n",
+        "  }));\n",
+        "}\n",
+    );
+
+    let base_oid = init_temp_repo(
+        &repo,
+        &[("src/SearchBox.tsx", initial_searchbox.as_bytes())],
+    );
+    // 在主仓库放置未提交草稿文件，验证整个结对与交付过程完全不碰主仓库工作区。
+    fs::write(repo.join("local-scratch.txt"), "user uncommitted note").unwrap();
+
+    let sandbox = PairSandbox::create(&repo, None, "feature/search-box", Some(&storage)).unwrap();
+    let storage_dir = sandbox.storage_dir().to_path_buf();
+
+    let (agent_a, handle_a) = MockPairAgent::new();
+    let (agent_b, handle_b) = MockPairAgent::new();
+
+    let mut config =
+        PairSessionConfig::new("解决 SearchBox 快速输入 `a` 后输入 `ab` 时的异步高亮竞态");
+    config.agent_a_label = "Agent A".to_owned();
+    config.agent_b_label = "Agent B".to_owned();
+
+    let mut session =
+        PairSession::start(sandbox, Box::new(agent_a), Box::new(agent_b), config).unwrap();
+    assert_eq!(session.state(), PairSessionState::Active);
+    assert_eq!(handle_a.prompts().len(), 1);
+    assert_eq!(handle_b.prompts().len(), 1);
+
+    // 1. 用户框选 `SearchBox.tsx` 第 8-18 行下发补充指令。
+    session
+        .send_selection_supplement(
+            SelectionContext {
+                rel_path: PathBuf::from("src/SearchBox.tsx"),
+                start_line: 8,
+                end_line: 18,
+                selected_text: "export async function search(...)".to_owned(),
+            },
+            "重点排查 `a` 与 `ab` 并发返回时的高亮覆盖问题",
+            TargetPeer::Both,
+        )
+        .unwrap();
+    // 双方回合均活跃，因此通过非打断式 Steering 注入，复用同一会话。
+    assert_eq!(handle_a.steers().len(), 1);
+    assert_eq!(handle_b.steers().len(), 1);
+    assert!(!handle_a.steers()[0].1);
+
+    // 2. Agent A 先读文件（触发 Reading 在场状态），再提出版本校验方案 -> 自动 Steering 转发给 B。
+    handle_a.push_event(PairAgentEvent::ToolActivity {
+        id: "read-1".into(),
+        title: "Read src/SearchBox.tsx".into(),
+        finished: true,
+        file_locations: vec![(PathBuf::from("src/SearchBox.tsx"), Some(8))],
+    });
+    session.poll().unwrap();
+    let pres_a = session.peer_presence(PairPeer::AgentA);
+    assert_eq!(pres_a.activity_kind, PeerActivityKind::Reading);
+    assert_eq!(pres_a.active_file, Some(PathBuf::from("src/SearchBox.tsx")));
+    assert_eq!(pres_a.active_lines, Some((8, 8)));
+
+    handle_a.push_event(PairAgentEvent::ThoughtChunk(
+        "[方案] 在 search() 中维护自增 requestVersion，只接受与当前版本一致的查询结果\n".into(),
+    ));
+    let p1 = session.poll().unwrap();
+    assert_eq!(p1.steers_relayed, 1);
+    assert!(
+        handle_b
+            .steers()
+            .last()
+            .unwrap()
+            .0
+            .contains("requestVersion")
+    );
+
+    // 3. Agent B 提出异步高亮方案 -> 自动 Steering 转发给 A。
+    handle_b.push_event(PairAgentEvent::ThoughtChunk(
+        "[方案] 在 renderResults() 中通过 highlightMatchesAsync 异步计算关键词高亮\n".into(),
+    ));
+    let p2 = session.poll().unwrap();
+    assert_eq!(p2.steers_relayed, 1);
+    assert!(
+        handle_a
+            .steers()
+            .last()
+            .unwrap()
+            .0
+            .contains("highlightMatchesAsync")
+    );
+
+    // 4. Agent A 敏锐捕获 `a` vs `ab` 异步高亮竞态，提出 `[反例]` 并附带行号 -> 转发给 B。
+    handle_a.push_event(PairAgentEvent::MessageChunk(
+        "[反例] src/SearchBox.tsx:16 当输入 a 后紧接输入 ab，若 a 的异步高亮晚于 ab 返回，仍会覆盖最新高亮\n"
+            .into(),
+    ));
+    let p3 = session.poll().unwrap();
+    assert_eq!(p3.steers_relayed, 1);
+    assert!(
+        handle_b
+            .steers()
+            .last()
+            .unwrap()
+            .0
+            .contains("src/SearchBox.tsx:16")
+    );
+
+    // 5. Agent B 修订渲染签名并敲定 `[约定]` -> 转发给 A。
+    handle_b.push_event(PairAgentEvent::MessageChunk(
+        "[约定] renderResults(items, query, version, highlightSeq) 必须同时校验 version 与 highlightSeq\n"
+            .into(),
+    ));
+    let p4 = session.poll().unwrap();
+    assert_eq!(p4.steers_relayed, 1);
+    assert!(handle_a.steers().last().unwrap().0.contains("highlightSeq"));
+
+    // 验证双轨状态同时呈现两位伙伴的并行思考主导活动。
+    assert_eq!(session.dual_track().active_thinkers().len(), 2);
+
+    // 6. 两位伙伴在各自副本并发修改 `src/SearchBox.tsx` 的不同函数区段；
+    //    常规代码编辑经 CRDT 静默同步，绝不再触发多余 Steering 消息！
+    let steers_a_before_edit = handle_a.steers().len();
+    let steers_b_before_edit = handle_b.steers().len();
+
+    let agent_a_code = initial_searchbox.replace(
+        "let latestQuery = \"\";\n\nexport async function search(query: string, fetchItems: (q: string) => Promise<string[]>) {\n  latestQuery = query;\n  const items = await fetchItems(query);\n  return renderResults(items, query);\n}",
+        "let latestVersion = 0;\n\nexport async function search(query: string, fetchItems: (q: string) => Promise<string[]>) {\n  const requestVersion = ++latestVersion;\n  const items = await fetchItems(query);\n  if (requestVersion !== latestVersion) return [];\n  return renderResults(items, query, requestVersion, requestVersion);\n}",
+    );
+    let agent_b_code = initial_searchbox.replace(
+        "export async function renderResults(items: string[], query: string): Promise<SearchResult[]> {\n  return items.map((text) => ({\n    text,\n    highlighted: text.replace(query, `[${query}]`),\n  }));\n}",
+        "let latestHighlightSeq = 0;\n\nexport async function renderResults(\n  items: string[],\n  query: string,\n  version: number,\n  highlightSeq: number,\n): Promise<SearchResult[]> {\n  latestHighlightSeq = Math.max(latestHighlightSeq, highlightSeq);\n  const highlighted = await Promise.all(items.map(async (text) => ({ text, highlighted: text.replace(query, `[${query}]`) })));\n  if (highlightSeq !== latestHighlightSeq || version < 1) return [];\n  return highlighted;\n}",
+    );
+
+    fs::write(
+        session.sandbox().agent_a_dir().join("src/SearchBox.tsx"),
+        &agent_a_code,
+    )
+    .unwrap();
+    fs::write(
+        session.sandbox().agent_b_dir().join("src/SearchBox.tsx"),
+        &agent_b_code,
+    )
+    .unwrap();
+
+    handle_a.push_event(PairAgentEvent::FileWritten(PathBuf::from(
+        "src/SearchBox.tsx",
+    )));
+    handle_b.push_event(PairAgentEvent::FileWritten(PathBuf::from(
+        "src/SearchBox.tsx",
+    )));
+
+    let p5 = session.poll().unwrap();
+    assert!(p5.files_synced >= 1);
+    assert_eq!(p5.new_conflicts, 0);
+    // 常规代码编辑静默同步，不发多余 Steering。
+    assert_eq!(handle_a.steers().len(), steers_a_before_edit);
+    assert_eq!(handle_b.steers().len(), steers_b_before_edit);
+
+    // 验证合并坐标系下的实时 `PeerPresence`：两位伙伴都在 Editing，且坐标精确落在合并后的不同行段。
+    let [pa, pb] = session.all_peer_presences();
+    assert_eq!(pa.activity_kind, PeerActivityKind::Editing);
+    assert_eq!(pb.activity_kind, PeerActivityKind::Editing);
+    assert_eq!(pa.active_file, Some(PathBuf::from("src/SearchBox.tsx")));
+    assert_eq!(pb.active_file, Some(PathBuf::from("src/SearchBox.tsx")));
+    assert!(pa.caret.is_some());
+    assert!(pb.caret.is_some());
+    let lines_a = pa.active_lines.unwrap();
+    let lines_b = pb.active_lines.unwrap();
+    assert!(
+        lines_a.1 < lines_b.0,
+        "Agent A 的 search() 编辑行范围 {lines_a:?} 应位于 Agent B 的 renderResults() 编辑行范围 {lines_b:?} 上方"
+    );
+
+    // 验证时间线条目携带可直跳 `dev-worktree/` 的 `JumpLocation`。
+    let jump_entry = session
+        .timeline()
+        .iter()
+        .find(|e| {
+            matches!(
+                e.kind,
+                TimelineEventKind::PeerSteerRelayed {
+                    intent: PeerIntentKind::Counterexample,
+                    ..
+                }
+            )
+        })
+        .expect("时间线应包含反例 Steering 转发记录");
+    let jump = jump_entry.jump_target.as_ref().unwrap();
+    assert_eq!(
+        session.resolve_jump_path(jump),
+        session.sandbox().dev_worktree().join("src/SearchBox.tsx")
+    );
+
+    // 验证三目录均已实时收敛且同时包含 `requestVersion` 与 `latestHighlightSeq`。
+    for site in ReplicaSite::all() {
+        let content = fs::read_to_string(
+            session
+                .sandbox()
+                .replica_dir(site)
+                .join("src/SearchBox.tsx"),
+        )
+        .unwrap();
+        assert!(content.contains("requestVersion"));
+        assert!(content.contains("latestHighlightSeq"));
+    }
+
+    // 7. 结束结对并执行验证命令（在 `dev-worktree/` 中校验两个关键符号均已落地）。
+    let verify_cmd = if cfg!(windows) {
+        r#"findstr /C:"requestVersion" src\SearchBox.tsx >nul && findstr /C:"latestHighlightSeq" src\SearchBox.tsx >nul"#
+    } else {
+        r#"grep -q "requestVersion" src/SearchBox.tsx && grep -q "latestHighlightSeq" src/SearchBox.tsx"#
+    };
+
+    let preview = session.request_finish(Some(verify_cmd)).unwrap();
+    assert_eq!(session.state(), PairSessionState::ReadyForDelivery);
+    assert!(handle_a.cancelled_count() >= 1);
+    assert!(handle_b.cancelled_count() >= 1);
+    assert!(preview.test_result.as_ref().unwrap().passed);
+    assert_eq!(preview.changed_files.len(), 1);
+    assert_eq!(preview.changed_files[0].kind, ChangedFileKind::Modified);
+    assert!(preview.unified_diff.contains("requestVersion"));
+    assert!(preview.unified_diff.contains("latestHighlightSeq"));
+
+    // 8. 演示 `resume_development` 返回继续补充开发，随后再次收尾验证并交付单提交本地分支。
+    session
+        .resume_development(Some("在 SearchBox.tsx 顶部补充一行竞态防护说明注释"))
+        .unwrap();
+    assert_eq!(session.state(), PairSessionState::Active);
+    handle_a.set_turn_active(false);
+    handle_b.set_turn_active(false);
+
+    let current_a =
+        fs::read_to_string(session.sandbox().agent_a_dir().join("src/SearchBox.tsx")).unwrap();
+    fs::write(
+        session.sandbox().agent_a_dir().join("src/SearchBox.tsx"),
+        format!("// Guarded against a vs ab async highlight race\n{current_a}"),
+    )
+    .unwrap();
+    handle_a.push_event(PairAgentEvent::FileWritten(PathBuf::from(
+        "src/SearchBox.tsx",
+    )));
+    handle_a.push_event(PairAgentEvent::TurnFinished {
+        stop_reason: "end_turn".into(),
+    });
+    session.poll().unwrap();
+    assert_eq!(
+        session.peer_presence(PairPeer::AgentA).activity_kind,
+        PeerActivityKind::Idle
+    );
+
+    let preview2 = session.request_finish(Some(verify_cmd)).unwrap();
+    assert!(preview2.test_result.as_ref().unwrap().passed);
+    assert!(
+        preview2
+            .unified_diff
+            .contains("Guarded against a vs ab async highlight race")
+    );
+
+    let delivered = session
+        .deliver_branch("feat: fix SearchBox async highlight race")
+        .unwrap();
+    assert_eq!(delivered.target_branch, "feature/search-box");
+    assert_eq!(delivered.base_oid, base_oid);
+
+    // 验证主仓库新分支存在且恰好比 `base_oid` 多 1 个提交。
+    assert_eq!(
+        run_git(&repo, &["rev-parse", "feature/search-box^"]),
+        base_oid
+    );
+    assert_eq!(
+        run_git(&repo, &["rev-parse", "feature/search-box"]),
+        delivered.commit_oid
+    );
+    let committed_file = run_git(&repo, &["show", "feature/search-box:src/SearchBox.tsx"]);
+    assert!(committed_file.contains("Guarded against a vs ab async highlight race"));
+    assert!(committed_file.contains("requestVersion"));
+    assert!(committed_file.contains("latestHighlightSeq"));
+
+    // 主仓库依然停留在 `main`，未提交的 `local-scratch.txt` 毫发无损，且沙盒已彻底清理。
+    assert_eq!(run_git(&repo, &["branch", "--show-current"]), "main");
+    assert_eq!(
+        fs::read_to_string(repo.join("local-scratch.txt")).unwrap(),
+        "user uncommitted note"
+    );
+    assert!(!storage_dir.exists());
+    let wt_list = run_git(&repo, &["worktree", "list", "--porcelain"]);
+    assert_eq!(
+        wt_list
+            .lines()
+            .filter(|line| line.starts_with("worktree "))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn verify_timeout_empty_delivery_and_unresolved_conflict_gate() {
+    let tmp = TempDirGuard::new("edge-cases");
+    let repo = tmp.path().join("repo");
+    let storage = tmp.path().join("storage");
+
+    init_temp_repo(
+        &repo,
+        &[("src/main.rs", b"fn main() {\n    println!(\"hi\");\n}\n")],
+    );
+
+    // 1. 测试验证命令超时控制与无改动交付拒绝（`EmptyDelivery`）。
+    let sandbox_empty =
+        PairSandbox::create(&repo, None, "feature/empty-check", Some(&storage)).unwrap();
+    let slow_cmd = if cfg!(windows) {
+        "ping -n 4 127.0.0.1 >nul"
+    } else {
+        "sleep 3"
+    };
+    let timed = sandbox_empty
+        .verify_with_timeout(Some(slow_cmd), Duration::from_millis(150))
+        .unwrap();
+    let check = timed.test_result.unwrap();
+    assert!(check.timed_out);
+    assert!(!check.passed);
+
+    let storage_dir_empty = sandbox_empty.storage_dir().to_path_buf();
+    let deliver_err = sandbox_empty.deliver_local_branch("chore: empty");
+    assert!(matches!(deliver_err, Err(PairError::EmptyDelivery)));
+    // `deliver_local_branch` 在返回 `EmptyDelivery` 前尚未删除沙盒，清理测试临时 worktree。
+    let _ = run_git(
+        &repo,
+        &[
+            "worktree",
+            "remove",
+            "--force",
+            &storage_dir_empty.join("dev-worktree").to_string_lossy(),
+        ],
+    );
+
+    // 2. 测试存在未解决冲突时 `request_finish` 返回 `UnresolvedConflicts` 并保持 `Active`，
+    //    裁决后即可顺利完成验证预览。
+    let sandbox =
+        PairSandbox::create(&repo, None, "feature/conflict-gate", Some(&storage)).unwrap();
+    let (agent_a, handle_a) = MockPairAgent::new();
+    let (agent_b, handle_b) = MockPairAgent::new();
+    let mut session = PairSession::start(
+        sandbox,
+        Box::new(agent_a),
+        Box::new(agent_b),
+        PairSessionConfig::new("验证冲突门禁"),
+    )
+    .unwrap();
+
+    fs::write(
+        session.sandbox().agent_a_dir().join("src/main.rs"),
+        "fn main() { println!(\"from A\"); }\n",
+    )
+    .unwrap();
+    fs::write(
+        session.sandbox().agent_b_dir().join("src/main.rs"),
+        "fn main() { println!(\"from B\"); }\n",
+    )
+    .unwrap();
+    handle_a.push_event(PairAgentEvent::FileWritten(PathBuf::from("src/main.rs")));
+    handle_b.push_event(PairAgentEvent::FileWritten(PathBuf::from("src/main.rs")));
+    let rep = session.poll().unwrap();
+    assert_eq!(rep.new_conflicts, 1);
+
+    let finish_err = session.request_finish(None);
+    assert!(matches!(finish_err, Err(PairError::UnresolvedConflicts(_))));
+    assert_eq!(session.state(), PairSessionState::Active);
+
+    session
+        .resolve_conflict(
+            Path::new("src/main.rs"),
+            "fn main() { println!(\"resolved\"); }\n",
+        )
+        .unwrap();
+    let preview = session.request_finish(None).unwrap();
+    assert_eq!(preview.changed_files.len(), 1);
+    session.cancel().unwrap();
+}
+
+#[test]
+fn default_storage_root_uses_sibling_pair_directory() {
+    let tmp = TempDirGuard::new("default-storage");
+    let repo = tmp.path().join("my-project");
+    init_temp_repo(&repo, &[("README.md", b"# Hello\n")]);
+
+    let sandbox = PairSandbox::create(&repo, None, "feature/default-root", None).unwrap();
+    let expected_parent = tmp.path().join("my-project.pair");
+    assert_eq!(
+        sandbox.storage_dir().parent().unwrap().file_name(),
+        expected_parent.file_name()
+    );
+    assert!(!sandbox.storage_dir().starts_with(&repo));
+    assert!(sandbox.dev_worktree().is_dir());
+    assert!(sandbox.agent_a_dir().is_dir());
+    assert!(sandbox.agent_b_dir().is_dir());
+
+    sandbox.cleanup().unwrap();
+}
