@@ -166,6 +166,7 @@ impl Setting {
             S::TerminalModule => "terminal.enabled",
             S::RemoteModule => "remote.enabled",
             S::LspModule => "lsp.enabled",
+            S::PairModule => "pair.enabled",
             S::RemoteRememberPasswords => "remote.rememberPasswords",
             S::RemoteGitIdentity => "remote.gitIdentity",
             // 各台主机的设置合在 `remote.hosts` 一项中，按主机逐项改写。
@@ -378,6 +379,7 @@ impl Setting {
             Setting::TerminalModule => t!("settings-terminal-module"),
             Setting::RemoteModule => t!("settings-remote-module"),
             Setting::LspModule => t!("settings-lsp-module"),
+            Setting::PairModule => t!("pair-module-name"),
             Setting::RemoteRememberPasswords => t!("settings-remote-remember-passwords"),
             Setting::RemoteGitIdentity => t!("settings-remote-git-identity"),
             Setting::HostShell => t!("settings-host-shell"),
@@ -519,6 +521,7 @@ impl Setting {
             Setting::GitModule => Some(t!("settings-git-module-desc")),
             Setting::RemoteModule => Some(t!("settings-remote-module-desc")),
             Setting::LspModule => Some(t!("settings-lsp-module-desc")),
+            Setting::PairModule => Some(t!("pair-module-desc")),
             Setting::RemoteRememberPasswords => Some(t!("settings-remote-remember-passwords-desc")),
             Setting::RemoteGitIdentity => Some(t!("settings-remote-git-identity-desc")),
             Setting::HostShell => Some(t!("settings-host-shell-desc")),

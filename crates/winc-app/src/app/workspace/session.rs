@@ -890,17 +890,13 @@ impl App {
             }
             StartAction::Module(module) => {
                 use crate::keymap::Module;
-                match module {
-                    Module::Git => self.settings_toggle(Setting::GitModule),
-                    Module::Terminal => self.settings_toggle(Setting::TerminalModule),
-                    Module::Remote => self.settings_toggle(Setting::RemoteModule),
-                    Module::Lsp => self.settings_toggle(Setting::LspModule),
-                    Module::Pair => {
-                        self.config.module_pair = Some(!self.pair_enabled());
-                        self.relayout();
-                        self.request_redraw();
-                    }
-                }
+                self.settings_toggle(match module {
+                    Module::Git => Setting::GitModule,
+                    Module::Terminal => Setting::TerminalModule,
+                    Module::Remote => Setting::RemoteModule,
+                    Module::Lsp => Setting::LspModule,
+                    Module::Pair => Setting::PairModule,
+                });
             }
             StartAction::Recent(index) => {
                 let Some(folder) = self.state.recent.get(index).cloned() else {

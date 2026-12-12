@@ -227,15 +227,23 @@ fn peer_flags_never_overlap_on_same_line() {
 
 #[test]
 fn pair_i18n_keys_resolve_in_both_locales() {
-    let prev = winc_i18n::locale();
-    winc_i18n::set_locale(winc_i18n::Locale::ZhCn);
-    assert_eq!(winc_i18n::t!("pair-sidebar-tab"), "结对");
-    assert_eq!(winc_i18n::t!("pair-btn-create"), "创建结对");
+    // 不修改进程级全局语言状态，避免与并行执行的 `winc-app` 测试竞争。
+    assert_eq!(winc_i18n::t!("pair-sidebar-tab"), "Agent 结对");
+    assert_eq!(winc_i18n::t!("pair-module-name"), "Agent 结对");
+    assert_eq!(winc_i18n::t!("pair-btn-create"), "创建 Agent 结对");
 
-    winc_i18n::set_locale(winc_i18n::Locale::EnUs);
-    assert_eq!(winc_i18n::t!("pair-sidebar-tab"), "Pair");
-    assert_eq!(winc_i18n::t!("pair-btn-create"), "Start Pairing");
-    winc_i18n::set_locale(prev);
+    let en = include_str!("../../../../winc-i18n/locales/en-US/pair.ftl");
+    assert!(en.contains("pair-sidebar-tab = Agent Pair"));
+    assert!(en.contains("pair-module-name = Agent Pair Programming"));
+    assert!(en.contains("pair-btn-create = Start Agent Pairing"));
+}
+
+#[test]
+fn settings_modules_includes_pair_module_with_config_key() {
+    use crate::layout::{Setting, SettingsPage};
+
+    assert_eq!(Setting::PairModule.page(), SettingsPage::Modules);
+    assert_eq!(Setting::PairModule.key(), Some("pair.enabled"));
 }
 
 #[test]

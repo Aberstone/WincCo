@@ -71,6 +71,7 @@ impl App {
         let stop_remote =
             old.remote_enabled != new.remote_enabled && new.remote_enabled != Some(true);
         let lsp_module = old.lsp_enabled != new.lsp_enabled;
+        let pair_module = old.module_pair != new.module_pair;
         let inlays = old.lsp_inlay_hints != new.lsp_inlay_hints;
         let lsp_servers = old.lsp_servers != new.lsp_servers;
         let extension_languages = old.extension_languages != new.extension_languages;
@@ -183,6 +184,9 @@ impl App {
         }
         if lsp_module {
             self.lsp_module_changed();
+        }
+        if pair_module {
+            self.pair_module_changed();
         }
         if inlays {
             self.lsp_inlays_changed();

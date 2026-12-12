@@ -29,7 +29,8 @@ pub(in crate::view) fn peer_colors(p: &Palette, peer: PairPeer) -> (Color, Color
     p.badges[idx % p.badges.len()]
 }
 
-/// 在侧栏顶部视图切换器中绘制「结对」线性图标（双人协同圆点与连弧，笔宽与其余侧栏图标一致）。
+/// 绘制「Agent 结对」16px 线性图标（双 Agent 协同轮廓，笔宽与 `icons::git`/`terminal`/`server` 一致），
+/// 同时用于侧栏顶部视图切换器与「首次设置」模块行。
 pub(in crate::view) fn draw_pair_tab_icon(
     frame: &mut Frame<'_>,
     center: (f32, f32),
@@ -39,20 +40,19 @@ pub(in crate::view) fn draw_pair_tab_icon(
 ) {
     let (cx, cy) = center;
     let s = scale;
-    let dot = 3.2 * s;
-    let left_head = Rect::new(cx - 4.2 * s, cy - 4.0 * s, dot, dot);
-    let right_head = Rect::new(cx + 1.0 * s, cy - 4.0 * s, dot, dot);
-    frame.rect_clipped(left_head, dot / 2.0, color, clip);
-    frame.rect_clipped(right_head, dot / 2.0, color, clip);
-
     let stroke = 1.25 * s;
     let shapes = [
-        Stroke::Line(cx - 5.2 * s, cy + 4.2 * s, cx - 4.2 * s, cy + 1.4 * s),
-        Stroke::Line(cx - 4.2 * s, cy + 1.4 * s, cx - 1.2 * s, cy + 1.4 * s),
-        Stroke::Line(cx - 1.2 * s, cy + 1.4 * s, cx - 0.2 * s, cy + 4.2 * s),
-        Stroke::Line(cx + 0.2 * s, cy + 4.2 * s, cx + 1.2 * s, cy + 1.4 * s),
-        Stroke::Line(cx + 1.2 * s, cy + 1.4 * s, cx + 4.2 * s, cy + 1.4 * s),
-        Stroke::Line(cx + 4.2 * s, cy + 1.4 * s, cx + 5.2 * s, cy + 4.2 * s),
+        // 两位协同 Agent 的圆形轮廓
+        Stroke::Circle(cx - 2.9 * s, cy - 2.4 * s, 2.0 * s),
+        Stroke::Circle(cx + 2.9 * s, cy - 2.4 * s, 2.0 * s),
+        // 左侧 Agent 肩线
+        Stroke::Line(cx - 5.6 * s, cy + 4.4 * s, cx - 4.6 * s, cy + 1.4 * s),
+        Stroke::Line(cx - 4.6 * s, cy + 1.4 * s, cx - 1.2 * s, cy + 1.4 * s),
+        Stroke::Line(cx - 1.2 * s, cy + 1.4 * s, cx - 0.3 * s, cy + 4.4 * s),
+        // 右侧 Agent 肩线
+        Stroke::Line(cx + 0.3 * s, cy + 4.4 * s, cx + 1.2 * s, cy + 1.4 * s),
+        Stroke::Line(cx + 1.2 * s, cy + 1.4 * s, cx + 4.6 * s, cy + 1.4 * s),
+        Stroke::Line(cx + 4.6 * s, cy + 1.4 * s, cx + 5.6 * s, cy + 4.4 * s),
     ];
     frame.stroke(&shapes, stroke, color, clip);
 }

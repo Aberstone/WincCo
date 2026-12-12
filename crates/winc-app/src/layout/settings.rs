@@ -434,6 +434,8 @@ pub enum Setting {
     RemoteModule,
     /// 语言服务器模块的开关（`lsp.enabled`）。
     LspModule,
+    /// 结对编程模块的开关（`pair.enabled`）。
+    PairModule,
     /// 允许记住远程连接的 SSH 登录密码（`remote.rememberPasswords`）。
     RemoteRememberPasswords,
     /// 在远端主机上提交时，主机上没有的 Git 用户名和邮箱取本机的设置（`remote.gitIdentity`）。

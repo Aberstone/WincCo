@@ -267,6 +267,6 @@ pub(crate) fn outro_opacity(t: f32) -> (f32, f32) {
 /// 内容从 [`CONTENT_START`] 起逐个淡入：标题是第 0 项，其后是说明、各行和「完成」按钮，每一项
 /// 比前一项晚开始。
 pub(crate) fn content_opacity(t: f32, index: usize) -> f32 {
-    let start = CONTENT_START + index as f32 * 0.02;
+    let start = CONTENT_START + index as f32 * 0.018;
     stage(t, start, start + 0.12)
 }

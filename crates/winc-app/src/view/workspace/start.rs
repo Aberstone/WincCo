@@ -18,8 +18,8 @@ const ROW: f32 = 32.0;
 const SECTION_TITLE: f32 = 28.0;
 /// 两段之间的空隙（逻辑像素）。
 const GAP: f32 = 20.0;
-/// 「首次设置」的行数：外观、主题、语言和四个模块。
-const SETUP_ROWS: f32 = 7.0;
+/// 「首次设置」的行数：外观、主题、语言和五个模块。
+const SETUP_ROWS: f32 = 8.0;
 /// 「首次设置」中一行的高度（逻辑像素）：比开始操作的行高，容纳分段控件。
 const SETUP_ROW: f32 = 38.0;
 /// 分段控件的高度（逻辑像素），与设置中「模式」的分段控件相同。
@@ -512,7 +512,14 @@ fn draw_setup(app: &mut App, frame: &mut Frame<'_>, rise: f32) {
         draw_switch(app, frame, row, app.lsp_enabled(), Module::Lsp);
     });
 
-    let (alpha, rise) = staging(intro, 9);
+    let (row, alpha, icon) = line(app, 7);
+    frame.with_opacity(alpha, |frame| {
+        named(app, frame, row, t!("pair-module-name"));
+        super::pair::draw_pair_tab_icon(frame, icon, 1.0, p.text_muted, clip);
+        draw_switch(app, frame, row, app.pair_enabled(), Module::Pair);
+    });
+
+    let (alpha, rise) = staging(intro, 10);
     let label = t!("workspace-start-setup-next");
     let width = (frame.measure(Font::ui(app.fonts.ui), label) + 32.0).round();
     let top = y + rows + GAP + rise;
@@ -731,16 +738,16 @@ fn draw_switch(
         SETTINGS_SWITCH_H,
     );
     let setting = match module {
-        Module::Git => Some(Setting::GitModule),
-        Module::Terminal => Some(Setting::TerminalModule),
-        Module::Remote => Some(Setting::RemoteModule),
-        Module::Lsp => Some(Setting::LspModule),
-        Module::Pair => None,
+        Module::Git => Setting::GitModule,
+        Module::Terminal => Setting::TerminalModule,
+        Module::Remote => Setting::RemoteModule,
+        Module::Lsp => Setting::LspModule,
+        Module::Pair => Setting::PairModule,
     };
     // 开启程度：0 为关闭，1 为开启，切换途中从原状态过渡到新状态。
     let end = if on { 1.0 } else { 0.0 };
     let t = match app.settings.switch_slide {
-        Some((sliding, clock)) if Some(sliding) == setting => clock.between(1.0 - end, end),
+        Some((sliding, clock)) if sliding == setting => clock.between(1.0 - end, end),
         _ => end,
     };
     crate::view::controls::switch(frame, &app.palette, track, t, clip);

@@ -99,6 +99,7 @@ impl App {
             Setting::TerminalModule => self.terminal_enabled(),
             Setting::RemoteModule => self.remote_enabled(),
             Setting::LspModule => self.lsp_enabled(),
+            Setting::PairModule => self.pair_enabled(),
             Setting::RemoteRememberPasswords => self.config.remote_remember_passwords == Some(true),
             Setting::RemoteGitIdentity => self.config.remote_git_identity == Some(true),
             Setting::ExplorerMenu => self.settings.integration.menu,
@@ -253,6 +254,7 @@ impl App {
             Setting::TerminalModule => self.config.terminal_enabled = Some(on),
             Setting::RemoteModule => self.config.remote_enabled = Some(on),
             Setting::LspModule => self.config.lsp_enabled = Some(on),
+            Setting::PairModule => self.config.module_pair = Some(on),
             Setting::RemoteGitIdentity => self.config.remote_git_identity = Some(on),
             Setting::RemoteRememberPasswords => {
                 self.config.remote_remember_passwords = Some(on);
@@ -362,6 +364,9 @@ impl App {
         }
         if setting == Setting::LspModule {
             self.lsp_module_changed();
+        }
+        if setting == Setting::PairModule {
+            self.pair_module_changed();
         }
         if setting == Setting::SystemTitleBar {
             self.sync_title_bar();

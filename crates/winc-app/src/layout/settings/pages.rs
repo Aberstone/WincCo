@@ -470,6 +470,7 @@ impl SettingsPage {
                 S::TerminalModule,
                 S::RemoteModule,
                 S::LspModule,
+                S::PairModule,
             ])],
             SettingsPage::Format => {
                 let tools = |ids: &[&'static str], make: fn(&'static str) -> Setting, add| {
@@ -691,7 +692,7 @@ impl Setting {
             | S::AddAiHeader => SettingsPage::Ai,
             S::ExplorerMenu | S::FileAssociations => SettingsPage::General,
             S::ExportSettings | S::ImportSettings => SettingsPage::General,
-            S::GitModule | S::TerminalModule | S::RemoteModule | S::LspModule => {
+            S::GitModule | S::TerminalModule | S::RemoteModule | S::LspModule | S::PairModule => {
                 SettingsPage::Modules
             }
             S::RemoteRememberPasswords | S::RemoteGitIdentity => SettingsPage::Remote,

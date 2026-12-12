@@ -280,6 +280,22 @@ impl App {
         self.config.module_pair != Some(false)
     }
 
+    /// 结对编程模块开关变化后的清理与布局刷新：关闭时隐藏结对侧栏并关闭打开的结对对话框。
+    pub(in crate::app) fn pair_module_changed(&mut self) {
+        if !self.pair_enabled() {
+            self.pair.modal = None;
+            self.pair.follow.detach();
+            if self.panels.sidebar.view == SidebarView::Pair {
+                self.set_sidebar_view(SidebarView::Files);
+            }
+            if self.focus == Focus::Pair {
+                self.set_focus(Focus::Editor);
+            }
+        }
+        self.relayout();
+        self.request_redraw();
+    }
+
     /// 当前是否处于活跃结对会话中。
     #[must_use]
     pub(crate) fn pair_active(&self) -> bool {
