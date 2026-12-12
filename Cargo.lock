@@ -3595,6 +3595,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "wincco-pair"
+version = "0.0.0"
+dependencies = [
+ "ignore",
+ "notify",
+ "ropey",
+ "winc-config",
+ "winc-core",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "windows"
 version = "0.62.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
