@@ -1,0 +1,759 @@
+//! 进程启动、Windows 进程树清理、标准错误尾部缓冲、工作区路径隔离与版本/可执行文件解析。
+//!
+//! Windows 上子进程以 `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` 启动并绑定到
+//! `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 作业对象；主动终止时还会尝试调用 `taskkill /PID <pid> /T /F`
+//! 并终止整个作业对象，确保 `.cmd` 或 Node 包装脚本派生的子进程不会被孤立残留。
+
+use std::collections::BTreeMap;
+#[cfg(windows)]
+use std::ffi::OsStr;
+use std::io::{self, Read};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::types::AgentError;
+
+/// 标准错误尾部缓冲保留的最大字节数（16 KiB）。
+const MAX_STDERR_TAIL_BYTES: usize = 16 << 10;
+
+/// 已启动的智能体子进程及其进程树控制器。
+///
+/// 释放（`Drop`）时会自动终止整个进程树并等待回收子进程，防止孤儿进程驻留。
+pub(crate) struct ManagedProcess {
+    /// 底层子进程句柄。
+    child: Child,
+    /// 是否已经执行过进程树终止，避免重复向可能已被复用的 PID 发信号。
+    killed: bool,
+    /// Windows 作业对象句柄；关闭或显式终止时会一并结束所有派生进程。
+    #[cfg(windows)]
+    job: Option<std::os::windows::io::OwnedHandle>,
+}
+
+/// 进程退出状态摘要。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProcessExit {
+    /// 是否以退出码 0 正常退出。
+    pub success: bool,
+    /// 人类可读的退出状态描述。
+    pub status: String,
+}
+
+impl From<ExitStatus> for ProcessExit {
+    fn from(status: ExitStatus) -> Self {
+        Self {
+            success: status.success(),
+            status: status.to_string(),
+        }
+    }
+}
+
+impl ManagedProcess {
+    /// 以无控制台窗口、独立进程组和管道化 `stdin`/`stdout`/`stderr` 启动命令。
+    ///
+    /// 支持 Windows 下的 `.exe`、`.cmd` 与 `.bat` 目标。
+    ///
+    /// # Errors
+    ///
+    /// 当进程无法创建或管道分配失败时返回底层 [`io::Error`]。
+    pub(crate) fn spawn(
+        program: &Path,
+        args: &[String],
+        cwd: &Path,
+        env_overrides: &[(String, String)],
+    ) -> io::Result<Self> {
+        let mut command = build_command(program, args, Some(cwd), env_overrides);
+        configure_background_process(&mut command);
+
+        let child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+
+        #[cfg(windows)]
+        let job = job_for(&child);
+
+        Ok(Self {
+            child,
+            killed: false,
+            #[cfg(windows)]
+            job,
+        })
+    }
+
+    /// 取出子进程的 `stdin` 写入管道。
+    pub(crate) fn take_stdin(&mut self) -> Option<std::process::ChildStdin> {
+        self.child.stdin.take()
+    }
+
+    /// 取出子进程的 `stdout` 读取管道。
+    pub(crate) fn take_stdout(&mut self) -> Option<std::process::ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    /// 取出子进程的 `stderr` 读取管道。
+    pub(crate) fn take_stderr(&mut self) -> Option<std::process::ChildStderr> {
+        self.child.stderr.take()
+    }
+
+    /// 返回子进程的本机 PID。
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// 非阻塞检查子进程是否已退出。
+    ///
+    /// # Errors
+    ///
+    /// 无法查询操作系统进程状态时返回错误。
+    pub(crate) fn try_wait(&mut self) -> io::Result<Option<ProcessExit>> {
+        Ok(self.child.try_wait()?.map(ProcessExit::from))
+    }
+
+    /// 阻塞等待子进程退出并返回状态。
+    ///
+    /// # Errors
+    ///
+    /// 等待失败时返回错误。
+    #[cfg(test)]
+    pub(crate) fn wait(&mut self) -> io::Result<ProcessExit> {
+        Ok(self.child.wait()?.into())
+    }
+
+    /// 终止子进程及其派生的整个进程树；多次调用幂等。
+    #[allow(
+        unsafe_code,
+        reason = "通过 Windows 作业对象或 Unix 进程组终止智能体及其派生的整个进程树"
+    )]
+    pub(crate) fn kill(&mut self) {
+        if std::mem::replace(&mut self.killed, true) {
+            return;
+        }
+        let reaped = matches!(self.child.try_wait(), Ok(Some(_)));
+
+        #[cfg(windows)]
+        {
+            if !reaped {
+                // 先借助 `taskkill /T /F` 结束 `.cmd` / Node 包装脚本派生的整棵进程树。
+                let mut taskkill = Command::new("taskkill");
+                taskkill
+                    .args(["/PID", &self.child.id().to_string(), "/T", "/F"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                configure_no_window(&mut taskkill);
+                let _ = taskkill.status();
+            }
+            if let Some(job) = &self.job {
+                use std::os::windows::io::AsRawHandle;
+                // SAFETY: `job` 由 `self` 持有，调用期间句柄有效；终止作业只会结束作业中的进程。
+                unsafe {
+                    windows_sys::Win32::System::JobObjects::TerminateJobObject(
+                        job.as_raw_handle(),
+                        1,
+                    )
+                };
+            }
+        }
+
+        #[cfg(unix)]
+        if let Ok(group) = libc::pid_t::try_from(self.child.id())
+            && may_signal_group(group, reaped)
+        {
+            // SAFETY: 负 PID 指向独立进程组；`kill` 仅发送信号，不访问调用方内存。
+            unsafe { libc::kill(-group, libc::SIGKILL) };
+        }
+
+        if !reaped {
+            let _ = self.child.kill();
+        }
+    }
+}
+
+impl Drop for ManagedProcess {
+    fn drop(&mut self) {
+        self.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// 构造待执行的 [`Command`]，并在保留宿主环境的前提下合并环境变量覆盖项。
+///
+/// Windows 下对 `.cmd` / `.bat` 包装脚本使用 `Command::new(program)`，由 Rust 标准库按
+/// 安全转义规则经由 `cmd.exe` 启动，同时保证 `stdin`/`stdout`/`stderr` 管道直连。
+pub(crate) fn build_command(
+    program: &Path,
+    args: &[String],
+    cwd: Option<&Path>,
+    env_overrides: &[(String, String)],
+) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    if !env_overrides.is_empty() {
+        for (key, value) in env_overrides {
+            cmd.env(key, value);
+        }
+    }
+    cmd
+}
+
+/// 为短命探测命令（如 `--version`、`agy models`）执行带超时的输出采集。
+///
+/// 返回 `(exit_status, combined_utf8_output)`。
+///
+/// # Errors
+///
+/// 当命令无法启动、等待超时或管道读取失败时返回错误。
+pub(crate) fn run_command_with_timeout(
+    program: &Path,
+    args: &[String],
+    cwd: Option<&Path>,
+    env_overrides: &[(String, String)],
+    timeout: Duration,
+) -> Result<(ExitStatus, String), AgentError> {
+    let mut cmd = build_command(program, args, cwd, env_overrides);
+    configure_background_process(&mut cmd);
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    #[cfg(windows)]
+    let job = job_for(&child);
+
+    let stdout_handle = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            kill_child_and_job(&mut child, {
+                #[cfg(windows)]
+                {
+                    job.as_ref()
+                }
+                #[cfg(not(windows))]
+                {
+                    ()
+                }
+            });
+            let _ = child.wait();
+            return Err(AgentError::Timeout(format!(
+                "命令 {:?} {:?} 执行超过 {}s",
+                program,
+                args,
+                timeout.as_secs()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    };
+
+    let mut combined = Vec::new();
+    if let Some(h) = stdout_handle
+        && let Ok(bytes) = h.join()
+    {
+        combined.extend_from_slice(&bytes);
+    }
+    if let Some(h) = stderr_handle
+        && let Ok(bytes) = h.join()
+    {
+        if !combined.is_empty() && !combined.ends_with(b"\n") && !bytes.is_empty() {
+            combined.push(b'\n');
+        }
+        combined.extend_from_slice(&bytes);
+    }
+
+    Ok((status, String::from_utf8_lossy(&combined).into_owned()))
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code, reason = "超时后通过作业对象终止探测子进程树")]
+fn kill_child_and_job(child: &mut Child, job: Option<&std::os::windows::io::OwnedHandle>) {
+    let mut taskkill = Command::new("taskkill");
+    taskkill
+        .args(["/PID", &child.id().to_string(), "/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    configure_no_window(&mut taskkill);
+    let _ = taskkill.status();
+    if let Some(job) = job {
+        use std::os::windows::io::AsRawHandle;
+        // SAFETY: `job` 在调用期间有效。
+        unsafe {
+            windows_sys::Win32::System::JobObjects::TerminateJobObject(job.as_raw_handle(), 1)
+        };
+    }
+    let _ = child.kill();
+}
+
+#[cfg(not(windows))]
+#[allow(unsafe_code, reason = "超时后通过进程组终止探测子进程")]
+fn kill_child_and_job(child: &mut Child, _job: ()) {
+    if let Ok(group) = libc::pid_t::try_from(child.id()) {
+        // SAFETY: 负 PID 指向独立进程组。
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+    }
+    let _ = child.kill();
+}
+
+/// 为后台命令设置无控制台窗口与独立进程组标志。
+pub(crate) fn configure_background_process(command: &mut Command) {
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(command, 0);
+
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(
+        command,
+        windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP
+            | windows_sys::Win32::System::Threading::CREATE_NO_WINDOW,
+    );
+}
+
+#[cfg(windows)]
+fn configure_no_window(command: &mut Command) {
+    std::os::windows::process::CommandExt::creation_flags(
+        command,
+        windows_sys::Win32::System::Threading::CREATE_NO_WINDOW,
+    );
+}
+
+/// 标准错误流的线程安全尾部缓冲：后台持续排空管道，避免管道满导致子进程死锁。
+#[derive(Clone, Default)]
+pub(crate) struct StderrTail {
+    buf: Arc<Mutex<Vec<u8>>>,
+}
+
+impl StderrTail {
+    /// 启动后台线程持续读取 `stderr`，仅保留最后 16 KiB。
+    pub(crate) fn spawn_drain<R: Read + Send + 'static>(mut reader: R) -> Self {
+        let tail = Self::default();
+        let buf = Arc::clone(&tail.buf);
+        let _ = std::thread::Builder::new()
+            .name("wincco-agent-stderr".into())
+            .spawn(move || {
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match reader.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if let Ok(mut guard) = buf.lock() {
+                                guard.extend_from_slice(&chunk[..n]);
+                                if guard.len() > MAX_STDERR_TAIL_BYTES {
+                                    let excess = guard.len() - MAX_STDERR_TAIL_BYTES;
+                                    guard.drain(..excess);
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        tail
+    }
+
+    /// 导出当前捕获到的标准错误尾部文本（UTF-8 容错）。
+    #[must_use]
+    pub(crate) fn snapshot(&self) -> String {
+        let Ok(guard) = self.buf.lock() else {
+            return String::new();
+        };
+        String::from_utf8_lossy(&guard).trim().to_owned()
+    }
+}
+
+/// 三段式语义化版本号（`major.minor.patch`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SemVer {
+    /// 主版本号。
+    pub major: u32,
+    /// 次版本号。
+    pub minor: u32,
+    /// 修订号。
+    pub patch: u32,
+}
+
+impl SemVer {
+    /// 构造语义化版本号。
+    #[must_use]
+    pub const fn new(major: u32, minor: u32, patch: u32) -> Self {
+        Self {
+            major,
+            minor,
+            patch,
+        }
+    }
+
+    /// 从任意 CLI 版本输出（如 `"codex-cli 0.177.1"` 或 `"v1.5.30"`）中提取首个 `x.y.z` 版本号。
+    #[must_use]
+    pub fn parse_from_output(output: &str) -> Option<Self> {
+        let bytes = output.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_digit()
+                && (i == 0
+                    || !bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1].eq_ignore_ascii_case(&b'v'))
+                && let Some((ver, end)) = parse_triple_at(output, i)
+            {
+                let next_ok =
+                    end >= bytes.len() || (!bytes[end].is_ascii_digit() && bytes[end] != b'.');
+                if next_ok {
+                    return Some(ver);
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+}
+
+impl std::fmt::Display for SemVer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
+    }
+}
+
+fn parse_triple_at(text: &str, start: usize) -> Option<(SemVer, usize)> {
+    let bytes = text.as_bytes();
+    let (major, p1) = take_u32(text, start)?;
+    if bytes.get(p1) != Some(&b'.') {
+        return None;
+    }
+    let (minor, p2) = take_u32(text, p1 + 1)?;
+    if bytes.get(p2) != Some(&b'.') {
+        return None;
+    }
+    let (patch, end) = take_u32(text, p2 + 1)?;
+    Some((SemVer::new(major, minor, patch), end))
+}
+
+fn take_u32(text: &str, start: usize) -> Option<(u32, usize)> {
+    let bytes = text.as_bytes();
+    let mut end = start;
+    while end < bytes.len() && bytes[end].is_ascii_digit() {
+        end += 1;
+    }
+    if end == start {
+        return None;
+    }
+    let value = text[start..end].parse::<u32>().ok()?;
+    Some((value, end))
+}
+
+/// 校验并解析位于工作区 `workspace_root` 之内的目标路径。
+///
+/// 支持相对路径（相对于 `workspace_root`）和绝对路径，且允许目标文件尚未存在
+/// （例如即将新建的子目录和文件）：通过规范化最深已存在祖先目录并规约剩余词法组件，
+/// 严格拦截 `..` 逃逸、跨盘符路径和指向工作区外的符号链接。
+///
+/// # Errors
+///
+/// 当目标路径为空、无法规范化工作区根目录或路径逃逸出 `workspace_root` 时返回 [`AgentError::InvalidConfig`]。
+pub fn resolve_confined_path(
+    workspace_root: &Path,
+    candidate: &Path,
+) -> Result<PathBuf, AgentError> {
+    if candidate.as_os_str().is_empty() {
+        return Err(AgentError::InvalidConfig("目标路径不能为空".into()));
+    }
+    let root_canon = canonicalize_strip_verbatim(workspace_root).map_err(|err| {
+        AgentError::InvalidConfig(format!(
+            "无法规范化工作区根目录 {:?}：{err}",
+            workspace_root
+        ))
+    })?;
+
+    let joined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        root_canon.join(candidate)
+    };
+
+    let resolved = canonicalize_with_nonexistent_tail(&joined)?;
+    if !path_starts_with(&resolved, &root_canon) {
+        return Err(AgentError::InvalidConfig(format!(
+            "路径 {:?} 超出工作区根目录 {:?}，已拒绝访问",
+            candidate, root_canon
+        )));
+    }
+    Ok(resolved)
+}
+
+/// 对可能尚未存在的路径执行规范化：已存在前缀做真实路径解析，未存在后缀做词法规约。
+fn canonicalize_with_nonexistent_tail(path: &Path) -> Result<PathBuf, AgentError> {
+    let mut existing = path.to_path_buf();
+    let mut tail_parts: Vec<std::ffi::OsString> = Vec::new();
+
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        tail_parts.push(name.to_os_string());
+        if !existing.pop() {
+            break;
+        }
+    }
+
+    let mut base = if existing.exists() {
+        canonicalize_strip_verbatim(&existing).map_err(|err| {
+            AgentError::InvalidConfig(format!("无法解析路径 {:?}：{err}", existing))
+        })?
+    } else {
+        strip_verbatim_prefix(&existing)
+    };
+
+    tail_parts.reverse();
+    for part in tail_parts {
+        base.push(part);
+    }
+
+    Ok(normalize_lexical(&base))
+}
+
+/// 词法规约 `.` 与 `..` 组件（不触发磁盘访问）。
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(
+                    out.components().next_back(),
+                    None | Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    out.pop();
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn canonicalize_strip_verbatim(path: &Path) -> io::Result<PathBuf> {
+    Ok(strip_verbatim_prefix(&winc_config::files::canonicalize(
+        path,
+    )?))
+}
+
+/// 去除 Windows 上 `fs::canonicalize` 产生的 `\\?\` 扩展前缀，便于路径比较与展示。
+#[must_use]
+pub(crate) fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str() {
+            if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{rest}"));
+            }
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
+/// 判断 `path` 是否位于 `root` 目录之内（Windows 上按大小写不敏感的组件比较）。
+fn path_starts_with(path: &Path, root: &Path) -> bool {
+    let mut p_iter = path.components();
+    for r_comp in root.components() {
+        let Some(p_comp) = p_iter.next() else {
+            return false;
+        };
+        if !components_equal(p_comp, r_comp) {
+            return false;
+        }
+    }
+    true
+}
+
+fn components_equal(a: Component<'_>, b: Component<'_>) -> bool {
+    #[cfg(windows)]
+    {
+        os_str_eq_ignore_ascii_case(a.as_os_str(), b.as_os_str())
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+#[cfg(windows)]
+fn os_str_eq_ignore_ascii_case(a: &OsStr, b: &OsStr) -> bool {
+    match (a.to_str(), b.to_str()) {
+        (Some(sa), Some(sb)) => sa.eq_ignore_ascii_case(sb),
+        _ => a == b,
+    }
+}
+
+/// 读取合并后的环境变量值（覆盖列表优先于当前进程环境）。
+#[must_use]
+pub(crate) fn effective_env(env_overrides: &[(String, String)], key: &str) -> Option<String> {
+    for (k, v) in env_overrides.iter().rev() {
+        #[cfg(windows)]
+        let matched = k.eq_ignore_ascii_case(key);
+        #[cfg(not(windows))]
+        let matched = k == key;
+        if matched {
+            return Some(v.clone());
+        }
+    }
+    std::env::var(key).ok()
+}
+
+/// 将覆盖表合并为有序键值对（用于向子进程传递或构造额外默认变量）。
+#[must_use]
+pub(crate) fn merge_env_with_default(
+    env_overrides: &[(String, String)],
+    key: &str,
+    default_value: &str,
+) -> Vec<(String, String)> {
+    let mut out = env_overrides.to_vec();
+    let already_set = out.iter().any(|(k, v)| {
+        #[cfg(windows)]
+        let matched = k.eq_ignore_ascii_case(key);
+        #[cfg(not(windows))]
+        let matched = k == key;
+        matched && !v.trim().is_empty()
+    });
+    if !already_set {
+        out.push((key.to_owned(), default_value.to_owned()));
+    }
+    out
+}
+
+/// 检查路径是否为真实存在的可执行文件（非目录）。
+#[must_use]
+pub(crate) fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// 校验显式指定的 `program_override`；若不存在则直接报错而不静默回退。
+///
+/// # Errors
+///
+/// 覆盖路径不存在或不是可执行文件时返回 [`AgentError::BinaryNotFound`]。
+pub(crate) fn validate_program_override(path: &Path) -> Result<PathBuf, AgentError> {
+    if is_executable_file(path) {
+        return Ok(path.to_path_buf());
+    }
+    Err(AgentError::BinaryNotFound(format!(
+        "显式指定的可执行文件不存在或不可执行：{:?}",
+        path
+    )))
+}
+
+/// 在 `PATH` 中按顺序查找候选文件名（Windows 优先 `.exe` / `.cmd`，避免选中受 `ExecutionPolicy` 限制的 `.ps1`）。
+#[must_use]
+pub(crate) fn find_in_path(names: &[&str], env_overrides: &[(String, String)]) -> Option<PathBuf> {
+    let path_var = effective_env(env_overrides, "PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        for name in names {
+            let candidate = dir.join(name);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// 构造 `BTreeMap` 形式的环境视图，便于在测试或诊断中检索变量。
+#[must_use]
+#[allow(dead_code)]
+pub(crate) fn env_map(env_overrides: &[(String, String)]) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for (k, v) in env_overrides {
+        map.insert(k.clone(), v.clone());
+    }
+    map
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code, reason = "查询独立进程组组长 PID 是否已被回收复用")]
+fn may_signal_group(group: libc::pid_t, reaped: bool) -> bool {
+    // SAFETY: `getpgid` 仅做只读查询，不访问调用方内存。
+    !reaped
+        || (unsafe { libc::getpgid(group) } == -1
+            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH))
+}
+
+/// 创建带有 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 标志的 Windows 作业对象并绑定 `child`。
+#[cfg(windows)]
+#[allow(
+    unsafe_code,
+    reason = "调用 Win32 JobObject API 确保关闭或终止时一并结束所有派生进程"
+)]
+fn job_for(child: &Child) -> Option<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+
+    // SAFETY: 两个指针参数均允许为空，表示默认安全属性与匿名作业对象。
+    let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: `raw` 为刚创建的有效句柄，由 `OwnedHandle` 独占并在释放时关闭。
+    let job = unsafe { OwnedHandle::from_raw_handle(raw) };
+    // SAFETY: 全零是 `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` 的有效初始值。
+    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    let size = u32::try_from(std::mem::size_of_val(&limits)).ok()?;
+    // SAFETY: 指向局部结构体 `limits`，大小与类型严格匹配且在调用期间存活。
+    let set = unsafe {
+        SetInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectExtendedLimitInformation,
+            std::ptr::from_ref(&limits).cast(),
+            size,
+        )
+    };
+    // SAFETY: `job` 与 `child` 句柄在调用期间均有效。
+    let assigned = set != 0
+        && unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } != 0;
+    assigned.then_some(job)
+}
