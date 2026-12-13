@@ -152,6 +152,12 @@ pub trait PairAgent: Send {
 
     /// 返回该智能体当前是否处于活跃推理/编辑回合中。
     fn is_turn_active(&self) -> bool;
+
+    /// 同步关闭底层智能体进程并等待其释放工作目录句柄。
+    ///
+    /// 默认为空操作以保持对轻量模拟实现的兼容；实际子进程适配器应在此终止子进程树并等待退出，
+    /// 避免在 Windows 上清理 `agent-a/` 与 `agent-b/` 时触发 `ERROR_SHARING_VIOLATION`（`os error 32`）。
+    fn shutdown(&mut self) {}
 }
 
 /// 时间线活动对应的 `dev-worktree/` 跳转目标位置。
@@ -960,19 +966,21 @@ impl PairSession {
     /// 将已验证收敛的 `dev-worktree/` 改动作为单个提交交付到主仓库目标本地分支，并清理沙盒。
     ///
     /// 调用前必须先完成 [`Self::request_finish`] 进入 [`PairSessionState::ReadyForDelivery`]。
-    /// 交付前会自动释放文件监视器以防止 Windows 目录句柄占用。
+    /// 仅在主仓库目标分支创建成功后才停止文件监视器、同步关闭两个智能体并执行尽力而为清理，
+    /// 绝不因目录锁占用而将已成功的分支交付报错。
     ///
     /// # Errors
     ///
     /// 当会话尚未进入 [`PairSessionState::ReadyForDelivery`] 或 Git 交付失败时返回 [`PairError`]。
     pub fn deliver_branch(mut self, commit_message: &str) -> Result<DeliveredBranch, PairError> {
-        self.try_deliver_branch(commit_message)
+        self.try_deliver_branch_with_options(None, commit_message, false)
     }
 
-    /// 借用式交付本地单提交分支：失败时保留活跃会话、沙盒目录与文件监视器，支持修改提交信息重试
-    /// 或调用 [`Self::resume_development`] 继续开发。
+    /// 借用式交付本地单提交分支：失败时保留活跃会话、智能体、沙盒目录与文件监视器，支持修改提交信息
+    /// 或目标分支名重试，或调用 [`Self::resume_development`] 继续开发。
     ///
-    /// 仅当目标分支在主仓库中创建成功并完成沙盒清理时返回 `Ok(DeliveredBranch)`。
+    /// 一旦目标分支在主仓库中创建成功，会先停止文件监视器并同步调用 `agent_a.shutdown()` 与
+    /// `agent_b.shutdown()`，再执行尽力而为沙盒清理，绝不因目录锁占用而返回 `Err`。
     ///
     /// # Errors
     ///
@@ -981,31 +989,66 @@ impl PairSession {
         &mut self,
         commit_message: &str,
     ) -> Result<DeliveredBranch, PairError> {
-        self.ensure_state(PairSessionState::ReadyForDelivery)?;
-        // Windows 清理沙盒前先释放 `notify` 监视句柄；若交付失败则在返回前重新启动监视器。
-        let had_watcher = self.sync_engine.is_watcher_running();
-        self.sync_engine.stop_watcher();
-        match self.sandbox.try_deliver_local_branch(commit_message) {
-            Ok(delivered) => Ok(delivered),
-            Err(err) => {
-                if had_watcher {
-                    let _ = self.sync_engine.start_watcher();
-                }
-                Err(err)
-            }
-        }
+        self.try_deliver_branch_with_options(None, commit_message, false)
     }
 
-    /// 取消结对会话，中止双方智能体、释放文件监视器并清理整个三目录沙盒。
+    /// 带选项的借用式原子分支交付：
+    /// 1. 校验会话处于 [`PairSessionState::ReadyForDelivery`]；
+    /// 2. 先仅执行 Git 提交与 `git branch` 创建（支持 `target_branch` 临时改名与幂等提交复用/修订）；
+    ///    若 Git 步骤失败，文件监视器与双方智能体均保持完好，可直接改名重试或恢复开发；
+    /// 3. 仅在 `git branch` 成功后依次停止文件监视器、同步关闭两个智能体（[`PairAgent::shutdown`]），
+    ///    再调用 [`PairSandbox::retire_and_cleanup_best_effort`]（当 `keep_dev_worktree` 为 `true` 时
+    ///    原样保留 `dev-worktree/` 并写入 `.winc-pair-retired` 墓碑供后续延迟回收），永不因清理失败报错。
     ///
     /// # Errors
     ///
-    /// 当沙盒清理失败时返回 [`PairError`]。
-    pub fn cancel(mut self) -> Result<(), PairError> {
+    /// 当会话尚未进入 [`PairSessionState::ReadyForDelivery`]、目标分支非法/已存在、相对基线无改动或
+    /// Git 执行失败时返回 [`PairError`]。
+    pub fn try_deliver_branch_with_options(
+        &mut self,
+        target_branch: Option<&str>,
+        commit_message: &str,
+        keep_dev_worktree: bool,
+    ) -> Result<DeliveredBranch, PairError> {
+        self.ensure_state(PairSessionState::ReadyForDelivery)?;
+        let delivered = self
+            .sandbox
+            .deliver_git_branch_only(target_branch, commit_message)?;
+        self.sync_engine.stop_watcher();
+        self.agent_a.shutdown();
+        self.agent_b.shutdown();
+        self.sandbox
+            .retire_and_cleanup_best_effort(keep_dev_worktree);
+        Ok(delivered)
+    }
+
+    /// 取消结对会话，先中止并同步关闭双方智能体与文件监视器，再尽力退役清理三目录沙盒。
+    ///
+    /// # Errors
+    ///
+    /// 为保持调用方兼容性保留 `Result` 返回类型；退役清理采用非致命尽力而为策略，始终返回 `Ok(())`。
+    pub fn cancel(self) -> Result<(), PairError> {
+        self.cancel_with_options(false)
+    }
+
+    /// 带选项取消结对会话：先取消回合、停止文件监视器并同步关闭双方智能体，再按
+    /// `keep_dev_worktree` 执行尽力而为退役清理。
+    ///
+    /// 当 `keep_dev_worktree` 为 `true` 时，保留 `dev-worktree/` 不动以免破坏已打开的编辑器标签页，
+    /// 并写入 `.winc-pair-retired` 墓碑供 [`PairSandbox::sweep_retired_sandboxes`] 稍后回收。
+    ///
+    /// # Errors
+    ///
+    /// 为保持调用方兼容性保留 `Result` 返回类型；退役清理采用非致命尽力而为策略，始终返回 `Ok(())`。
+    pub fn cancel_with_options(mut self, keep_dev_worktree: bool) -> Result<(), PairError> {
         let _ = self.agent_a.cancel();
         let _ = self.agent_b.cancel();
         self.sync_engine.stop_watcher();
-        self.sandbox.cleanup()
+        self.agent_a.shutdown();
+        self.agent_b.shutdown();
+        self.sandbox
+            .retire_and_cleanup_best_effort(keep_dev_worktree);
+        Ok(())
     }
 
     /// 校验会话处于指定状态。

@@ -54,6 +54,9 @@ pub(crate) const EXCLUDED_NAMES: [&str; 8] = [
 /// 默认验证命令超时时间（120 秒）。
 pub const DEFAULT_VERIFY_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// 写入已退役沙盒目录的墓碑标记文件名，供 [`PairSandbox::sweep_retired_sandboxes`] 延迟回收。
+pub const RETIRED_MARKER_FILE: &str = ".winc-pair-retired";
+
 /// 用于生成同一进程内唯一会话标识的自增序号。
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -329,32 +332,293 @@ impl PairSandbox {
         })
     }
 
-    /// 将 `dev-worktree/` 中的全部改动整理为单个提交，在主仓库创建目标本地分支，并清理沙盒。
+    /// 将 `dev-worktree/` 中的全部改动整理为单个提交，在主仓库创建目标本地分支，并执行尽力而为的沙盒清理。
     ///
     /// 主仓库当前检出的分支及其未提交的工作区文件全程不受影响。
+    /// 一旦主仓库 `git branch` 创建成功，后续目录清理采用尽力而为策略，绝不因文件占用而返回错误。
     ///
     /// # Errors
     ///
-    /// 当目标分支已存在、相对基线没有改动（[`PairError::EmptyDelivery`]）、`git commit` /
-    /// `git branch` 执行失败或沙盒清理失败时返回 [`PairError`]。
-    pub fn deliver_local_branch(self, commit_message: &str) -> Result<DeliveredBranch, PairError> {
-        self.try_deliver_local_branch(commit_message)
+    /// 当目标分支非法或已存在、相对基线没有改动（[`PairError::EmptyDelivery`]）或 `git commit` /
+    /// `git branch` 执行失败时返回 [`PairError`]。
+    pub fn deliver_local_branch(
+        mut self,
+        commit_message: &str,
+    ) -> Result<DeliveredBranch, PairError> {
+        self.try_deliver_local_branch_with_options(None, commit_message, false)
     }
 
-    /// 借用式交付本地分支：先完成目标分支校验、暂存、提交与创建本地分支，全部成功后再清理沙盒。
+    /// 借用式交付本地分支：先完成目标分支校验、暂存、提交与创建本地分支，全部成功后再执行尽力而为的沙盒清理。
     ///
     /// 若在创建目标分支前任一步失败，本方法保留完整三目录沙盒与工作树修改内容，方便调用方
-    /// 修改提交信息重试交付或切回继续开发。
+    /// 修改提交信息或分支名重试交付，或切回继续开发。一旦 `git branch` 创建成功，绝不因目录清理失败而返回 `Err`。
     ///
     /// # Errors
     ///
-    /// 当目标分支已存在、相对基线没有改动（[`PairError::EmptyDelivery`]）、`git commit` /
-    /// `git branch` 执行失败或沙盒清理失败时返回 [`PairError`]。
+    /// 当目标分支非法或已存在、相对基线没有改动（[`PairError::EmptyDelivery`]）或 `git commit` /
+    /// `git branch` 执行失败时返回 [`PairError`]。
     pub fn try_deliver_local_branch(
         &self,
         commit_message: &str,
     ) -> Result<DeliveredBranch, PairError> {
-        validate_target_branch(&self.repo_root, &self.target_branch)?;
+        let delivered = self.deliver_git_branch_core(&self.target_branch, commit_message)?;
+        self.retire_and_cleanup_best_effort(false);
+        Ok(delivered)
+    }
+
+    /// 带选项的借用式交付本地分支：支持临时覆写目标分支名、幂等复用/修订提交，并在分支创建成功后
+    /// 根据 `keep_dev_worktree` 执行非阻塞尽力而为清理。
+    ///
+    /// - `target_branch_override`：当为 `Some(name)` 时改用新的目标分支名（解决分支重名碰撞时无需重建沙盒），
+    ///   分支创建成功后会同步更新 `self.target_branch()`；
+    /// - `keep_dev_worktree`：为 `true` 时保留 `dev-worktree/` 原样不动（保护用户已打开的查看/监视标签页），
+    ///   仅写入 `.winc-pair-retired` 墓碑并尽力删除 `agent-a/` 与 `agent-b/`；
+    /// - 一旦 `git branch` 在主仓库创建成功，**绝不**因目录锁占用（如 Windows `os error 32`）返回错误。
+    ///
+    /// # Errors
+    ///
+    /// 当目标分支非法或已存在、相对基线没有改动（[`PairError::EmptyDelivery`]）或 `git commit` /
+    /// `git branch` 执行失败时返回 [`PairError`]。
+    pub fn try_deliver_local_branch_with_options(
+        &mut self,
+        target_branch_override: Option<&str>,
+        commit_message: &str,
+        keep_dev_worktree: bool,
+    ) -> Result<DeliveredBranch, PairError> {
+        let delivered = self.deliver_git_branch_only(target_branch_override, commit_message)?;
+        self.retire_and_cleanup_best_effort(keep_dev_worktree);
+        Ok(delivered)
+    }
+
+    /// 仅执行原子 Git 分支交付（校验分支、幂等生成单提交、在主仓库创建目标分支），不清理任何目录。
+    ///
+    /// 供 [`crate::PairSession::try_deliver_branch_with_options`] 在分支成功落盘后再依次停止文件监视器、
+    /// 同步关闭两个智能体进程并调用 [`Self::retire_and_cleanup_best_effort`]。
+    ///
+    /// - 若先前尝试已将 `dev-worktree` 的 `HEAD` 移至 `base_oid` 之外，则自动复用/修订该单个提交
+    ///   （`git commit --amend -m <commit_message>`），避免重试改名时误报 [`PairError::EmptyDelivery`]；
+    /// - 若 `git branch` 创建失败，会自动执行 `git reset --mixed <base_oid>` 回滚 `dev-worktree` 的 `HEAD`
+    ///   以保留全部代码改动供后续重试。
+    ///
+    /// # Errors
+    ///
+    /// 当目标分支非法或已存在、相对基线没有改动（[`PairError::EmptyDelivery`]）或 `git commit` /
+    /// `git branch` 执行失败时返回 [`PairError`]。
+    pub fn deliver_git_branch_only(
+        &mut self,
+        target_branch_override: Option<&str>,
+        commit_message: &str,
+    ) -> Result<DeliveredBranch, PairError> {
+        let effective_branch = target_branch_override
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.target_branch.clone());
+        let delivered = self.deliver_git_branch_core(&effective_branch, commit_message)?;
+        self.target_branch = effective_branch;
+        Ok(delivered)
+    }
+
+    /// 尽力而为删除 `agent-a/` 与 `agent-b/` 两个纯文件副本目录；忽略瞬时锁或权限错误，永不失败。
+    pub fn cleanup_agent_dirs_best_effort(&self) {
+        if self.agent_a_dir.exists() {
+            let _ = remove_dir_with_retry(&self.agent_a_dir);
+        }
+        if self.agent_b_dir.exists() {
+            let _ = remove_dir_with_retry(&self.agent_b_dir);
+        }
+    }
+
+    /// 将当前沙盒标记为已退役（写入 `.winc-pair-retired` 墓碑）并执行非阻塞尽力而为清理。
+    ///
+    /// 1. 先在 `storage_dir` 写入 `.winc-pair-retired` 墓碑标记，确保后续延迟 GC 可识别并回收；
+    /// 2. 尽力删除 `agent-a/` 与 `agent-b/`；
+    /// 3. 若 `keep_dev_worktree` 为 `true`，完全不触碰 `dev-worktree/`，保护已打开的编辑器标签页、
+    ///    LSP 与外部监视器；若为 `false`，则尽力注销并删除 `dev-worktree/`（遇到 Windows `os error 32`
+    ///    等锁占用时静默吞掉错误，留给 [`Self::sweep_retired_sandboxes`] 稍后回收）；
+    /// 4. 仅当三个子目录全部不存在时才删除整个 `storage_dir`（连同墓碑一并清除）。
+    pub fn retire_and_cleanup_best_effort(&self, keep_dev_worktree: bool) {
+        self.write_retired_marker();
+        self.cleanup_agent_dirs_best_effort();
+
+        if !keep_dev_worktree {
+            if self.dev_worktree.exists() {
+                let remove_res = run_git(
+                    &self.repo_root,
+                    &[
+                        OsStr::new("worktree"),
+                        OsStr::new("remove"),
+                        OsStr::new("--force"),
+                        self.dev_worktree.as_os_str(),
+                    ],
+                    None,
+                );
+                if remove_res.is_err() && self.dev_worktree.exists() {
+                    let _ = remove_dir_with_retry(&self.dev_worktree);
+                    let _ = run_git(
+                        &self.repo_root,
+                        &[OsStr::new("worktree"), OsStr::new("prune")],
+                        None,
+                    );
+                }
+            } else {
+                let _ = run_git(
+                    &self.repo_root,
+                    &[OsStr::new("worktree"), OsStr::new("prune")],
+                    None,
+                );
+            }
+        }
+
+        if !self.agent_a_dir.exists()
+            && !self.agent_b_dir.exists()
+            && !self.dev_worktree.exists()
+            && self.storage_dir.exists()
+        {
+            let _ = remove_dir_with_retry(&self.storage_dir);
+        }
+    }
+
+    /// 延迟非阻塞垃圾回收：扫描已写入 `.winc-pair-retired` 墓碑的历史退役沙盒并尽力清理。
+    ///
+    /// - 仅扫描 `<storage_parent>/pair-*` 中存在 `.winc-pair-retired` 文件的目录，绝不触碰活跃会话；
+    /// - 凡 `dev-worktree` 与 `protected_paths` 中任意路径相同或是其祖先目录（例如用户仍打开的标签页、
+    ///   工作区根目录或终端），跳过 `dev-worktree/` 与会话目录（仍会顺带清理残留的 `agent-a/`、`agent-b/`）；
+    /// - 单次非阻塞尝试，忽略任何仍被外部进程占用的锁错误；若有任意工作树被成功删除，则在末尾执行
+    ///   一次 `git worktree prune`。
+    /// - 返回本次完全回收删除的退役沙盒目录数量。
+    #[must_use]
+    pub fn sweep_retired_sandboxes(
+        repo_root: &Path,
+        storage_root: Option<&Path>,
+        protected_paths: &[PathBuf],
+    ) -> usize {
+        let Ok(norm_repo) = normalize_path(repo_root) else {
+            return 0;
+        };
+        let storage_parent = match storage_root {
+            Some(root) => {
+                if !root.is_dir() {
+                    return 0;
+                }
+                normalize_path(root).unwrap_or_else(|_| root.to_path_buf())
+            }
+            None => {
+                let Some(default_dir) = existing_default_storage_root(&norm_repo) else {
+                    return 0;
+                };
+                default_dir
+            }
+        };
+
+        let norm_protected: Vec<PathBuf> = protected_paths
+            .iter()
+            .map(|p| normalize_path_best_effort(p))
+            .collect();
+
+        let Ok(entries) = fs::read_dir(&storage_parent) else {
+            return 0;
+        };
+
+        let mut swept = 0usize;
+        let mut any_worktree_removed = false;
+
+        for entry in entries.flatten() {
+            let entry_path = entry.path();
+            if !entry_path.is_dir() {
+                continue;
+            }
+            let Some(name) = entry_path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.starts_with("pair-") {
+                continue;
+            }
+            let marker = entry_path.join(RETIRED_MARKER_FILE);
+            if !marker.is_file() {
+                continue;
+            }
+
+            let agent_a = entry_path.join("agent-a");
+            let agent_b = entry_path.join("agent-b");
+            let dev_worktree = entry_path.join("dev-worktree");
+
+            if agent_a.exists() {
+                let _ = fs::remove_dir_all(&agent_a);
+            }
+            if agent_b.exists() {
+                let _ = fs::remove_dir_all(&agent_b);
+            }
+
+            let norm_dev = normalize_path_best_effort(&dev_worktree);
+            if is_dev_worktree_protected(&norm_dev, &norm_protected) {
+                continue;
+            }
+
+            if dev_worktree.exists() {
+                let remove_res = run_git(
+                    &norm_repo,
+                    &[
+                        OsStr::new("worktree"),
+                        OsStr::new("remove"),
+                        OsStr::new("--force"),
+                        dev_worktree.as_os_str(),
+                    ],
+                    None,
+                );
+                if remove_res.is_err() && dev_worktree.exists() {
+                    let _ = fs::remove_dir_all(&dev_worktree);
+                }
+                if !dev_worktree.exists() {
+                    any_worktree_removed = true;
+                }
+            }
+
+            if !agent_a.exists() && !agent_b.exists() && !dev_worktree.exists() {
+                let _ = fs::remove_dir_all(&entry_path);
+                if !entry_path.exists() {
+                    swept += 1;
+                }
+            }
+        }
+
+        if any_worktree_removed {
+            let _ = run_git(
+                &norm_repo,
+                &[OsStr::new("worktree"), OsStr::new("prune")],
+                None,
+            );
+        }
+
+        swept
+    }
+
+    /// 取消结对会话时退役并尽力清理整个三目录沙盒，并从主仓库注销 `dev-worktree/`。
+    ///
+    /// 采用非致命尽力而为清理：若外部进程正占用 `dev-worktree/`，会保留 `.winc-pair-retired`
+    /// 墓碑供后续延迟回收而不会抛出错误。
+    ///
+    /// # Errors
+    ///
+    /// 为保持调用方兼容性保留 `Result` 返回类型；当前采用尽力而为退役清理，始终返回 `Ok(())`。
+    pub fn cleanup(self) -> Result<(), PairError> {
+        self.retire_and_cleanup_best_effort(false);
+        Ok(())
+    }
+
+    /// 在 `dev-worktree/` 中执行原子提交与主仓库分支创建核心流程（不触碰目录清理）。
+    fn deliver_git_branch_core(
+        &self,
+        effective_branch: &str,
+        commit_message: &str,
+    ) -> Result<DeliveredBranch, PairError> {
+        validate_target_branch(&self.repo_root, effective_branch)?;
+
+        let head_out = run_git(
+            &self.dev_worktree,
+            &[OsStr::new("rev-parse"), OsStr::new("HEAD")],
+            None,
+        )?;
+        let current_head = String::from_utf8_lossy(&head_out.stdout).trim().to_owned();
+        let already_committed_ahead = current_head != self.base_oid;
 
         run_git(
             &self.dev_worktree,
@@ -366,19 +630,45 @@ impl PairSandbox {
             .args(["diff", "--cached", "--quiet"])
             .status()
             .map_err(|e| PairError::io("检查暂存区改动失败", e))?;
-        if staged_clean.success() {
-            return Err(PairError::EmptyDelivery);
-        }
 
-        run_git(
-            &self.dev_worktree,
-            &[
-                OsStr::new("commit"),
-                OsStr::new("-m"),
-                OsStr::new(commit_message),
-            ],
-            None,
-        )?;
+        if staged_clean.success() {
+            if !already_committed_ahead {
+                return Err(PairError::EmptyDelivery);
+            }
+            // 先前尝试已形成相对 `base_oid` 的单个提交：幂等修订提交信息以复用该提交，
+            // 避免因重命名目标分支重试时误报 `EmptyDelivery`。
+            run_git(
+                &self.dev_worktree,
+                &[
+                    OsStr::new("commit"),
+                    OsStr::new("--amend"),
+                    OsStr::new("-m"),
+                    OsStr::new(commit_message),
+                ],
+                None,
+            )?;
+        } else if already_committed_ahead {
+            run_git(
+                &self.dev_worktree,
+                &[
+                    OsStr::new("commit"),
+                    OsStr::new("--amend"),
+                    OsStr::new("-m"),
+                    OsStr::new(commit_message),
+                ],
+                None,
+            )?;
+        } else {
+            run_git(
+                &self.dev_worktree,
+                &[
+                    OsStr::new("commit"),
+                    OsStr::new("-m"),
+                    OsStr::new(commit_message),
+                ],
+                None,
+            )?;
+        }
 
         let commit_out = run_git(
             &self.dev_worktree,
@@ -393,7 +683,7 @@ impl PairSandbox {
             &self.repo_root,
             &[
                 OsStr::new("branch"),
-                OsStr::new(&self.target_branch),
+                OsStr::new(effective_branch),
                 OsStr::new(&commit_oid),
             ],
             None,
@@ -410,36 +700,30 @@ impl PairSandbox {
             return Err(err);
         }
 
-        cleanup_paths(
-            &self.repo_root,
-            &self.storage_dir,
-            &self.dev_worktree,
-            &self.agent_a_dir,
-            &self.agent_b_dir,
-        )?;
-
         Ok(DeliveredBranch {
             repo_root: self.repo_root.clone(),
-            target_branch: self.target_branch.clone(),
+            target_branch: effective_branch.to_owned(),
             base_oid: self.base_oid.clone(),
             commit_oid,
             commit_message: commit_message.to_owned(),
         })
     }
 
-    /// 取消结对会话时销毁整个三目录沙盒，并从主仓库注销 `dev-worktree/`。
-    ///
-    /// # Errors
-    ///
-    /// 当注销工作树或删除沙盒目录失败时返回 [`PairError`]。
-    pub fn cleanup(self) -> Result<(), PairError> {
-        cleanup_paths(
-            &self.repo_root,
-            &self.storage_dir,
-            &self.dev_worktree,
-            &self.agent_a_dir,
-            &self.agent_b_dir,
-        )
+    /// 在 `storage_dir` 写入 `.winc-pair-retired` 墓碑标记文件（尽力而为，忽略 I/O 错误）。
+    fn write_retired_marker(&self) {
+        if !self.storage_dir.exists() {
+            return;
+        }
+        let retired_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        let payload = format!(
+            "repo_root={}\ndev_worktree={}\ntarget_branch={}\nretired_at_ms={retired_at_ms}\n",
+            self.repo_root.display(),
+            self.dev_worktree.display(),
+            self.target_branch,
+        );
+        let _ = fs::write(self.storage_dir.join(RETIRED_MARKER_FILE), payload);
     }
 
     /// 使用临时索引文件计算 `dev-worktree/` 相对 `base_oid` 的全部文件变更与统一差异文本。
@@ -628,6 +912,53 @@ fn default_storage_root(repo_root: &Path) -> Result<PathBuf, PairError> {
     fs::create_dir_all(&root)
         .map_err(|e| PairError::io(format!("创建默认沙盒根目录 `{}` 失败", root.display()), e))?;
     Ok(root)
+}
+
+/// 查找默认沙盒父目录 `<repo_parent>/<repo_name>.pair`（不自动创建）。
+fn existing_default_storage_root(repo_root: &Path) -> Option<PathBuf> {
+    let parent = repo_root.parent()?;
+    let name = repo_root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("repo");
+    let root = parent.join(format!("{name}.pair"));
+    if root.is_dir() {
+        Some(normalize_path_best_effort(&root))
+    } else {
+        None
+    }
+}
+
+/// 尽力规范化路径（目录已删除或无权访问时回退到原路径）。
+fn normalize_path_best_effort(path: &Path) -> PathBuf {
+    winc_config::files::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// 判断退役沙盒的 `dev-worktree` 是否被任意受保护路径（打开的标签页、工作区或终端）引用。
+fn is_dev_worktree_protected(dev_worktree: &Path, protected_paths: &[PathBuf]) -> bool {
+    let dev_key = comparable_path_key(dev_worktree);
+    if dev_key.is_empty() {
+        return false;
+    }
+    let dev_prefix = format!("{dev_key}/");
+    protected_paths.iter().any(|prot| {
+        let prot_key = comparable_path_key(prot);
+        prot_key == dev_key || prot_key.starts_with(&dev_prefix)
+    })
+}
+
+/// 生成跨平台统一分隔符的路径比较键（Windows 上不区分大小写）。
+fn comparable_path_key(path: &Path) -> String {
+    let s = path.to_string_lossy().replace('\\', "/");
+    let trimmed = s.trim_end_matches('/');
+    #[cfg(windows)]
+    {
+        trimmed.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        trimmed.to_owned()
+    }
 }
 
 /// 生成唯一的沙盒会话标识符。
