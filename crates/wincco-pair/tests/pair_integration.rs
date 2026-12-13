@@ -5,7 +5,7 @@
 //! 2. 纯 Rust RGA 序列 CRDT 任意乱序排列收敛与合并坐标系行号映射；
 //! 3. `SearchBox.tsx` 三方并发编辑收敛、Windows `\r\n` 换行保留与零回声循环；
 //! 4. 新建文件、删除传播、二进制跳过与 `notify` 实时监视器同步；
-//! 5. 整文件并发覆写冲突保留双方原文与手动裁决收敛；
+//! 5. 同行/重叠/整文件并发修改、并发新建文件与 Modify-Wins 并发删改的纯 RGA CRDT 自动无冲突收敛；
 //! 6. 平等结对伙伴交互协议、防乒乓循环保护与实时 `PeerPresence` 更新；
 //! 7. 完整模拟 `SearchBox` `a` vs `ab` 异步高亮竞态结对会话、验证、恢复开发与本地单提交分支交付。
 
@@ -622,59 +622,237 @@ fn sync_engine_handles_new_file_deletion_binary_skip_and_live_watcher() {
 }
 
 #[test]
-fn ambiguous_whole_file_overwrite_emits_sync_conflict_and_preserves_both_sides() {
-    let tmp = TempDirGuard::new("sync-conflict");
+fn concurrent_overlapping_same_line_and_whole_file_edits_converge_via_crdt() {
+    let tmp = TempDirGuard::new("crdt-overlap-whole");
     let repo = tmp.path().join("repo");
     let storage = tmp.path().join("storage");
 
-    let base = "export function calc(x: number) {\n  return x + 1;\n}\n";
-    init_temp_repo(&repo, &[("src/calc.ts", base.as_bytes())]);
+    let base_line = "const greeting = \"hello world\";\n";
+    let base_calc = "export function calc(x: number) {\n  return x + 1;\n}\n";
+    init_temp_repo(
+        &repo,
+        &[
+            ("src/line.ts", base_line.as_bytes()),
+            ("src/calc.ts", base_calc.as_bytes()),
+        ],
+    );
 
-    let sandbox = PairSandbox::create(&repo, None, "feature/conflict", Some(&storage)).unwrap();
+    // 1. 同一行并发编辑 + 整文件并发覆写：全部通过 RGA CRDT 自动收敛，零冲突且零回声循环。
+    let sandbox = PairSandbox::create(&repo, None, "feature/crdt-overlap", Some(&storage)).unwrap();
     let mut engine = SyncEngine::new(&sandbox).unwrap();
 
+    // 同一行并发编辑：AgentA 改前缀，AgentB 改后缀。
+    fs::write(
+        sandbox.agent_a_dir().join("src/line.ts"),
+        "export const greeting = \"hello world\";\n",
+    )
+    .unwrap();
+    fs::write(
+        sandbox.agent_b_dir().join("src/line.ts"),
+        "const greeting = \"hello CRDT!\";\n",
+    )
+    .unwrap();
+
+    let rel_line = Path::new("src/line.ts");
+    let outcome_line = engine
+        .sync_file_from(ReplicaSite::AgentA, rel_line)
+        .unwrap();
+    let spans_line = match outcome_line {
+        SyncOutcome::Synced { edit_spans, .. } => edit_spans,
+        other => panic!("同行并发修改应自动 CRDT 收敛，实际：{other:?}"),
+    };
+    assert_eq!(spans_line.len(), 2);
+
+    let line_dev = fs::read(sandbox.dev_worktree().join(rel_line)).unwrap();
+    let line_a = fs::read(sandbox.agent_a_dir().join(rel_line)).unwrap();
+    let line_b = fs::read(sandbox.agent_b_dir().join(rel_line)).unwrap();
+    assert_eq!(line_dev, line_a);
+    assert_eq!(line_a, line_b);
+    let merged_line = String::from_utf8(line_dev).unwrap();
+    assert!(merged_line.contains("export "));
+    assert!(merged_line.contains("CRDT!"));
+
+    // 整文件并发覆写：AgentA 与 AgentB 彻底重写 `src/calc.ts`。
     let side_a = "export class CalculatorA {\n  run(n: number) { return n * 2; }\n}\n";
     let side_b = "export const calcB = (value: number) => value - 10;\n// complete rewrite\n";
-
     fs::write(sandbox.agent_a_dir().join("src/calc.ts"), side_a).unwrap();
     fs::write(sandbox.agent_b_dir().join("src/calc.ts"), side_b).unwrap();
 
-    let rel = Path::new("src/calc.ts");
-    let outcome = engine.sync_file_from(ReplicaSite::AgentA, rel).unwrap();
-    let conflict = match outcome {
-        SyncOutcome::Conflict(c) => c,
-        other => panic!("并发整文件覆写必须触发 SyncConflict，实际：{other:?}"),
+    let rel_calc = Path::new("src/calc.ts");
+    let outcome_calc = engine
+        .sync_file_from(ReplicaSite::AgentA, rel_calc)
+        .unwrap();
+    let spans_calc = match outcome_calc {
+        SyncOutcome::Synced { edit_spans, .. } => edit_spans,
+        other => panic!("整文件并发覆写应自动 CRDT 收敛，实际：{other:?}"),
     };
+    assert_eq!(spans_calc.len(), 2);
 
-    assert_eq!(conflict.rel_path, PathBuf::from("src/calc.ts"));
-    assert_eq!(conflict.base_text, base);
-    assert_eq!(conflict.side_a_text, side_a);
-    assert_eq!(conflict.side_b_text, side_b);
-    assert!(!conflict.merged_preview.is_empty());
+    let calc_dev = fs::read(sandbox.dev_worktree().join(rel_calc)).unwrap();
+    let calc_a = fs::read(sandbox.agent_a_dir().join(rel_calc)).unwrap();
+    let calc_b = fs::read(sandbox.agent_b_dir().join(rel_calc)).unwrap();
+    assert_eq!(calc_dev, calc_a);
+    assert_eq!(calc_a, calc_b);
+    assert!(!calc_dev.is_empty());
 
-    // 双方磁盘原文必须完整保留，不能被静默覆盖。
-    assert_eq!(
-        fs::read_to_string(sandbox.agent_a_dir().join(rel)).unwrap(),
-        side_a
-    );
-    assert_eq!(
-        fs::read_to_string(sandbox.agent_b_dir().join(rel)).unwrap(),
-        side_b
-    );
-    assert!(!engine.flush_and_check_converged().unwrap());
-    assert_eq!(engine.conflicts().len(), 1);
-
-    // 人工裁决后三目录重新收敛。
-    let resolved = "export function calc(x: number) {\n  return x * 2 - 10;\n}\n";
-    engine.resolve_conflict(rel, resolved).unwrap();
-    assert!(engine.conflicts().is_empty());
+    // 回声检查：再次触发所有站点同步不得产生额外磁盘写回。
+    let writes_before = engine.metrics().writeback_count;
+    for site in ReplicaSite::all() {
+        for rel in [rel_line, rel_calc] {
+            let echo = engine.sync_file_from(site, rel).unwrap();
+            assert!(
+                matches!(echo, SyncOutcome::EchoSuppressed | SyncOutcome::NoChange),
+                "写回回声应被静默抑制，实际：{echo:?}"
+            );
+        }
+    }
+    assert_eq!(engine.metrics().writeback_count, writes_before);
     assert!(engine.flush_and_check_converged().unwrap());
+
+    // 2. 确定性验证：在独立镜像沙盒中从 `AgentB` 先触发同步，必须收敛到逐字节完全一致的结果。
+    let sandbox2 =
+        PairSandbox::create(&repo, None, "feature/crdt-overlap-mirror", Some(&storage)).unwrap();
+    let mut engine2 = SyncEngine::new(&sandbox2).unwrap();
+    fs::write(sandbox2.agent_a_dir().join(rel_calc), side_a).unwrap();
+    fs::write(sandbox2.agent_b_dir().join(rel_calc), side_b).unwrap();
+    assert!(matches!(
+        engine2
+            .sync_file_from(ReplicaSite::AgentB, rel_calc)
+            .unwrap(),
+        SyncOutcome::Synced { .. }
+    ));
+    let mirror_dev = fs::read(sandbox2.dev_worktree().join(rel_calc)).unwrap();
+    assert_eq!(
+        mirror_dev, calc_dev,
+        "不同触发顺序必须收敛到完全一致的字节序列"
+    );
+    assert!(engine2.flush_and_check_converged().unwrap());
+
+    sandbox.cleanup().unwrap();
+    sandbox2.cleanup().unwrap();
+}
+
+#[test]
+fn concurrent_brand_new_file_creation_converges_deterministically_across_replicas() {
+    let tmp = TempDirGuard::new("crdt-new-file");
+    let repo = tmp.path().join("repo");
+    let storage = tmp.path().join("storage");
+    init_temp_repo(&repo, &[("src/index.ts", b"export const ok = true;\n")]);
+
+    let rel = Path::new("src/concurrent_new.ts");
+    let content_a = "export function fromA(): number { return 1; }\n";
+    let content_b = "export function fromB(): number { return 2; }\n";
+
+    // 沙盒 1：从 AgentA 触发同步。
+    let sandbox1 = PairSandbox::create(&repo, None, "feature/new-file-1", Some(&storage)).unwrap();
+    let mut engine1 = SyncEngine::new(&sandbox1).unwrap();
+    fs::write(sandbox1.agent_a_dir().join(rel), content_a).unwrap();
+    fs::write(sandbox1.agent_b_dir().join(rel), content_b).unwrap();
+
+    let outcome1 = engine1.sync_file_from(ReplicaSite::AgentA, rel).unwrap();
+    let spans1 = match outcome1 {
+        SyncOutcome::Synced { edit_spans, .. } => edit_spans,
+        other => panic!("并发新建文件应通过 CRDT 自动合并收敛，实际：{other:?}"),
+    };
+    assert_eq!(spans1.len(), 2);
+
+    let bytes_dev1 = fs::read(sandbox1.dev_worktree().join(rel)).unwrap();
+    let bytes_a1 = fs::read(sandbox1.agent_a_dir().join(rel)).unwrap();
+    let bytes_b1 = fs::read(sandbox1.agent_b_dir().join(rel)).unwrap();
+    assert_eq!(bytes_dev1, bytes_a1);
+    assert_eq!(bytes_a1, bytes_b1);
+    let merged = String::from_utf8(bytes_dev1.clone()).unwrap();
+    assert!(merged.contains("fromA"));
+    assert!(merged.contains("fromB"));
+
+    // 零回声循环校验。
+    let writes_before = engine1.metrics().writeback_count;
+    for site in ReplicaSite::all() {
+        assert!(matches!(
+            engine1.sync_file_from(site, rel).unwrap(),
+            SyncOutcome::EchoSuppressed | SyncOutcome::NoChange
+        ));
+    }
+    assert_eq!(engine1.metrics().writeback_count, writes_before);
+    assert!(engine1.flush_and_check_converged().unwrap());
+
+    // 沙盒 2：从 AgentB 触发同步，验证确定性收敛结果逐字节一致。
+    let sandbox2 = PairSandbox::create(&repo, None, "feature/new-file-2", Some(&storage)).unwrap();
+    let mut engine2 = SyncEngine::new(&sandbox2).unwrap();
+    fs::write(sandbox2.agent_a_dir().join(rel), content_a).unwrap();
+    fs::write(sandbox2.agent_b_dir().join(rel), content_b).unwrap();
+    assert!(matches!(
+        engine2.sync_file_from(ReplicaSite::AgentB, rel).unwrap(),
+        SyncOutcome::Synced { .. }
+    ));
+    assert_eq!(
+        fs::read(sandbox2.dev_worktree().join(rel)).unwrap(),
+        bytes_dev1
+    );
+    assert!(engine2.flush_and_check_converged().unwrap());
+
+    sandbox1.cleanup().unwrap();
+    sandbox2.cleanup().unwrap();
+}
+
+#[test]
+fn concurrent_modify_vs_delete_converges_via_modify_wins() {
+    let tmp = TempDirGuard::new("crdt-modify-wins");
+    let repo = tmp.path().join("repo");
+    let storage = tmp.path().join("storage");
+    init_temp_repo(&repo, &[("src/keep.ts", b"export const value = 1;\n")]);
+
+    let sandbox = PairSandbox::create(&repo, None, "feature/modify-wins", Some(&storage)).unwrap();
+    let mut engine = SyncEngine::new(&sandbox).unwrap();
+
+    let rel = Path::new("src/keep.ts");
+    let updated = "export const value = 99;\n";
+    // AgentA 修改文件，同时 AgentB 删除同一文件 -> Modify-Wins 自动保留修改并重建 AgentB 副本。
+    fs::write(sandbox.agent_a_dir().join(rel), updated).unwrap();
+    fs::remove_file(sandbox.agent_b_dir().join(rel)).unwrap();
+
+    let outcome = engine.sync_file_from(ReplicaSite::AgentB, rel).unwrap();
+    match outcome {
+        SyncOutcome::Synced {
+            written_sites,
+            edit_spans,
+        } => {
+            assert!(written_sites.contains(&ReplicaSite::Dev));
+            assert!(written_sites.contains(&ReplicaSite::AgentB));
+            assert_eq!(edit_spans.len(), 1);
+            assert_eq!(edit_spans[0].site, ReplicaSite::AgentA);
+        }
+        other => panic!("并发修改与删除应按 Modify-Wins 收敛为 Synced，实际：{other:?}"),
+    }
+
     for site in ReplicaSite::all() {
         assert_eq!(
             fs::read_to_string(sandbox.replica_dir(site).join(rel)).unwrap(),
-            resolved
+            updated
         );
     }
+
+    // 写回重建的副本触发回声时必须被静默抑制。
+    let writes_before = engine.metrics().writeback_count;
+    for site in ReplicaSite::all() {
+        assert!(matches!(
+            engine.sync_file_from(site, rel).unwrap(),
+            SyncOutcome::EchoSuppressed | SyncOutcome::NoChange
+        ));
+    }
+    assert_eq!(engine.metrics().writeback_count, writes_before);
+    assert!(engine.flush_and_check_converged().unwrap());
+
+    // 当无人并发修改时，纯删除仍正常传播到全部副本。
+    fs::remove_file(sandbox.agent_b_dir().join(rel)).unwrap();
+    assert!(matches!(
+        engine.sync_file_from(ReplicaSite::AgentB, rel).unwrap(),
+        SyncOutcome::Deleted { .. }
+    ));
+    for site in ReplicaSite::all() {
+        assert!(!sandbox.replica_dir(site).join(rel).exists());
+    }
+    assert!(engine.flush_and_check_converged().unwrap());
 
     sandbox.cleanup().unwrap();
 }
@@ -969,7 +1147,6 @@ fn e2e_searchbox_async_highlight_race_pair_session_and_local_branch_delivery() {
 
     let p5 = session.poll().unwrap();
     assert!(p5.files_synced >= 1);
-    assert_eq!(p5.new_conflicts, 0);
     // 常规代码编辑静默同步，不发多余 Steering。
     assert_eq!(handle_a.steers().len(), steers_a_before_edit);
     assert_eq!(handle_b.steers().len(), steers_b_before_edit);
@@ -1112,7 +1289,7 @@ fn e2e_searchbox_async_highlight_race_pair_session_and_local_branch_delivery() {
 }
 
 #[test]
-fn verify_timeout_empty_delivery_and_unresolved_conflict_gate() {
+fn verify_timeout_empty_delivery_and_conflict_free_session_finish() {
     let tmp = TempDirGuard::new("edge-cases");
     let repo = tmp.path().join("repo");
     let storage = tmp.path().join("storage");
@@ -1151,17 +1328,16 @@ fn verify_timeout_empty_delivery_and_unresolved_conflict_gate() {
         ],
     );
 
-    // 2. 测试存在未解决冲突时 `request_finish` 返回 `UnresolvedConflicts` 并保持 `Active`，
-    //    裁决后即可顺利完成验证预览。
+    // 2. 测试两位伙伴同时改写同一文件同一行时，纯 CRDT 直接自动收敛，无需人工裁决即可顺利完成收尾验证。
     let sandbox =
-        PairSandbox::create(&repo, None, "feature/conflict-gate", Some(&storage)).unwrap();
+        PairSandbox::create(&repo, None, "feature/crdt-session-finish", Some(&storage)).unwrap();
     let (agent_a, handle_a) = MockPairAgent::new();
     let (agent_b, handle_b) = MockPairAgent::new();
     let mut session = PairSession::start(
         sandbox,
         Box::new(agent_a),
         Box::new(agent_b),
-        PairSessionConfig::new("验证冲突门禁"),
+        PairSessionConfig::new("验证纯 CRDT 无冲突收尾"),
     )
     .unwrap();
 
@@ -1178,19 +1354,21 @@ fn verify_timeout_empty_delivery_and_unresolved_conflict_gate() {
     handle_a.push_event(PairAgentEvent::FileWritten(PathBuf::from("src/main.rs")));
     handle_b.push_event(PairAgentEvent::FileWritten(PathBuf::from("src/main.rs")));
     let rep = session.poll().unwrap();
-    assert_eq!(rep.new_conflicts, 1);
+    assert!(rep.files_synced >= 1);
+    assert!(rep.synced_dev_files.contains(&PathBuf::from("src/main.rs")));
 
-    let finish_err = session.request_finish(None);
-    assert!(matches!(finish_err, Err(PairError::UnresolvedConflicts(_))));
-    assert_eq!(session.state(), PairSessionState::Active);
+    let dev_bytes = fs::read(session.sandbox().dev_worktree().join("src/main.rs")).unwrap();
+    assert_eq!(
+        fs::read(session.sandbox().agent_a_dir().join("src/main.rs")).unwrap(),
+        dev_bytes
+    );
+    assert_eq!(
+        fs::read(session.sandbox().agent_b_dir().join("src/main.rs")).unwrap(),
+        dev_bytes
+    );
 
-    session
-        .resolve_conflict(
-            Path::new("src/main.rs"),
-            "fn main() { println!(\"resolved\"); }\n",
-        )
-        .unwrap();
     let preview = session.request_finish(None).unwrap();
+    assert_eq!(session.state(), PairSessionState::ReadyForDelivery);
     assert_eq!(preview.changed_files.len(), 1);
     session.cancel().unwrap();
 }
@@ -1213,4 +1391,204 @@ fn default_storage_root_uses_sibling_pair_directory() {
     assert!(sandbox.agent_b_dir().is_dir());
 
     sandbox.cleanup().unwrap();
+}
+
+#[test]
+fn failed_try_deliver_branch_preserves_session_for_resume_and_retry() {
+    let tmp = TempDirGuard::new("retry-deliver");
+    let repo = tmp.path().join("repo");
+    let storage = tmp.path().join("sandboxes");
+    init_temp_repo(&repo, &[("src/main.rs", b"fn main() {}\n")]);
+
+    let sandbox =
+        PairSandbox::create(&repo, None, "feature/retry-deliver", Some(&storage)).unwrap();
+    let (agent_a, handle_a) = MockPairAgent::new();
+    let (agent_b, _handle_b) = MockPairAgent::new();
+    let mut session = PairSession::start(
+        sandbox,
+        Box::new(agent_a),
+        Box::new(agent_b),
+        PairSessionConfig::new("验证交付失败后保留会话"),
+    )
+    .unwrap();
+    session.sync_engine_mut().start_watcher().unwrap();
+    assert!(session.sync_engine().is_watcher_running());
+
+    // 尚未改动任何文件时完成验证并尝试交付：应返回 `EmptyDelivery`，且会话、沙盒与监视器完好保留。
+    let preview = session.request_finish(None).unwrap();
+    assert!(preview.changed_files.is_empty());
+    let err = session.try_deliver_branch("feat: should fail empty");
+    assert!(matches!(err, Err(PairError::EmptyDelivery)));
+    assert_eq!(session.state(), PairSessionState::ReadyForDelivery);
+    assert!(session.sandbox().dev_worktree().is_dir());
+    assert!(session.sync_engine().is_watcher_running());
+
+    // 恢复开发、补充修改后再次完成并成功交付本地分支。
+    session
+        .resume_development(Some("补充实现后再交付"))
+        .unwrap();
+    assert_eq!(session.state(), PairSessionState::Active);
+
+    fs::write(
+        session.sandbox().agent_a_dir().join("src/main.rs"),
+        "fn main() { println!(\"retried\"); }\n",
+    )
+    .unwrap();
+    handle_a.push_event(PairAgentEvent::FileWritten(PathBuf::from("src/main.rs")));
+    let rep = session.poll().unwrap();
+    assert!(rep.synced_dev_files.contains(&PathBuf::from("src/main.rs")));
+
+    let preview2 = session.request_finish(None).unwrap();
+    assert_eq!(preview2.changed_files.len(), 1);
+
+    let delivered = session
+        .try_deliver_branch("feat: delivered after retry")
+        .unwrap();
+    assert_eq!(delivered.target_branch, "feature/retry-deliver");
+    assert!(!session.sandbox().storage_dir().exists());
+
+    let branch_oid = run_git(&repo, &["rev-parse", "refs/heads/feature/retry-deliver"]);
+    assert_eq!(branch_oid.trim(), delivered.commit_oid);
+}
+
+#[test]
+fn watcher_synced_disk_edit_populates_poll_report_synced_dev_files() {
+    let tmp = TempDirGuard::new("watcher-poll-report");
+    let repo = tmp.path().join("repo");
+    let storage = tmp.path().join("sandboxes");
+    init_temp_repo(&repo, &[("src/lib.rs", b"pub fn v() -> i32 { 1 }\n")]);
+
+    let sandbox =
+        PairSandbox::create(&repo, None, "feature/watcher-reload", Some(&storage)).unwrap();
+    let (agent_a, _handle_a) = MockPairAgent::new();
+    let (agent_b, _handle_b) = MockPairAgent::new();
+    let mut session = PairSession::start(
+        sandbox,
+        Box::new(agent_a),
+        Box::new(agent_b),
+        PairSessionConfig::new("验证监视器直接同步文件上报 PollReport"),
+    )
+    .unwrap();
+    session.sync_engine_mut().start_watcher().unwrap();
+
+    // 直接通过磁盘写入 `agent-a/src/lib.rs`（不发送 `PairAgentEvent::FileWritten`），模拟 shell/formatter 改动。
+    let updated = "pub fn v() -> i32 { 42 }\n";
+    fs::write(session.sandbox().agent_a_dir().join("src/lib.rs"), updated).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut reported_synced = false;
+    while Instant::now() < deadline {
+        let rep = session.poll().unwrap();
+        if rep
+            .synced_dev_files
+            .iter()
+            .any(|p| p == Path::new("src/lib.rs"))
+        {
+            reported_synced = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+
+    assert!(
+        reported_synced,
+        "PollReport::synced_dev_files 应包含经 notify 监视器同步到 dev-worktree 的文件"
+    );
+    assert_eq!(
+        fs::read_to_string(session.sandbox().dev_worktree().join("src/lib.rs")).unwrap(),
+        updated
+    );
+    assert!(session.timeline().iter().any(|e| matches!(
+        &e.kind,
+        TimelineEventKind::CodeEdit { rel_path } if rel_path == Path::new("src/lib.rs")
+    )));
+
+    session.cancel().unwrap();
+}
+
+#[test]
+fn sync_engine_isolates_dot_wincco_and_injected_root_co_soul_from_sync_and_delivery() {
+    let tmp = TempDirGuard::new("co-soul-isolation");
+    let repo = tmp.path().join("repo");
+    let storage = tmp.path().join("storage");
+
+    init_temp_repo(&repo, &[("src/app.rs", b"pub fn run() {}\n")]);
+    let sandbox = PairSandbox::create(&repo, None, "feat/co-soul-iso", Some(&storage)).unwrap();
+    let mut engine = SyncEngine::new(&sandbox).unwrap();
+    assert!(!engine.repo_has_root_co_soul());
+
+    // 分别在 agent-a 和 agent-b 中注入完全不同的员工 CO-SOUL.md 与 .wincco/ 设定文件。
+    let soul_a = "# Agent Employee: 凌风\n你是架构专家。\n";
+    let soul_b = "# Agent Employee: 织雾\n你是测试与实现专家。\n";
+    fs::create_dir_all(sandbox.agent_a_dir().join(".wincco")).unwrap();
+    fs::create_dir_all(sandbox.agent_b_dir().join(".wincco")).unwrap();
+    fs::write(sandbox.agent_a_dir().join(".wincco/CO-SOUL.md"), soul_a).unwrap();
+    fs::write(sandbox.agent_a_dir().join(".wincco/TASK.md"), "# Task A\n").unwrap();
+    fs::write(sandbox.agent_a_dir().join("CO-SOUL.md"), soul_a).unwrap();
+    fs::write(sandbox.agent_b_dir().join(".wincco/CO-SOUL.md"), soul_b).unwrap();
+    fs::write(sandbox.agent_b_dir().join(".wincco/TASK.md"), "# Task B\n").unwrap();
+    fs::write(sandbox.agent_b_dir().join("CO-SOUL.md"), soul_b).unwrap();
+
+    // 显式触发同步必须返回 Skipped，且双方文件互不覆盖，dev-worktree 保持干净。
+    assert_eq!(
+        engine
+            .sync_file_from(ReplicaSite::AgentA, Path::new(".wincco/CO-SOUL.md"))
+            .unwrap(),
+        SyncOutcome::Skipped
+    );
+    assert_eq!(
+        engine
+            .sync_file_from(ReplicaSite::AgentA, Path::new("CO-SOUL.md"))
+            .unwrap(),
+        SyncOutcome::Skipped
+    );
+    assert_eq!(
+        engine
+            .sync_file_from(ReplicaSite::AgentB, Path::new("CO-SOUL.md"))
+            .unwrap(),
+        SyncOutcome::Skipped
+    );
+
+    // 正常业务文件修改仍正常同步收敛。
+    fs::write(
+        sandbox.agent_a_dir().join("src/app.rs"),
+        "pub fn run() { println!(\"ok\"); }\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        engine
+            .sync_file_from(ReplicaSite::AgentA, Path::new("src/app.rs"))
+            .unwrap(),
+        SyncOutcome::Synced { .. }
+    ));
+
+    // 收尾一致性检查必须返回 true。
+    assert!(engine.flush_and_check_converged().unwrap());
+
+    // 两位员工的 CO-SOUL.md 互不干扰，dev-worktree 不含任何注入文件。
+    assert_eq!(
+        fs::read_to_string(sandbox.agent_a_dir().join("CO-SOUL.md")).unwrap(),
+        soul_a
+    );
+    assert_eq!(
+        fs::read_to_string(sandbox.agent_b_dir().join("CO-SOUL.md")).unwrap(),
+        soul_b
+    );
+    assert!(!sandbox.dev_worktree().join("CO-SOUL.md").exists());
+    assert!(!sandbox.dev_worktree().join(".wincco").exists());
+
+    // 交付分支预览与提交中不包含任何 .wincco/ 或注入的 CO-SOUL.md。
+    let preview = sandbox.verify(None).unwrap();
+    assert_eq!(preview.changed_files.len(), 1);
+    assert_eq!(preview.changed_files[0].path, PathBuf::from("src/app.rs"));
+
+    let delivered = sandbox
+        .deliver_local_branch("feat: clean delivery without co-soul")
+        .unwrap();
+    assert_eq!(delivered.target_branch, "feat/co-soul-iso");
+    let committed_files = run_git(
+        &repo,
+        &["show", "--name-only", "--format=", &delivered.commit_oid],
+    );
+    assert_eq!(committed_files.trim(), "src/app.rs");
 }

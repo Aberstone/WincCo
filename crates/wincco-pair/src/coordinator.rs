@@ -23,7 +23,7 @@ use winc_core::hash::Fnv;
 use crate::crdt::ReplicaSite;
 use crate::error::PairError;
 use crate::sandbox::{DEFAULT_VERIFY_TIMEOUT, DeliveredBranch, DeliveryPreview, PairSandbox};
-use crate::sync::{SiteEditSpan, SyncConflict, SyncEngine, SyncOutcome, normalize_rel_path};
+use crate::sync::{SiteEditSpan, SyncEngine, SyncOutcome, normalize_rel_path};
 
 /// 结对会话中两位平等编码伙伴的标识。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -453,11 +453,6 @@ pub enum TimelineEventKind {
         /// 是否已完成。
         finished: bool,
     },
-    /// 三向同步引擎检测到并发重叠/整文件覆写冲突。
-    SyncConflict {
-        /// 冲突文件相对路径。
-        rel_path: PathBuf,
-    },
     /// 智能体回合结束。
     TurnFinished {
         /// 结束原因。
@@ -581,7 +576,7 @@ impl PairSessionState {
 }
 
 /// 单次 [`PairSession::poll`] 推进后的统计摘要。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PollReport {
     /// 本次拉取并处理的智能体事件数。
     pub events_processed: usize,
@@ -591,8 +586,9 @@ pub struct PollReport {
     pub steers_relayed: usize,
     /// 本次被防乒乓保护抑制的转发数。
     pub suppressed_relays: usize,
-    /// 本次新发现的并发文件同步冲突数。
-    pub new_conflicts: usize,
+    /// 本次同步或删除操作实际更新了 `dev-worktree/` 的相对文件路径列表（已去重），
+    /// 包括通过 `notify` 文件监视器直接落盘同步的文件，供编辑器即时重读已打开缓冲区。
+    pub synced_dev_files: Vec<PathBuf>,
 }
 
 /// 每个伙伴的流式缓冲与防乒乓局部状态。
@@ -625,7 +621,6 @@ pub struct PairSession {
     runtime_b: PeerRuntime,
     presence_a: PeerPresence,
     presence_b: PeerPresence,
-    recorded_conflicts: HashSet<PathBuf>,
     relayed_fingerprints: HashSet<(PairPeer, PeerIntentKind, u64)>,
     consecutive_relays_without_edit: usize,
     total_suppressed_relays: usize,
@@ -683,7 +678,6 @@ impl PairSession {
             },
             presence_a: PeerPresence::idle(PairPeer::AgentA, config.agent_a_label.clone()),
             presence_b: PeerPresence::idle(PairPeer::AgentB, config.agent_b_label.clone()),
-            recorded_conflicts: HashSet::new(),
             config,
             state: PairSessionState::Active,
             dual_track: DualTrackState::default(),
@@ -755,12 +749,6 @@ impl PairSession {
     #[must_use]
     pub fn timeline(&self) -> &[TimelineEntry] {
         &self.timeline
-    }
-
-    /// 返回当前尚未解决的文件同步冲突列表。
-    #[must_use]
-    pub fn conflicts(&self) -> Vec<SyncConflict> {
-        self.sync_engine.conflicts()
     }
 
     /// 返回最近一次 [`Self::request_finish`] 生成的交付验证预览。
@@ -884,48 +872,18 @@ impl PairSession {
         Ok(())
     }
 
-    /// 裁决某个同步冲突文件并以最终文本收敛全部三个目录。
-    ///
-    /// # Errors
-    ///
-    /// 当路径越界或三目录写回失败时返回 [`PairError`]。
-    pub fn resolve_conflict(
-        &mut self,
-        rel_path: &Path,
-        resolved_text: &str,
-    ) -> Result<(), PairError> {
-        let rel = normalize_rel_path(rel_path)?;
-        self.sync_engine.resolve_conflict(&rel, resolved_text)?;
-        self.recorded_conflicts.remove(&rel);
-        self.consecutive_relays_without_edit = 0;
-        self.push_timeline(
-            TrackKind::Edit,
-            TimelineActor::User,
-            TimelineEventKind::CodeEdit {
-                rel_path: rel.clone(),
-            },
-            format!("已裁决并收敛冲突文件 `{}`", display_rel_path(&rel)),
-            Some(JumpLocation {
-                rel_path: rel,
-                line: 1,
-            }),
-        );
-        Ok(())
-    }
-
     /// 请求结束结对开发并进入验证交付预览阶段。
     ///
     /// 执行顺序：
     /// 1. 切换至 `Finishing`，取消仍在运行的回合以暂停新编辑；
-    /// 2. 排空所有待处理事件并调用 [`SyncEngine::flush_and_check_converged`] 确保三目录一致收敛；
-    /// 3. 若存在未解决冲突，则恢复回 [`PairSessionState::Active`] 并返回
-    ///    [`PairError::UnresolvedConflicts`]；
-    /// 4. 在 `dev-worktree/` 运行可选验证测试命令并生成 [`DeliveryPreview`]，进入
+    /// 2. 排空所有待处理事件并调用 [`SyncEngine::flush_and_check_converged`] 确保三目录通过
+    ///    RGA CRDT 一致收敛；
+    /// 3. 在 `dev-worktree/` 运行可选验证测试命令并生成 [`DeliveryPreview`]，进入
     ///    [`PairSessionState::ReadyForDelivery`]。
     ///
     /// # Errors
     ///
-    /// 当会话状态不合法、存在未解决同步冲突或验证命令/Git 差异收集失败时返回 [`PairError`]。
+    /// 当会话状态不合法、三目录尚未收敛或验证命令/Git 差异收集失败时返回 [`PairError`]。
     pub fn request_finish(
         &mut self,
         test_command: Option<&str>,
@@ -949,12 +907,6 @@ impl PairSession {
 
         let _ = self.poll()?;
         let converged = self.sync_engine.flush_and_check_converged()?;
-        let conflicts = self.sync_engine.conflicts();
-        if !conflicts.is_empty() {
-            self.state = PairSessionState::Active;
-            let paths = conflicts.into_iter().map(|c| c.rel_path).collect();
-            return Err(PairError::UnresolvedConflicts(paths));
-        }
         if !converged {
             self.state = PairSessionState::Active;
             return Err(PairError::WatchError(
@@ -1012,19 +964,36 @@ impl PairSession {
     ///
     /// # Errors
     ///
-    /// 当会话尚未进入 [`PairSessionState::ReadyForDelivery`]、存在未解决冲突或 Git 交付失败时
-    /// 返回 [`PairError`]。
+    /// 当会话尚未进入 [`PairSessionState::ReadyForDelivery`] 或 Git 交付失败时返回 [`PairError`]。
     pub fn deliver_branch(mut self, commit_message: &str) -> Result<DeliveredBranch, PairError> {
+        self.try_deliver_branch(commit_message)
+    }
+
+    /// 借用式交付本地单提交分支：失败时保留活跃会话、沙盒目录与文件监视器，支持修改提交信息重试
+    /// 或调用 [`Self::resume_development`] 继续开发。
+    ///
+    /// 仅当目标分支在主仓库中创建成功并完成沙盒清理时返回 `Ok(DeliveredBranch)`。
+    ///
+    /// # Errors
+    ///
+    /// 当会话尚未进入 [`PairSessionState::ReadyForDelivery`] 或 Git 交付失败时返回 [`PairError`]。
+    pub fn try_deliver_branch(
+        &mut self,
+        commit_message: &str,
+    ) -> Result<DeliveredBranch, PairError> {
         self.ensure_state(PairSessionState::ReadyForDelivery)?;
-        let conflicts = self.sync_engine.conflicts();
-        if !conflicts.is_empty() {
-            return Err(PairError::UnresolvedConflicts(
-                conflicts.into_iter().map(|c| c.rel_path).collect(),
-            ));
-        }
-        // Windows 清理沙盒前先释放 `notify` 监视句柄。
+        // Windows 清理沙盒前先释放 `notify` 监视句柄；若交付失败则在返回前重新启动监视器。
+        let had_watcher = self.sync_engine.is_watcher_running();
         self.sync_engine.stop_watcher();
-        self.sandbox.deliver_local_branch(commit_message)
+        match self.sandbox.try_deliver_local_branch(commit_message) {
+            Ok(delivered) => Ok(delivered),
+            Err(err) => {
+                if had_watcher {
+                    let _ = self.sync_engine.start_watcher();
+                }
+                Err(err)
+            }
+        }
     }
 
     /// 取消结对会话，中止双方智能体、释放文件监视器并清理整个三目录沙盒。
@@ -1447,25 +1416,64 @@ impl PairSession {
         report: &mut PollReport,
     ) {
         match outcome {
-            SyncOutcome::Synced { edit_spans, .. } => {
+            SyncOutcome::Synced {
+                written_sites,
+                edit_spans,
+            } => {
                 report.files_synced += 1;
+                let dev_updated = written_sites.contains(&ReplicaSite::Dev);
+                if dev_updated && !report.synced_dev_files.iter().any(|p| p == rel) {
+                    report.synced_dev_files.push(rel.to_path_buf());
+                }
                 self.apply_edit_spans_to_presence(rel, &edit_spans);
-                if let Some(peer) = actor_peer {
-                    let line = edit_spans
+                let inferred_peer = actor_peer.or_else(|| {
+                    edit_spans.iter().find_map(|s| match s.site {
+                        ReplicaSite::AgentA => Some(PairPeer::AgentA),
+                        ReplicaSite::AgentB => Some(PairPeer::AgentB),
+                        ReplicaSite::Dev => None,
+                    })
+                });
+                let edit_line = inferred_peer.and_then(|peer| {
+                    edit_spans
                         .iter()
                         .find(|s| s.site == peer.replica_site())
-                        .map(|s| s.active_lines.0);
+                        .map(|s| s.active_lines.0)
+                });
+                if let Some(peer) = inferred_peer {
                     self.dual_track.upsert_edit(
                         peer,
                         format!("已同步 {}", display_rel_path(rel)),
                         rel.to_path_buf(),
-                        line,
+                        edit_line,
                         true,
                     );
                 }
+                // 由文件监视器直接捕获并写回 `dev-worktree/` 的改动（无前置 `FileWritten` 事件），
+                // 补充写入一条 `CodeEdit` 时间线记录以便界面展示与跳转。
+                if actor_peer.is_none() && dev_updated {
+                    self.consecutive_relays_without_edit = 0;
+                    let actor = inferred_peer.map_or(TimelineActor::System, TimelineActor::Peer);
+                    let jump = JumpLocation {
+                        rel_path: rel.to_path_buf(),
+                        line: edit_line.unwrap_or(1).max(1),
+                    };
+                    self.push_timeline(
+                        TrackKind::Edit,
+                        actor,
+                        TimelineEventKind::CodeEdit {
+                            rel_path: rel.to_path_buf(),
+                        },
+                        format!("同步更新 `{}`", display_rel_path(rel)),
+                        Some(jump),
+                    );
+                }
             }
-            SyncOutcome::Deleted { .. } => {
+            SyncOutcome::Deleted { deleted_sites } => {
                 report.files_synced += 1;
+                let dev_deleted = deleted_sites.contains(&ReplicaSite::Dev);
+                if dev_deleted && !report.synced_dev_files.iter().any(|p| p == rel) {
+                    report.synced_dev_files.push(rel.to_path_buf());
+                }
                 if let Some(peer) = actor_peer {
                     self.dual_track.upsert_edit(
                         peer,
@@ -1474,27 +1482,16 @@ impl PairSession {
                         None,
                         true,
                     );
-                }
-            }
-            SyncOutcome::Conflict(conflict) => {
-                if self.recorded_conflicts.insert(conflict.rel_path.clone()) {
-                    report.new_conflicts += 1;
+                } else if dev_deleted {
+                    self.consecutive_relays_without_edit = 0;
                     self.push_timeline(
                         TrackKind::Edit,
                         TimelineActor::System,
-                        TimelineEventKind::SyncConflict {
-                            rel_path: conflict.rel_path.clone(),
+                        TimelineEventKind::CodeEdit {
+                            rel_path: rel.to_path_buf(),
                         },
-                        format!(
-                            "文件 `{}` 发生并发覆写冲突（{} vs {}），已保留双方原文等待裁决",
-                            display_rel_path(&conflict.rel_path),
-                            conflict.side_a_site.label(),
-                            conflict.side_b_site.label()
-                        ),
-                        Some(JumpLocation {
-                            rel_path: conflict.rel_path,
-                            line: 1,
-                        }),
+                        format!("同步删除 `{}`", display_rel_path(rel)),
+                        None,
                     );
                 }
             }

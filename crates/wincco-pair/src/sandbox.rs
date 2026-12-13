@@ -40,8 +40,9 @@ const REPOSITORY_ENV: [&str; 13] = [
 ];
 
 /// 复制副本和实时同步时始终排除的目录或特殊文件名。
-pub(crate) const EXCLUDED_NAMES: [&str; 7] = [
+pub(crate) const EXCLUDED_NAMES: [&str; 8] = [
     ".git",
+    ".wincco",
     "target",
     "node_modules",
     ".venv",
@@ -337,6 +338,22 @@ impl PairSandbox {
     /// 当目标分支已存在、相对基线没有改动（[`PairError::EmptyDelivery`]）、`git commit` /
     /// `git branch` 执行失败或沙盒清理失败时返回 [`PairError`]。
     pub fn deliver_local_branch(self, commit_message: &str) -> Result<DeliveredBranch, PairError> {
+        self.try_deliver_local_branch(commit_message)
+    }
+
+    /// 借用式交付本地分支：先完成目标分支校验、暂存、提交与创建本地分支，全部成功后再清理沙盒。
+    ///
+    /// 若在创建目标分支前任一步失败，本方法保留完整三目录沙盒与工作树修改内容，方便调用方
+    /// 修改提交信息重试交付或切回继续开发。
+    ///
+    /// # Errors
+    ///
+    /// 当目标分支已存在、相对基线没有改动（[`PairError::EmptyDelivery`]）、`git commit` /
+    /// `git branch` 执行失败或沙盒清理失败时返回 [`PairError`]。
+    pub fn try_deliver_local_branch(
+        &self,
+        commit_message: &str,
+    ) -> Result<DeliveredBranch, PairError> {
         validate_target_branch(&self.repo_root, &self.target_branch)?;
 
         run_git(
@@ -372,7 +389,7 @@ impl PairSandbox {
             .trim()
             .to_owned();
 
-        run_git(
+        if let Err(err) = run_git(
             &self.repo_root,
             &[
                 OsStr::new("branch"),
@@ -380,7 +397,18 @@ impl PairSandbox {
                 OsStr::new(&commit_oid),
             ],
             None,
-        )?;
+        ) {
+            let _ = run_git(
+                &self.dev_worktree,
+                &[
+                    OsStr::new("reset"),
+                    OsStr::new("--mixed"),
+                    OsStr::new(&self.base_oid),
+                ],
+                None,
+            );
+            return Err(err);
+        }
 
         cleanup_paths(
             &self.repo_root,
@@ -391,9 +419,9 @@ impl PairSandbox {
         )?;
 
         Ok(DeliveredBranch {
-            repo_root: self.repo_root,
-            target_branch: self.target_branch,
-            base_oid: self.base_oid,
+            repo_root: self.repo_root.clone(),
+            target_branch: self.target_branch.clone(),
+            base_oid: self.base_oid.clone(),
             commit_oid,
             commit_message: commit_message.to_owned(),
         })

@@ -5,9 +5,9 @@
 //!    （`agent-a/`、`agent-b/`），全程不动用户当前分支与未提交改动，最终支持将全部改动整理为
 //!    单个提交并交付到主仓库的新本地分支；
 //! 2. [`crdt`] 与 [`sync`]：纯 Rust 确定性 RGA 序列 CRDT 与无回声实时三向文件同步引擎，
-//!    自动保留 Windows `\r\n` 换行风格，并发修改互不重叠区域时自动无损收敛，并在合并后输出
-//!    `dev-worktree` 坐标系下的精确 [`SiteEditSpan`]，遇到重叠/整文件覆写歧义时发出
-//!    [`SyncConflict`] 保留双方代码；
+//!    自动保留 Windows `\r\n` 换行风格，所有并发编辑（含同行修改、重叠区间、整文件改写、并发新建
+//!    与 Modify-Wins 并发删改）均自动无冲突收敛，并在合并后输出 `dev-worktree` 坐标系下的精确
+//!    [`SiteEditSpan`]；
 //! 3. [`coordinator`]：面向两位平等编码智能体的统一 [`PairAgent`] 驱动接口、双轨实时状态
 //!    （**思考主导**与**实际编辑活动**）、实时协同在场状态（[`PeerPresence`]、[`PeerActivityKind`]）、
 //!    带代码位置跳转的统一时间线、结构化伙伴交互协议（`[方案]`/`[PROPOSAL]`、`[反例]`/`[COUNTEREXAMPLE]`、
@@ -32,4 +32,4 @@ pub use sandbox::{
     ChangedFile, ChangedFileKind, CommandCheckResult, DEFAULT_VERIFY_TIMEOUT, DeliveredBranch,
     DeliveryPreview, PairSandbox,
 };
-pub use sync::{FileLineEnding, SiteEditSpan, SyncConflict, SyncEngine, SyncMetrics, SyncOutcome};
+pub use sync::{FileLineEnding, SiteEditSpan, SyncEngine, SyncMetrics, SyncOutcome};

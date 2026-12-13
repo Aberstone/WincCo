@@ -60,8 +60,6 @@ pub enum PairError {
         /// 实际的会话状态描述。
         actual: &'static str,
     },
-    /// 尚有未解决的文件同步冲突，无法进入交付流程。
-    UnresolvedConflicts(Vec<PathBuf>),
     /// 相比基线提交没有任何代码改动，无法生成交付提交。
     EmptyDelivery,
 }
@@ -114,14 +112,6 @@ impl fmt::Display for PairError {
             Self::AgentError { peer, message } => write!(f, "智能体 `{peer}` 出错：{message}"),
             Self::InvalidSessionState { expected, actual } => {
                 write!(f, "会话状态不匹配：期望 `{expected}`，当前为 `{actual}`")
-            }
-            Self::UnresolvedConflicts(paths) => {
-                let joined = paths
-                    .iter()
-                    .map(|p| p.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                write!(f, "存在未解决的同步冲突：{joined}")
             }
             Self::EmptyDelivery => write!(f, "当前工作树相对基线提交没有改动，无法生成交付提交"),
         }

@@ -5,8 +5,9 @@
 //!   以及 `expected_writeback_hash`，确保引擎自身写回绝不会触发回声死循环；
 //! - 自动保留文件原有换行风格（Windows 上的 `\r\n` 在进入 CRDT 时规范化为 `\n`，写回磁盘时还原
 //!   为 `\r\n`）；
-//! - 在写入前先扫描三方磁盘状态，并发编辑互不重叠的区域由 CRDT 自动无损合并；若两方并发覆写
-//!   重叠区间或整文件覆写导致基线歧义，则发出 [`SyncConflict`] 保留双方代码而非静默覆盖；
+//! - 在写入前先扫描三方磁盘状态，所有并发编辑（含同行修改、重叠区间、整文件改写与并发新建）
+//!   均通过确定性 RGA 序列 CRDT 自动无冲突合并收敛；并发修改与删除遵循 Modify-Wins 语义自动
+//!   重现并收敛，全程无需人工介入处理合并冲突；
 //! - 内置基于 `notify` 的实时文件系统监视器，同时支持显式触发 [`SyncEngine::sync_file_from`]
 //!   与收尾一致性检查 [`SyncEngine::flush_and_check_converged`]。
 
@@ -21,7 +22,6 @@ use std::time::Duration;
 use ignore::WalkBuilder;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use winc_core::diff::line_hunks;
 use winc_core::hash::Fnv;
 
 use crate::crdt::{CrdtDoc, OpId, ReplicaSite, diff_to_ops, line_char_spans};
@@ -77,28 +77,6 @@ impl FileLineEnding {
     }
 }
 
-/// 并发修改基线歧义或重叠覆写时发出的同步冲突报告。
-///
-/// 冲突触发时引擎不会静默覆写任何一方的磁盘内容，而是完整保留基线、双方文本与参考合并预览，
-/// 供编辑器向用户展示差异并调用 [`SyncEngine::resolve_conflict`] 完成裁决。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SyncConflict {
-    /// 发生冲突的文件相对路径（统一使用正斜杠或相对路径表示）。
-    pub rel_path: PathBuf,
-    /// 冲突发生前的共同基线文本（规范化 `\n`）。
-    pub base_text: String,
-    /// 冲突第一侧站点。
-    pub side_a_site: ReplicaSite,
-    /// 第一侧站点的最新文本。
-    pub side_a_text: String,
-    /// 冲突第二侧站点。
-    pub side_b_site: ReplicaSite,
-    /// 第二侧站点的最新文本。
-    pub side_b_text: String,
-    /// 试探性 CRDT 合并预览文本（仅供参考，不会自动写回覆盖双方文件）。
-    pub merged_preview: String,
-}
-
 /// 某个副本站点在合并后的 `dev-worktree` 文本坐标系中的编辑行范围与光标位置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SiteEditSpan {
@@ -119,7 +97,7 @@ pub enum SyncOutcome {
     EchoSuppressed,
     /// 目标路径属于二进制文件、`.git` 或被忽略路径，已跳过。
     Skipped,
-    /// 文件在三目录间成功完成合并并写回收敛。
+    /// 文件在三目录间通过 RGA CRDT 成功完成无冲突合并并写回收敛。
     Synced {
         /// 参与本次写回的副本站点列表。
         written_sites: Vec<ReplicaSite>,
@@ -131,8 +109,6 @@ pub enum SyncOutcome {
         /// 同步执行删除的副本站点列表。
         deleted_sites: Vec<ReplicaSite>,
     },
-    /// 检测到并发重叠覆写或整文件覆写歧义，发出冲突并保留双方原文。
-    Conflict(SyncConflict),
 }
 
 /// 同步引擎的运行期观测计数，可用于诊断与测试验证零回声循环。
@@ -142,8 +118,6 @@ pub struct SyncMetrics {
     pub echo_suppressed_count: u64,
     /// 实际向磁盘执行写回的文件次数。
     pub writeback_count: u64,
-    /// 触发冲突保留双方的次数。
-    pub conflict_count: u64,
 }
 
 /// 单个副本站点在某文件上的基线快照与回声防护状态。
@@ -220,8 +194,9 @@ struct LiveWatcher {
 pub struct SyncEngine {
     roots: [PathBuf; 3],
     gitignore: Option<Gitignore>,
+    /// 当基线仓库本身未包含根目录 `CO-SOUL.md` 时，将该文件视为按员工注入的隔离设定文件并排除同步。
+    ignore_root_co_soul: bool,
     files: BTreeMap<PathBuf, TrackedFile>,
-    pending_conflicts: BTreeMap<PathBuf, SyncConflict>,
     expected_deletions: HashMap<(ReplicaSite, PathBuf), bool>,
     metrics: SyncMetrics,
     watcher: Option<LiveWatcher>,
@@ -240,12 +215,13 @@ impl SyncEngine {
             sandbox.agent_b_dir().to_path_buf(),
         ];
         let gitignore = build_gitignore(&roots[0]);
+        let ignore_root_co_soul = !roots[0].join("CO-SOUL.md").exists();
 
         let mut engine = Self {
             roots,
             gitignore,
+            ignore_root_co_soul,
             files: BTreeMap::new(),
-            pending_conflicts: BTreeMap::new(),
             expected_deletions: HashMap::new(),
             metrics: SyncMetrics::default(),
             watcher: None,
@@ -254,7 +230,13 @@ impl SyncEngine {
         Ok(engine)
     }
 
-    /// 返回同步引擎的累计观测指标（回声抑制数、写回次数、冲突次数）。
+    /// 返回基线仓库是否原本就在根目录跟踪了 `CO-SOUL.md`。
+    #[must_use]
+    pub const fn repo_has_root_co_soul(&self) -> bool {
+        !self.ignore_root_co_soul
+    }
+
+    /// 返回同步引擎的累计观测指标（回声抑制数、写回次数）。
     #[must_use]
     pub const fn metrics(&self) -> SyncMetrics {
         self.metrics
@@ -264,19 +246,6 @@ impl SyncEngine {
     #[must_use]
     pub fn tracked_file_count(&self) -> usize {
         self.files.len()
-    }
-
-    /// 返回所有当前尚未解决的同步冲突快照列表。
-    #[must_use]
-    pub fn conflicts(&self) -> Vec<SyncConflict> {
-        self.pending_conflicts.values().cloned().collect()
-    }
-
-    /// 返回某个相对路径当前是否存在未解决冲突。
-    #[must_use]
-    pub fn conflict_for(&self, rel_path: &Path) -> Option<&SyncConflict> {
-        let norm = normalize_rel_path(rel_path).ok()?;
-        self.pending_conflicts.get(&norm)
     }
 
     /// 启动覆盖三个副本目录的 `notify` 实时文件系统监视器。
@@ -292,6 +261,7 @@ impl SyncEngine {
         }
         let (tx, rx) = mpsc::channel();
         let watch_roots = self.roots.clone();
+        let ignore_root_co_soul = self.ignore_root_co_soul;
 
         let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
             let Ok(event) = res else {
@@ -309,6 +279,7 @@ impl SyncEngine {
                     if let Ok(rel) = path.strip_prefix(root)
                         && !rel.as_os_str().is_empty()
                         && !has_excluded_component(rel)
+                        && !(ignore_root_co_soul && is_root_co_soul(rel))
                     {
                         let _ = tx.send((site, rel.to_path_buf()));
                         break;
@@ -336,6 +307,12 @@ impl SyncEngine {
         self.watcher = None;
     }
 
+    /// 返回当前是否正在运行实时文件系统监视器。
+    #[must_use]
+    pub const fn is_watcher_running(&self) -> bool {
+        self.watcher.is_some()
+    }
+
     /// 排空当前已到达的实时监视器事件并立即执行三向同步，返回每个已处理路径的结果。
     ///
     /// # Errors
@@ -361,9 +338,9 @@ impl SyncEngine {
 
     /// 将来自指定副本站点 `trigger_site` 的相对路径 `rel_path` 变动实时同步到其余两个副本。
     ///
-    /// 在写回前会同步检查三方磁盘状态，因此即使多个副本在同步触发前已各自保存了并发改动，
-    /// 也不会相互覆盖；互不冲突的改动由 CRDT 无损合并，存在基线歧义的重叠/整文件覆写则会
-    /// 发出 [`SyncOutcome::Conflict`]。
+    /// 在写回前会同步检查三方磁盘状态，因此即使多个副本在同步触发前已各自保存了并发改动
+    /// （包括同行修改、重叠区间、整文件改写或并发修改与删除），都会由确定性 RGA CRDT 自动
+    /// 无冲突合并（修改与删除采用 Modify-Wins 语义），并将收敛结果写回所有三份副本。
     ///
     /// # Errors
     ///
@@ -398,11 +375,6 @@ impl SyncEngine {
         // 尚未跟踪的新文件处理分支。
         if !self.files.contains_key(&rel) {
             return self.sync_new_file(trigger_site, &rel);
-        }
-
-        // 若该文件已处于冲突状态且尚未裁决，先不强行覆盖双方内容。
-        if let Some(existing_conflict) = self.pending_conflicts.get(&rel) {
-            return Ok(SyncOutcome::Conflict(existing_conflict.clone()));
         }
 
         // 在写回前读取三方当前磁盘快照，防止覆盖另一方尚未同步的并发修改。
@@ -464,66 +436,78 @@ impl SyncEngine {
             return Ok(SyncOutcome::NoChange);
         }
 
-        // 处理删除场景：若同时有人修改、有人删除 -> 发出冲突保留修改方内容。
-        if !deleted_sites.is_empty() {
-            if let Some((mod_site, mod_text)) = modified_sites.first() {
-                let base_text = self.files[&rel].doc.to_text();
-                let del_site = deleted_sites[0];
-                let conflict = SyncConflict {
-                    rel_path: rel.clone(),
-                    base_text,
-                    side_a_site: *mod_site,
-                    side_a_text: mod_text.clone(),
-                    side_b_site: del_site,
-                    side_b_text: String::new(),
-                    merged_preview: mod_text.clone(),
-                };
-                self.metrics.conflict_count += 1;
-                self.pending_conflicts.insert(rel, conflict.clone());
-                return Ok(SyncOutcome::Conflict(conflict));
-            }
+        // 仅当无人并发修改时传播删除；若有人并发修改而另一方删除，遵循 Modify-Wins 语义
+        // 自动合并修改并重新物化被删副本，全程零冲突。
+        if !deleted_sites.is_empty() && modified_sites.is_empty() {
             return self.propagate_deletion(&rel, &deleted_sites);
-        }
-
-        // 所有改动站点写出的文本完全相同，直接收敛而无冲突。
-        if modified_sites.len() > 1 && modified_sites.windows(2).all(|w| w[0].1 == w[1].1) {
-            let (first_site, agreed_text) = modified_sites.remove(0);
-            return self.apply_single_site_edit(&rel, first_site, &agreed_text);
-        }
-
-        // 检测并发重叠覆写或整文件覆写歧义。
-        if modified_sites.len() >= 2
-            && let Some(conflict) = self.detect_concurrent_conflict(&rel, &modified_sites)
-        {
-            self.metrics.conflict_count += 1;
-            self.pending_conflicts.insert(rel, conflict.clone());
-            return Ok(SyncOutcome::Conflict(conflict));
         }
 
         // 将所有发生改动的站点相对各自基线生成的 CRDT 操作合入同一份 `CrdtDoc`，
         // 并在合并完成后于最终 `dev-worktree` 文本坐标系中计算各站点的精确编辑行范围与光标位置。
+        // 若多个改动站点写出了完全相同的文本，则只需应用其中一份操作避免重复插入字符。
+        let all_identical =
+            modified_sites.len() > 1 && modified_sites.windows(2).all(|w| w[0].1 == w[1].1);
+
         let (converged_text, converged_ids, encoded_bytes, raw_hash, edit_spans) = {
             let Some(tracked) = self.files.get_mut(&rel) else {
                 return Ok(SyncOutcome::NoChange);
             };
-            let mut clock = tracked.doc.clock();
+            let base_clock = tracked.doc.clock();
             let mut per_site_ops = Vec::with_capacity(modified_sites.len());
-            for (site, new_text) in &modified_sites {
-                let base = tracked.site(*site);
-                let ops = diff_to_ops(&base.text, &base.visible_ids, new_text, *site, &mut clock);
-                per_site_ops.push((*site, ops));
-            }
-            for (_, ops) in &per_site_ops {
+
+            if all_identical {
+                let (first_site, ref agreed_text) = modified_sites[0];
+                let mut site_clock = base_clock;
+                let base = tracked.site(first_site);
+                let ops = diff_to_ops(
+                    &base.text,
+                    &base.visible_ids,
+                    agreed_text,
+                    first_site,
+                    &mut site_clock,
+                );
                 tracked.doc.apply_batch(ops.iter().copied());
+                per_site_ops.push((first_site, ops));
+            } else {
+                for (site, new_text) in &modified_sites {
+                    let mut site_clock = base_clock;
+                    let base = tracked.site(*site);
+                    let ops = diff_to_ops(
+                        &base.text,
+                        &base.visible_ids,
+                        new_text,
+                        *site,
+                        &mut site_clock,
+                    );
+                    per_site_ops.push((*site, ops));
+                }
+                for (_, ops) in &per_site_ops {
+                    tracked.doc.apply_batch(ops.iter().copied());
+                }
             }
-            let mut spans = Vec::with_capacity(per_site_ops.len());
-            for (site, ops) in &per_site_ops {
-                if let Some((caret, active_lines)) = tracked.doc.merged_span_for_ops(ops) {
-                    spans.push(SiteEditSpan {
-                        site: *site,
-                        caret,
-                        active_lines,
-                    });
+
+            let mut spans = Vec::with_capacity(modified_sites.len());
+            if all_identical {
+                if let Some((_, ops)) = per_site_ops.first()
+                    && let Some((caret, active_lines)) = tracked.doc.merged_span_for_ops(ops)
+                {
+                    for (site, _) in &modified_sites {
+                        spans.push(SiteEditSpan {
+                            site: *site,
+                            caret,
+                            active_lines,
+                        });
+                    }
+                }
+            } else {
+                for (site, ops) in &per_site_ops {
+                    if let Some((caret, active_lines)) = tracked.doc.merged_span_for_ops(ops) {
+                        spans.push(SiteEditSpan {
+                            site: *site,
+                            caret,
+                            active_lines,
+                        });
+                    }
                 }
             }
             let merged_text = tracked.doc.to_text();
@@ -548,56 +532,9 @@ impl SyncEngine {
         })
     }
 
-    /// 手动裁决指定文件的 [`SyncConflict`]，以 `resolved_text` 覆盖收敛全部三个副本目录。
-    ///
-    /// # Errors
-    ///
-    /// 当 `rel_path` 越界或写回任意副本失败时返回 [`PairError`]。
-    pub fn resolve_conflict(
-        &mut self,
-        rel_path: &Path,
-        resolved_text: &str,
-    ) -> Result<(), PairError> {
-        let rel = normalize_rel_path(rel_path)?;
-        let line_ending = self
-            .files
-            .get(&rel)
-            .map_or(FileLineEnding::Lf, |t| t.line_ending);
-        let normalized = normalize_line_endings(resolved_text);
-        let encoded = line_ending.encode(&normalized);
-        let raw_hash = hash_bytes(&encoded);
-
-        let doc = CrdtDoc::from_text(&normalized, ReplicaSite::Dev);
-        let visible_ids = doc.visible_ids();
-
-        for site in ReplicaSite::all() {
-            let abs = self.abs_path(site, &rel);
-            write_file_with_retry(&abs, &encoded)?;
-            self.metrics.writeback_count += 1;
-        }
-
-        let baseline = SiteBaseline {
-            text: normalized,
-            visible_ids,
-            raw_hash,
-            expected_writeback_hash: Some(raw_hash),
-        };
-        self.files.insert(
-            rel.clone(),
-            TrackedFile {
-                doc,
-                line_ending,
-                sites: [baseline.clone(), baseline.clone(), baseline],
-            },
-        );
-        self.pending_conflicts.remove(&rel);
-        Ok(())
-    }
-
     /// 排空全部待处理事件与未同步的磁盘改动，并校验三个副本目录是否完全一致收敛。
     ///
-    /// 若存在未解决冲突，或任意受跟踪/新增非忽略文件在三个目录间哈希不一致，返回 `Ok(false)`；
-    /// 全部一致收敛时返回 `Ok(true)`。
+    /// 所有受跟踪与新增非忽略文本文件经 RGA CRDT 合并后，若三目录字节哈希完全一致则返回 `Ok(true)`。
     ///
     /// # Errors
     ///
@@ -614,16 +551,9 @@ impl SyncEngine {
         }
 
         for rel in &candidates {
-            if self.pending_conflicts.contains_key(rel) {
-                continue;
-            }
             // 选择优先触发站点：优先找相对基线哈希有变化的站点，否则用 Dev。
             let trigger = self.pick_dirty_site(rel).unwrap_or(ReplicaSite::Dev);
             let _ = self.sync_file_from(trigger, rel)?;
-        }
-
-        if !self.pending_conflicts.is_empty() {
-            return Ok(false);
         }
 
         // 严格校验所有非忽略文件在三目录中的存在性与字节哈希完全相等。
@@ -777,55 +707,72 @@ impl SyncEngine {
             return Ok(SyncOutcome::NoChange);
         }
 
-        // 若多个副本并发创建同一路径但内容不同 -> 发出冲突保留双方内容。
-        if present.len() >= 2 && present.windows(2).any(|w| w[0].1 != w[1].1) {
-            let (site_a, text_a, _, _) = &present[0];
-            let (site_b, text_b, _, _) = &present[1];
-            let preview = format!(
-                "<<<<<<< {}\n{}\n=======\n{}\n>>>>>>> {}\n",
-                site_a.label(),
-                text_a,
-                text_b,
-                site_b.label()
-            );
-            let conflict = SyncConflict {
-                rel_path: rel.to_path_buf(),
-                base_text: String::new(),
-                side_a_site: *site_a,
-                side_a_text: text_a.clone(),
-                side_b_site: *site_b,
-                side_b_text: text_b.clone(),
-                merged_preview: preview,
-            };
-            self.metrics.conflict_count += 1;
-            self.pending_conflicts
-                .insert(rel.to_path_buf(), conflict.clone());
-            return Ok(SyncOutcome::Conflict(conflict));
+        // 从空 `CrdtDoc` 出发，通过 RGA CRDT 确定性收敛单个或多个站点的并发新建文件。
+        let line_ending = present[0].2;
+        let all_identical = present.len() == 1 || present.windows(2).all(|w| w[0].1 == w[1].1);
+
+        let mut doc = CrdtDoc::from_text("", ReplicaSite::Dev);
+        let mut edit_spans = Vec::with_capacity(present.len());
+
+        if all_identical {
+            let (first_site, ref normalized, _, _) = present[0];
+            let mut site_clock = 0u64;
+            let ops = diff_to_ops("", &[], normalized, first_site, &mut site_clock);
+            doc.apply_batch(ops.iter().copied());
+            let span_coords = doc.merged_span_for_ops(&ops);
+            for (site, _, _, _) in &present {
+                if let Some((caret, active_lines)) = span_coords {
+                    edit_spans.push(SiteEditSpan {
+                        site: *site,
+                        caret,
+                        active_lines,
+                    });
+                } else {
+                    edit_spans.push(new_file_span(*site, normalized));
+                }
+            }
+        } else {
+            let mut per_site_ops = Vec::with_capacity(present.len());
+            for (site, new_text, _, _) in &present {
+                let mut site_clock = 0u64;
+                let ops = diff_to_ops("", &[], new_text, *site, &mut site_clock);
+                per_site_ops.push((*site, ops));
+            }
+            for (_, ops) in &per_site_ops {
+                doc.apply_batch(ops.iter().copied());
+            }
+            for (site, ops) in &per_site_ops {
+                if let Some((caret, active_lines)) = doc.merged_span_for_ops(ops) {
+                    edit_spans.push(SiteEditSpan {
+                        site: *site,
+                        caret,
+                        active_lines,
+                    });
+                }
+            }
         }
 
-        let (source_site, normalized, line_ending, _) = present.remove(0);
-        let encoded = line_ending.encode(&normalized);
-        let raw_hash = hash_bytes(&encoded);
-        let edit_spans = vec![new_file_span(source_site, &normalized)];
-        let doc = CrdtDoc::from_text(&normalized, source_site);
+        let converged_text = doc.to_text();
         let visible_ids = doc.visible_ids();
+        let encoded = line_ending.encode(&converged_text);
+        let raw_hash = hash_bytes(&encoded);
 
         let mut written_sites = Vec::new();
         let mut sites_arr = [
             SiteBaseline {
-                text: normalized.clone(),
+                text: converged_text.clone(),
                 visible_ids: visible_ids.clone(),
                 raw_hash,
                 expected_writeback_hash: None,
             },
             SiteBaseline {
-                text: normalized.clone(),
+                text: converged_text.clone(),
                 visible_ids: visible_ids.clone(),
                 raw_hash,
                 expected_writeback_hash: None,
             },
             SiteBaseline {
-                text: normalized,
+                text: converged_text,
                 visible_ids,
                 raw_hash,
                 expected_writeback_hash: None,
@@ -844,6 +791,7 @@ impl SyncEngine {
                 let abs = self.abs_path(site, rel);
                 write_file_with_retry(&abs, &encoded)?;
                 self.metrics.writeback_count += 1;
+                self.expected_deletions.remove(&(site, rel.to_path_buf()));
                 sites_arr[idx].expected_writeback_hash = Some(raw_hash);
                 written_sites.push(site);
             }
@@ -883,58 +831,7 @@ impl SyncEngine {
             }
         }
         self.files.remove(rel);
-        self.pending_conflicts.remove(rel);
         Ok(SyncOutcome::Deleted { deleted_sites })
-    }
-
-    /// 应用单一改动站点（或内容完全一致的多站点）的更新并收敛三副本。
-    fn apply_single_site_edit(
-        &mut self,
-        rel: &Path,
-        site: ReplicaSite,
-        new_text: &str,
-    ) -> Result<SyncOutcome, PairError> {
-        let snapshots = [
-            read_disk_snapshot(&self.abs_path(ReplicaSite::Dev, rel))?,
-            read_disk_snapshot(&self.abs_path(ReplicaSite::AgentA, rel))?,
-            read_disk_snapshot(&self.abs_path(ReplicaSite::AgentB, rel))?,
-        ];
-
-        let (merged_text, merged_ids, encoded, raw_hash, edit_spans) = {
-            let Some(tracked) = self.files.get_mut(rel) else {
-                return Ok(SyncOutcome::NoChange);
-            };
-            let mut clock = tracked.doc.clock();
-            let base = tracked.site(site);
-            let ops = diff_to_ops(&base.text, &base.visible_ids, new_text, site, &mut clock);
-            tracked.doc.apply_batch(ops.iter().copied());
-            let mut spans = Vec::new();
-            if let Some((caret, active_lines)) = tracked.doc.merged_span_for_ops(&ops) {
-                spans.push(SiteEditSpan {
-                    site,
-                    caret,
-                    active_lines,
-                });
-            }
-            let merged_text = tracked.doc.to_text();
-            let merged_ids = tracked.doc.visible_ids();
-            let encoded = tracked.line_ending.encode(&merged_text);
-            let hash = hash_bytes(&encoded);
-            (merged_text, merged_ids, encoded, hash, spans)
-        };
-
-        let written_sites = self.write_converged_to_replicas(
-            rel,
-            &snapshots,
-            &merged_text,
-            &merged_ids,
-            &encoded,
-            raw_hash,
-        )?;
-        Ok(SyncOutcome::Synced {
-            written_sites,
-            edit_spans,
-        })
     }
 
     /// 将已收敛的文本写回与目标字节哈希不一致的副本站点，并更新三方基线。
@@ -961,6 +858,7 @@ impl SyncEngine {
             if !already_matches {
                 write_file_with_retry(&abs, encoded_bytes)?;
                 self.metrics.writeback_count += 1;
+                self.expected_deletions.remove(&(site, rel.to_path_buf()));
                 written_sites.push(site);
             }
 
@@ -975,78 +873,12 @@ impl SyncEngine {
         Ok(written_sites)
     }
 
-    /// 判断多站点并发改动是否存在基线歧义的重叠替换或整文件覆写。
-    fn detect_concurrent_conflict(
-        &self,
-        rel: &Path,
-        modified_sites: &[(ReplicaSite, String)],
-    ) -> Option<SyncConflict> {
-        let tracked = self.files.get(rel)?;
-        let base_text = tracked.doc.to_text();
-        let total_base_lines = line_char_spans(&base_text).len();
-
-        for i in 0..modified_sites.len() {
-            for j in (i + 1)..modified_sites.len() {
-                let (site_a, text_a) = &modified_sites[i];
-                let (site_b, text_b) = &modified_sites[j];
-                if text_a == text_b {
-                    continue;
-                }
-                let base_a = &tracked.site(*site_a).text;
-                let base_b = &tracked.site(*site_b).text;
-                let hunks_a = line_hunks(base_a, text_a);
-                let hunks_b = line_hunks(base_b, text_b);
-
-                let overlapping_replace = hunks_a.iter().any(|ha| {
-                    hunks_b.iter().any(|hb| {
-                        !ha.old.is_empty()
-                            && !hb.old.is_empty()
-                            && ha.old.start < hb.old.end
-                            && hb.old.start < ha.old.end
-                    })
-                });
-
-                let whole_file_overwrite = if total_base_lines == 0 {
-                    !text_a.is_empty() && !text_b.is_empty()
-                } else {
-                    let touched_a: usize = hunks_a.iter().map(|h| h.old.len()).sum();
-                    let touched_b: usize = hunks_b.iter().map(|h| h.old.len()).sum();
-                    let mut touched_either = vec![false; total_base_lines];
-                    for h in hunks_a.iter().chain(hunks_b.iter()) {
-                        for line in h.old.clone() {
-                            if let Some(slot) = touched_either.get_mut(line) {
-                                *slot = true;
-                            }
-                        }
-                    }
-                    let shared_anchors = touched_either.iter().filter(|&&t| !t).count();
-                    let both_heavy = touched_a * 10 >= total_base_lines * 7
-                        && touched_b * 10 >= total_base_lines * 7;
-                    let anchors_lost = shared_anchors * 4 < total_base_lines;
-                    both_heavy || (overlapping_replace && anchors_lost)
-                };
-
-                if overlapping_replace || whole_file_overwrite {
-                    let merged_preview =
-                        build_crdt_preview(tracked, *site_a, text_a, *site_b, text_b);
-                    return Some(SyncConflict {
-                        rel_path: rel.to_path_buf(),
-                        base_text,
-                        side_a_site: *site_a,
-                        side_a_text: text_a.clone(),
-                        side_b_site: *site_b,
-                        side_b_text: text_b.clone(),
-                        merged_preview,
-                    });
-                }
-            }
-        }
-        None
-    }
-
-    /// 判断相对路径是否属于应排除组件或命中 `.gitignore` 规则。
+    /// 判断相对路径是否属于应排除组件、按员工注入的 `CO-SOUL.md` 或命中 `.gitignore` 规则。
     fn is_ignored_rel_path(&self, rel: &Path) -> bool {
         if rel.as_os_str().is_empty() || has_excluded_component(rel) {
+            return true;
+        }
+        if self.ignore_root_co_soul && is_root_co_soul(rel) {
             return true;
         }
         if let Some(gi) = &self.gitignore {
@@ -1067,6 +899,16 @@ impl SyncEngine {
     }
 }
 
+/// 判断规范化后的相对路径是否为仓库根目录下的 `CO-SOUL.md`（不区分大小写以兼容 Windows NTFS）。
+fn is_root_co_soul(rel: &Path) -> bool {
+    let mut components = rel.components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(name)), None)
+            if name.to_str().is_some_and(|s| s.eq_ignore_ascii_case("CO-SOUL.md"))
+    )
+}
+
 /// 为新创建的整个文件构造默认编辑范围与末尾光标位置。
 fn new_file_span(site: ReplicaSite, normalized: &str) -> SiteEditSpan {
     let spans = line_char_spans(normalized);
@@ -1085,37 +927,6 @@ fn new_file_span(site: ReplicaSite, normalized: &str) -> SiteEditSpan {
         caret: (end_line, caret_col),
         active_lines: (1, end_line),
     }
-}
-
-/// 在克隆的 `CrdtDoc` 上生成并发冲突的试探性 CRDT 合并预览，不修改真实文档。
-fn build_crdt_preview(
-    tracked: &TrackedFile,
-    site_a: ReplicaSite,
-    text_a: &str,
-    site_b: ReplicaSite,
-    text_b: &str,
-) -> String {
-    let mut doc = tracked.doc.clone();
-    let mut clock = doc.clock();
-    let base_a = tracked.site(site_a);
-    let base_b = tracked.site(site_b);
-    let ops_a = diff_to_ops(
-        &base_a.text,
-        &base_a.visible_ids,
-        text_a,
-        site_a,
-        &mut clock,
-    );
-    let ops_b = diff_to_ops(
-        &base_b.text,
-        &base_b.visible_ids,
-        text_b,
-        site_b,
-        &mut clock,
-    );
-    doc.apply_batch(ops_a);
-    doc.apply_batch(ops_b);
-    doc.to_text()
 }
 
 /// 将 `ReplicaSite` 转换为固定数组下标 `0..3`。
