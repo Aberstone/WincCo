@@ -128,7 +128,7 @@ pub(crate) fn default_employees() -> Vec<AgentEmployee> {
             model: None,
             effort: Some("high".to_owned()),
             soul_markdown: concat!(
-                "# Agent Employee: 凌风\n",
+                "# 凌风\n",
                 "\n",
                 "## 角色定位\n",
                 "- 负责架构拆解、接口边界设计、并发与异常路径反例审查。\n",
@@ -149,7 +149,7 @@ pub(crate) fn default_employees() -> Vec<AgentEmployee> {
             model: None,
             effort: Some("high".to_owned()),
             soul_markdown: concat!(
-                "# Agent Employee: 织雾\n",
+                "# 织雾\n",
                 "\n",
                 "## 角色定位\n",
                 "- 负责核心业务逻辑实现、边界用例补充以及端到端构建与测试验证。\n",
@@ -434,20 +434,20 @@ pub(crate) fn build_employee_system_prompt(
 ) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "你当前在 Winc Agent 结对会话中担任员工「{}」",
+        "你当前在 Winc Agent 结对会话中作为「{}」",
         employee.display_name()
     ));
     if !employee.role_title.trim().is_empty() {
-        out.push_str(&format!("（角色定位：{}）", employee.role_title.trim()));
+        out.push_str(&format!("（{}）", employee.role_title.trim()));
     }
     out.push_str("。\n");
     if repo_has_root_co_soul {
         out.push_str(
-            "你的独立员工灵魂设定已写入工作区 `.wincco/CO-SOUL.md`，本次任务书位于 `.wincco/TASK.md`（均已被同步引擎隔离，请勿提交到 Git）。\n\n",
+            "你的独立提示词已写入工作区 `.wincco/CO-SOUL.md`，本次任务书位于 `.wincco/TASK.md`（均已被同步引擎隔离，请勿提交到 Git）。\n\n",
         );
     } else {
         out.push_str(
-            "你的独立员工灵魂设定已写入工作区 `CO-SOUL.md` 与 `.wincco/CO-SOUL.md`，本次任务书位于 `.wincco/TASK.md`（均已被同步引擎隔离，不会同步到伙伴或提交到 Git）。\n\n",
+            "你的独立提示词已写入工作区 `CO-SOUL.md` 与 `.wincco/CO-SOUL.md`，本次任务书位于 `.wincco/TASK.md`（均已被同步引擎隔离，不会同步到伙伴或提交到 Git）。\n\n",
         );
     }
     let soul = employee.soul_markdown.trim();
@@ -467,7 +467,7 @@ fn render_injected_co_soul(employee: &AgentEmployee) -> String {
         s.push('\n');
         return s;
     }
-    let mut fallback = format!("# Agent Employee: {}\n", employee.display_name());
+    let mut fallback = format!("# {}\n", employee.display_name());
     if !employee.role_title.trim().is_empty() {
         fallback.push_str(&format!("\nRole: {}\n", employee.role_title.trim()));
     }

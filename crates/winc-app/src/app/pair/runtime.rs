@@ -569,7 +569,7 @@ fn start_pair_session(
     }) {
         let _ = sandbox.cleanup();
         return Err(wincco_pair::PairError::Io {
-            context: "注入员工 CO-SOUL.md 失败".to_owned(),
+            context: "注入 CO-SOUL.md 失败".to_owned(),
             source: err,
         });
     }

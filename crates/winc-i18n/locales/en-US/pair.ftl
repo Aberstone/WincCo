@@ -7,24 +7,24 @@ pair-cmd-show = Show Agent Pair Panel
 pair-cmd-create = New Agent Pair Session...
 pair-cmd-send-selection = Send Selection to Pair Agents...
 pair-cmd-finish = Finish Agent Pair Development
-pair-cmd-follow-a = Follow First Pair Employee
-pair-cmd-follow-b = Follow Second Pair Employee
+pair-cmd-follow-a = Follow First Pair Agent
+pair-cmd-follow-b = Follow Second Pair Agent
 pair-menu-send-selection = Send Selection to Pair Agents…
 
 # Main island top bar and sidebar navigation
 pair-tab-create = New Pair
-pair-tab-employees = Agent Employees
+pair-tab-employees = Agents
 pair-sidebar-tasks = Pair Tasks
 pair-sidebar-draft = Draft
 pair-draft-untitled = Untitled Pair
 pair-title-create = New Pair
-pair-title-recruit = Recruit Agent Employee
+pair-title-recruit = New Agent
 
 # Create pair form
 pair-field-requirement-placeholder = Describe what to build…
 pair-tool-add-file = Add File
 pair-tool-github-issue = GitHub Issue
-pair-section-employees = Pair Employees
+pair-section-employees = Pair Agents
 pair-btn-manage-employees = Manage
 pair-section-delivery = Verification & Delivery
 pair-field-base = Base
@@ -34,7 +34,7 @@ pair-field-verify-command = Verify Command
 pair-field-verify-placeholder = Optional
 pair-no-folder = Open a local Git repository folder first.
 
-# Agent employee settings
+# Agent settings
 pair-emp-field-name = Name
 pair-emp-field-color = Color
 pair-emp-field-client = Client
@@ -52,7 +52,7 @@ pair-section-prompt = Prompt
 pair-btn-edit-soul = Edit
 pair-btn-remove-employee = Remove
 pair-btn-save = Save
-pair-btn-recruit = Recruit
+pair-btn-recruit = Create
 
 # Subscription & usage readouts
 pair-usage-loading = Loading…
@@ -69,10 +69,10 @@ pair-window-5h = 5 Hour
 pair-window-week = Weekly
 
 # Pickers & confirmation dialogs
-pair-dialog-select-employee = Select Pair Employee
+pair-dialog-select-employee = Select Agent
 pair-dialog-add-file = Add Requirement File
 pair-dialog-add-issue = Add GitHub Issue
-pair-dialog-remove-title = Remove Agent Employee
+pair-dialog-remove-title = Remove Agent
 pair-dialog-remove-body = Remove "{ $name }"?
 pair-files-tab-open = Open Tabs
 pair-files-tab-project = Project Files
@@ -139,14 +139,14 @@ pair-delivery-btn-delivering = Delivering…
 pair-notice-delivered = Local branch { $branch } (@ { $sha }) is ready; switched back to main repository.
 pair-notice-aborted = Agent Pair session aborted and temporary sandbox cleaned up.
 pair-notice-conflict = Sync conflict detected in { $path }; both sides preserved. Click timeline to inspect.
-pair-notice-employee-saved = Saved employee "{ $name }"
-pair-notice-employee-removed = Removed employee "{ $name }"
+pair-notice-employee-saved = Saved "{ $name }"
+pair-notice-employee-removed = Removed "{ $name }"
 
 pair-err-empty-requirement = Add a file, issue, or requirement description
 pair-err-empty-branch = Enter a branch name
-pair-err-same-employee = Choose two different employees
+pair-err-same-employee = Select two different Agents
 pair-err-employee-name-len = Name must be 1 to 16 characters
 pair-err-employee-name-dup = That name is already in use
-pair-err-keep-one-employee = At least one Agent employee is required
+pair-err-keep-one-employee = At least one Agent is required
 pair-err-no-session = No active Agent Pair session
 pair-err-no-selection = Select code in the editor first

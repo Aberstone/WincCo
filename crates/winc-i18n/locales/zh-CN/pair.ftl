@@ -7,25 +7,25 @@ pair-cmd-show = 显示 Agent 结对面板
 pair-cmd-create = 发起 Agent 结对…
 pair-cmd-send-selection = 发送选区至结对 Agent…
 pair-cmd-finish = 完成 Agent 结对开发
-pair-cmd-follow-a = 跟随第一位结对员工
-pair-cmd-follow-b = 跟随第二位结对员工
+pair-cmd-follow-a = 跟随第一位结对 Agent
+pair-cmd-follow-b = 跟随第二位结对 Agent
 pair-menu-send-selection = 发送选区至结对 Agent…
 
 # 主岛顶栏与侧栏导航
 pair-tab-create = 发起结对
-pair-tab-employees = Agent 员工
+pair-tab-employees = Agent
 pair-sidebar-tasks = 结对任务
 pair-sidebar-draft = 草稿
 pair-draft-untitled = 新建结对
 pair-title-create = 发起结对
-pair-title-recruit = 招募 Agent 员工
+pair-title-recruit = 新建 Agent
 
 # 发起结对表单
 pair-field-requirement-placeholder = 输入需求描述…
 pair-tool-add-file = 添加文件
 pair-tool-github-issue = GitHub Issue
-pair-section-employees = 结对员工
-pair-btn-manage-employees = 管理员工
+pair-section-employees = 结对 Agent
+pair-btn-manage-employees = 管理
 pair-section-delivery = 验证与交付
 pair-field-base = 基于
 pair-field-target-branch = 分支名称
@@ -34,13 +34,13 @@ pair-field-verify-command = 验证命令
 pair-field-verify-placeholder = 可选
 pair-no-folder = 请先打开一个本地 Git 仓库目录。
 
-# Agent 员工配置
+# Agent 配置
 pair-emp-field-name = 名称
 pair-emp-field-color = 颜色
 pair-emp-field-client = 客户端
 pair-emp-field-model = 模型
 pair-emp-field-effort = 推理强度
-pair-emp-other-selected = 另一位已选
+pair-emp-other-selected = 已选
 pair-model-default = 默认
 pair-effort-default = 默认
 pair-effort-low = 低
@@ -52,7 +52,7 @@ pair-section-prompt = 提示词
 pair-btn-edit-soul = 编辑
 pair-btn-remove-employee = 移除
 pair-btn-save = 保存
-pair-btn-recruit = 招募
+pair-btn-recruit = 创建
 
 # 订阅与用量读数
 pair-usage-loading = 正在读取…
@@ -69,10 +69,10 @@ pair-window-5h = 5 小时
 pair-window-week = 每周
 
 # 选择器与确认弹窗
-pair-dialog-select-employee = 选择结对员工
+pair-dialog-select-employee = 选择 Agent
 pair-dialog-add-file = 添加需求文件
 pair-dialog-add-issue = 添加 GitHub Issue
-pair-dialog-remove-title = 移除 Agent 员工
+pair-dialog-remove-title = 移除 Agent
 pair-dialog-remove-body = 要移除「{ $name }」吗？
 pair-files-tab-open = 打开的标签
 pair-files-tab-project = 项目文件
@@ -139,14 +139,14 @@ pair-delivery-btn-delivering = 正在交付…
 pair-notice-delivered = 本地分支 { $branch }（@ { $sha }）已就绪，已切换回主仓库。
 pair-notice-aborted = 已中止 Agent 结对会话并清理临时沙盒目录。
 pair-notice-conflict = 同步引擎在 { $path } 检测到并发冲突，已保留双方内容，请点击时间线检查。
-pair-notice-employee-saved = 已保存员工「{ $name }」
-pair-notice-employee-removed = 已移除员工「{ $name }」
+pair-notice-employee-saved = 已保存「{ $name }」
+pair-notice-employee-removed = 已移除「{ $name }」
 
 pair-err-empty-requirement = 请添加文件、Issue 或文字描述
 pair-err-empty-branch = 请输入分支名称
-pair-err-same-employee = 请选择两位不同的员工
+pair-err-same-employee = 请选择两个不同的 Agent
 pair-err-employee-name-len = 名称需为 1 至 16 个字符
 pair-err-employee-name-dup = 该名称已被使用
-pair-err-keep-one-employee = 至少需要保留一名 Agent 员工
+pair-err-keep-one-employee = 至少需要保留一个 Agent
 pair-err-no-session = 当前没有活跃的 Agent 结对会话
 pair-err-no-selection = 请先在编辑器中选中一段代码

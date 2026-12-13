@@ -231,17 +231,43 @@ fn pair_i18n_keys_resolve_in_both_locales() {
     assert_eq!(winc_i18n::t!("pair-sidebar-tab"), "Agent 结对");
     assert_eq!(winc_i18n::t!("pair-module-name"), "Agent 结对");
     assert_eq!(winc_i18n::t!("pair-btn-create"), "创建结对");
+    assert_eq!(winc_i18n::t!("pair-tab-employees"), "Agent");
+    assert_eq!(winc_i18n::t!("pair-title-recruit"), "新建 Agent");
+    assert_eq!(winc_i18n::t!("pair-btn-recruit"), "创建");
+    assert_eq!(winc_i18n::t!("pair-section-employees"), "结对 Agent");
+    assert_eq!(winc_i18n::t!("pair-dialog-select-employee"), "选择 Agent");
+    assert_eq!(winc_i18n::t!("pair-btn-manage-employees"), "管理");
     assert_eq!(winc_i18n::t!("pair-emp-field-client"), "客户端");
     assert_eq!(winc_i18n::t!("pair-section-prompt"), "提示词");
     assert_eq!(winc_i18n::t!("pair-btn-remove-employee"), "移除");
 
+    let zh = include_str!("../../../../winc-i18n/locales/zh-CN/pair.ftl");
     let en = include_str!("../../../../winc-i18n/locales/en-US/pair.ftl");
     assert!(en.contains("pair-sidebar-tab = Agent Pair"));
     assert!(en.contains("pair-module-name = Agent Pair Programming"));
     assert!(en.contains("pair-btn-create = Start Pairing"));
+    assert!(en.contains("pair-tab-employees = Agents"));
+    assert!(en.contains("pair-title-recruit = New Agent"));
+    assert!(en.contains("pair-btn-recruit = Create"));
+    assert!(en.contains("pair-section-employees = Pair Agents"));
+    assert!(en.contains("pair-dialog-select-employee = Select Agent"));
+    assert!(en.contains("pair-btn-manage-employees = Manage"));
     assert!(en.contains("pair-emp-field-client = Client"));
     assert!(en.contains("pair-section-prompt = Prompt"));
     assert!(en.contains("pair-btn-remove-employee = Remove"));
+
+    // 确保所有面向用户的中英文文案值中彻底不含「员工 / 招募 / Employee / Recruit」。
+    for line in zh.lines().chain(en.lines()) {
+        if let Some((_, val)) = line.split_once('=') {
+            assert!(
+                !val.contains("员工")
+                    && !val.contains("招募")
+                    && !val.to_ascii_lowercase().contains("employee")
+                    && !val.to_ascii_lowercase().contains("recruit"),
+                "用户可见文案不应包含拟人化术语：{line}"
+            );
+        }
+    }
 }
 
 #[test]
