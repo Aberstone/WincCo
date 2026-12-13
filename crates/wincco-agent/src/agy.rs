@@ -22,15 +22,15 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use winc_config::Json;
 
 use crate::rpc::{RpcConnection, RpcMode, RpcServerRequest, ServerRequestResult};
 use crate::transport::{
-    ManagedProcess, SemVer, StderrTail, effective_env, find_in_path, is_executable_file,
-    merge_env_with_default, resolve_confined_path, run_command_with_timeout,
+    BinaryFingerprint, ManagedProcess, SemVer, StderrTail, effective_env, find_in_path,
+    is_executable_file, merge_env_with_default, resolve_confined_path, run_command_with_timeout,
     validate_program_override,
 };
 use crate::types::{
@@ -301,30 +301,57 @@ pub fn probe_agy_signed_in(
     }
 }
 
+/// 默认 `agy` 可执行路径缓存，键为 `(PATH, LOCALAPPDATA)`，命中前校验文件仍存在。
+fn agy_cli_cache() -> &'static Mutex<HashMap<(String, String), PathBuf>> {
+    static CACHE: OnceLock<Mutex<HashMap<(String, String), PathBuf>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// `agy --version` 探测缓存，键为文件指纹，文件更新后自动失效。
+fn agy_version_cache() -> &'static Mutex<HashMap<BinaryFingerprint, SemVer>> {
+    static CACHE: OnceLock<Mutex<HashMap<BinaryFingerprint, SemVer>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn find_agy_cli(env: &[(String, String)]) -> Option<PathBuf> {
+    let cache_key = (
+        effective_env(env, "PATH").unwrap_or_default(),
+        effective_env(env, "LOCALAPPDATA").unwrap_or_default(),
+    );
+    if let Ok(guard) = agy_cli_cache().lock()
+        && let Some(cached) = guard.get(&cache_key)
+        && is_executable_file(cached)
+    {
+        return Some(cached.clone());
+    }
+
     #[cfg(windows)]
     let names = ["agy.exe", "agy.cmd", "agy"];
     #[cfg(not(windows))]
     let names = ["agy"];
 
-    if let Some(found) = find_in_path(&names, env) {
-        return Some(found);
-    }
+    let mut resolved = find_in_path(&names, env);
 
     #[cfg(windows)]
+    if resolved.is_none()
+        && let Some(local_app_data) = effective_env(env, "LOCALAPPDATA")
     {
-        if let Some(local_app_data) = effective_env(env, "LOCALAPPDATA") {
-            let candidate = PathBuf::from(local_app_data)
-                .join("agy")
-                .join("bin")
-                .join("agy.exe");
-            if is_executable_file(&candidate) {
-                return Some(candidate);
-            }
+        let candidate = PathBuf::from(local_app_data)
+            .join("agy")
+            .join("bin")
+            .join("agy.exe");
+        if is_executable_file(&candidate) {
+            resolved = Some(candidate);
         }
     }
 
-    None
+    if let Some(ref found) = resolved
+        && let Ok(mut guard) = agy_cli_cache().lock()
+    {
+        guard.insert(cache_key, found.clone());
+    }
+
+    resolved
 }
 
 fn find_sibling_acp_server(cli_binary: &Path) -> Option<PathBuf> {
@@ -368,13 +395,27 @@ fn maybe_inject_harness_path(server_binary: &Path, env: &mut Vec<(String, String
 }
 
 fn probe_agy_version(binary: &Path, env: &[(String, String)]) -> Option<SemVer> {
+    let fingerprint = BinaryFingerprint::for_path(binary);
+    if let Some(ref fp) = fingerprint
+        && let Ok(guard) = agy_version_cache().lock()
+        && let Some(cached) = guard.get(fp)
+    {
+        return Some(*cached);
+    }
+
     let args = vec!["--version".to_owned()];
     let (status, output) =
         run_command_with_timeout(binary, &args, None, env, VERSION_PROBE_TIMEOUT).ok()?;
     if !status.success() {
         return None;
     }
-    SemVer::parse_from_output(&output)
+    let parsed = SemVer::parse_from_output(&output)?;
+    if let Some(fp) = fingerprint
+        && let Ok(mut guard) = agy_version_cache().lock()
+    {
+        guard.insert(fp, parsed);
+    }
+    Some(parsed)
 }
 
 /// 构造 `agy acp` 启动参数；当设置了 `GEMINI_HOME` 时显式透传 `--gemini-dir`。

@@ -11,7 +11,7 @@ use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::types::AgentError;
 
@@ -730,6 +730,31 @@ pub(crate) fn merge_env_with_default(
         out.push((key.to_owned(), default_value.to_owned()));
     }
     out
+}
+
+/// 可执行文件的缓存指纹（规范路径 + 字节长度 + 修改时间），用于跳过重复 `--version` 探测并在文件变更时自动失效。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct BinaryFingerprint {
+    path: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl BinaryFingerprint {
+    /// 为当前磁盘上的可执行文件生成指纹；若文件不存在或不可读取元数据则返回 `None`。
+    #[must_use]
+    pub(crate) fn for_path(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let canon = canonicalize_strip_verbatim(path).unwrap_or_else(|_| path.to_path_buf());
+        Some(Self {
+            path: canon,
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
 }
 
 /// 检查路径是否为真实存在的可执行文件（非目录）。

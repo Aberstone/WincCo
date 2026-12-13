@@ -11,18 +11,19 @@
 //! - 原生实时引导：回合进行中在 [`SteerMode::Auto`] 下直接调用 `turn/steer`（保留当前 `turnId` 与上下文），
 //!   若回合恰好结束则平滑回退到 `turn/start` 或排队等待 `turn/completed` 后发送。
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use winc_config::Json;
 
 use crate::rpc::{RpcConnection, RpcMode, RpcNotification, RpcServerRequest, ServerRequestResult};
 use crate::transport::{
-    ManagedProcess, SemVer, StderrTail, effective_env, find_in_path, is_executable_file,
-    resolve_confined_path, run_command_with_timeout, validate_program_override,
+    BinaryFingerprint, ManagedProcess, SemVer, StderrTail, effective_env, find_in_path,
+    is_executable_file, resolve_confined_path, run_command_capture_streams,
+    validate_program_override,
 };
 use crate::types::{
     AgentError, AgentEvent, AgentKind, PlanEntry, PlanEntryStatus, ReadinessReport, SessionConfig,
@@ -66,10 +67,25 @@ impl AgentDriver for CodexDriver {
     }
 }
 
+type CodexBinaryKey = (String, String, String);
+type CodexVersionEntry = (Option<SemVer>, String);
+
+/// 默认 `codex` 可执行路径缓存，键为 `(PATH, LOCALAPPDATA, APPDATA)`，命中前重新校验文件仍存在。
+fn codex_binary_cache() -> &'static Mutex<HashMap<CodexBinaryKey, PathBuf>> {
+    static CACHE: OnceLock<Mutex<HashMap<CodexBinaryKey, PathBuf>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// `codex --version` 探测缓存，键为可执行文件指纹，文件更新后自动失效。
+fn codex_version_cache() -> &'static Mutex<HashMap<BinaryFingerprint, CodexVersionEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<BinaryFingerprint, CodexVersionEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// 解析 Codex 可执行文件路径。
 ///
-/// 顺序为：`program_override`（显式存在性检查，不回退）→ `PATH`（`codex.exe`、`codex.cmd`、`codex`）
-/// → Windows 默认 pnpm/npm 全局目录。
+/// 顺序为：`program_override`（显式存在性检查，不回退）→ 进程内缓存 → `PATH`（`codex.exe`、`codex.cmd`、
+/// `codex`）→ Windows 默认 pnpm/npm 全局目录。
 ///
 /// # Errors
 ///
@@ -82,32 +98,51 @@ pub fn resolve_codex_binary(
         return validate_program_override(override_path);
     }
 
+    let cache_key = (
+        effective_env(env, "PATH").unwrap_or_default(),
+        effective_env(env, "LOCALAPPDATA").unwrap_or_default(),
+        effective_env(env, "APPDATA").unwrap_or_default(),
+    );
+    if let Ok(guard) = codex_binary_cache().lock()
+        && let Some(cached) = guard.get(&cache_key)
+        && is_executable_file(cached)
+    {
+        return Ok(cached.clone());
+    }
+
     #[cfg(windows)]
     let names = ["codex.exe", "codex.cmd", "codex"];
     #[cfg(not(windows))]
     let names = ["codex"];
 
-    if let Some(found) = find_in_path(&names, env) {
-        return Ok(found);
-    }
+    let mut resolved = find_in_path(&names, env);
 
     #[cfg(windows)]
-    {
+    if resolved.is_none() {
         if let Some(local_app_data) = effective_env(env, "LOCALAPPDATA") {
             let pnpm_candidate = PathBuf::from(local_app_data)
                 .join("pnpm")
                 .join("bin")
                 .join("codex.cmd");
             if is_executable_file(&pnpm_candidate) {
-                return Ok(pnpm_candidate);
+                resolved = Some(pnpm_candidate);
             }
         }
-        if let Some(app_data) = effective_env(env, "APPDATA") {
+        if resolved.is_none()
+            && let Some(app_data) = effective_env(env, "APPDATA")
+        {
             let npm_candidate = PathBuf::from(app_data).join("npm").join("codex.cmd");
             if is_executable_file(&npm_candidate) {
-                return Ok(npm_candidate);
+                resolved = Some(npm_candidate);
             }
         }
+    }
+
+    if let Some(found) = resolved {
+        if let Ok(mut guard) = codex_binary_cache().lock() {
+            guard.insert(cache_key, found.clone());
+        }
+        return Ok(found);
     }
 
     Err(AgentError::BinaryNotFound(
@@ -135,11 +170,36 @@ pub fn probe_codex(
     })
 }
 
-fn verify_codex_version(binary: &Path, env: &[(String, String)]) -> Result<SemVer, AgentError> {
+/// 带进程内指纹缓存地探测 `codex --version`，返回 `(Option<SemVer>, 首行文本)`。
+///
+/// 同一二进制文件未变更时直接命中缓存，跳过重复子进程启动。
+pub(crate) fn probe_codex_version_cached(
+    binary: &Path,
+    env: &[(String, String)],
+) -> Result<(Option<SemVer>, String), AgentError> {
+    let fingerprint = BinaryFingerprint::for_path(binary);
+    if let Some(ref fp) = fingerprint
+        && let Ok(guard) = codex_version_cache().lock()
+        && let Some(cached) = guard.get(fp)
+    {
+        return Ok(cached.clone());
+    }
+
     let args = vec!["--version".to_owned()];
-    let (status, output) =
-        run_command_with_timeout(binary, &args, None, env, VERSION_PROBE_TIMEOUT)?;
-    let trimmed = output.trim().to_owned();
+    let (status, stdout, stderr) =
+        run_command_capture_streams(binary, &args, None, env, VERSION_PROBE_TIMEOUT)?;
+    let combined = if stdout.trim().is_empty() {
+        stderr
+    } else {
+        stdout
+    };
+    let trimmed = combined.trim().to_owned();
+    let first_line = trimmed
+        .lines()
+        .next()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
     if !status.success() {
         return Err(AgentError::IncompatibleVersion {
             agent: "Codex".into(),
@@ -151,10 +211,22 @@ fn verify_codex_version(binary: &Path, env: &[(String, String)]) -> Result<SemVe
             minimum: MINIMUM_CODEX_VERSION.to_string(),
         });
     }
-    let Some(parsed) = SemVer::parse_from_output(&trimmed) else {
+    let parsed = SemVer::parse_from_output(&trimmed);
+    if !first_line.is_empty()
+        && let Some(fp) = fingerprint
+        && let Ok(mut guard) = codex_version_cache().lock()
+    {
+        guard.insert(fp, (parsed, first_line.clone()));
+    }
+    Ok((parsed, first_line))
+}
+
+fn verify_codex_version(binary: &Path, env: &[(String, String)]) -> Result<SemVer, AgentError> {
+    let (parsed, raw_line) = probe_codex_version_cached(binary, env)?;
+    let Some(parsed) = parsed else {
         return Err(AgentError::IncompatibleVersion {
             agent: "Codex".into(),
-            found: trimmed,
+            found: raw_line,
             minimum: MINIMUM_CODEX_VERSION.to_string(),
         });
     };
@@ -230,7 +302,8 @@ pub(crate) fn start_codex_session(config: SessionConfig) -> Result<AgentSession,
         return Err(err);
     }
 
-    let (thread_id, model) = match codex_thread_start(&rpc, &config) {
+    let service_tier = normalize_service_tier(config.service_tier.as_deref());
+    let (thread_id, model) = match codex_thread_start(&rpc, &config, service_tier.as_deref()) {
         Ok(started) => started,
         Err(err) => {
             rpc.close_write();
@@ -245,6 +318,7 @@ pub(crate) fn start_codex_session(config: SessionConfig) -> Result<AgentSession,
     let backend = Arc::new(CodexBackend {
         thread_id: thread_id.clone(),
         cwd: config.cwd.clone(),
+        service_tier,
         rpc: Arc::clone(&rpc),
         process: Arc::clone(&process),
         state: Arc::clone(&state),
@@ -291,9 +365,16 @@ fn codex_handshake(rpc: &RpcConnection) -> Result<(), AgentError> {
     Ok(())
 }
 
+fn normalize_service_tier(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
 fn codex_thread_start(
     rpc: &RpcConnection,
     config: &SessionConfig,
+    service_tier: Option<&str>,
 ) -> Result<(String, Option<String>), AgentError> {
     let mut params = BTreeMap::new();
     params.insert(
@@ -322,6 +403,9 @@ fn codex_thread_start(
         .filter(|s| !s.is_empty())
     {
         params.insert("model".into(), Json::String(model.to_owned()));
+    }
+    if let Some(tier) = service_tier {
+        params.insert("serviceTier".into(), Json::String(tier.to_owned()));
     }
     if let Some(effort) = config
         .effort
@@ -365,6 +449,7 @@ struct CodexTurnState {
 struct CodexBackend {
     thread_id: String,
     cwd: PathBuf,
+    service_tier: Option<String>,
     rpc: Arc<RpcConnection>,
     process: Arc<Mutex<ManagedProcess>>,
     state: Arc<Mutex<CodexTurnState>>,
@@ -374,19 +459,23 @@ struct CodexBackend {
 
 impl CodexBackend {
     fn start_turn(&self, text: String) -> Result<(), AgentError> {
-        let params = Json::object([
-            ("threadId", Json::String(self.thread_id.clone())),
-            (
-                "input",
-                Json::Array(vec![Json::object([
-                    ("type", Json::String("text".into())),
-                    ("text", Json::String(text)),
-                ])]),
-            ),
-        ]);
-        let resp = self
-            .rpc
-            .request("turn/start", Some(params), Some(HANDSHAKE_TIMEOUT))?;
+        let mut params = BTreeMap::new();
+        params.insert("threadId".into(), Json::String(self.thread_id.clone()));
+        params.insert(
+            "input".into(),
+            Json::Array(vec![Json::object([
+                ("type", Json::String("text".into())),
+                ("text", Json::String(text)),
+            ])]),
+        );
+        if let Some(ref tier) = self.service_tier {
+            params.insert("serviceTier".into(), Json::String(tier.clone()));
+        }
+        let resp = self.rpc.request(
+            "turn/start",
+            Some(Json::Object(params)),
+            Some(HANDSHAKE_TIMEOUT),
+        )?;
         let turn_id = resp
             .get("turn")
             .and_then(|t| t.get("id"))

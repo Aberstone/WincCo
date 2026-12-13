@@ -119,6 +119,8 @@ pub struct SessionConfig {
     pub model: Option<String>,
     /// 可选的推理强度/思考等级（如 `"low"`、`"medium"`、`"high"`、`"xhigh"`）。
     pub effort: Option<String>,
+    /// 可选的 Codex 服务加速档位（如 `"priority"`、`"fast"`、`None` 表示默认档位）。
+    pub service_tier: Option<String>,
     /// 可选的可执行文件显式覆盖路径；指定时若不存在直接报错，绝不静默回退到 `PATH`。
     pub program_override: Option<PathBuf>,
     /// 附加在默认启动参数之后的额外命令行参数。
@@ -141,6 +143,7 @@ impl SessionConfig {
             system_prompt: None,
             model: None,
             effort: None,
+            service_tier: None,
             program_override: None,
             extra_args: Vec::new(),
             env: Vec::new(),
@@ -153,7 +156,8 @@ impl SessionConfig {
     ///
     /// # Errors
     ///
-    /// 当 `cwd` 不是绝对路径、目录不存在或不是目录时返回 [`AgentError::InvalidConfig`]。
+    /// 当 `cwd` 不是绝对路径、目录不存在或不是目录，或 `service_tier` 包含换行/控制字符时返回
+    /// [`AgentError::InvalidConfig`]。
     pub fn validate(&self) -> Result<(), AgentError> {
         if !self.cwd.is_absolute() {
             return Err(AgentError::InvalidConfig(format!(
@@ -167,6 +171,14 @@ impl SessionConfig {
                 self.cwd
             )));
         }
+        if let Some(ref tier) = self.service_tier
+            && !tier.is_empty()
+            && tier.chars().any(char::is_control)
+        {
+            return Err(AgentError::InvalidConfig(
+                "service_tier 不能包含换行或控制字符".into(),
+            ));
+        }
         Ok(())
     }
 }
@@ -179,6 +191,7 @@ impl fmt::Debug for SessionConfig {
             .field("system_prompt", &self.system_prompt)
             .field("model", &self.model)
             .field("effort", &self.effort)
+            .field("service_tier", &self.service_tier)
             .field("program_override", &self.program_override)
             .field("extra_args", &self.extra_args)
             .field("env_len", &self.env.len())

@@ -26,8 +26,9 @@ pub use agy::{AgyDriver, AgyLaunchTarget, MINIMUM_AGY_CLI_ACP_VERSION, split_mod
 pub use codex::{CodexDriver, MINIMUM_CODEX_VERSION};
 pub use rpc::{RpcConnection, RpcMode, RpcNotification, RpcNotificationReceiver, RpcServerRequest};
 pub use telemetry::{
-    DiscoveredModel, HarnessTelemetry, QuotaWindow, format_reset_clock, query_agy_telemetry,
-    query_all_telemetry, query_codex_telemetry,
+    DiscoveredModel, HarnessTelemetry, QuotaWindow, ServiceTierOption, format_reset_clock,
+    query_agy_telemetry, query_agy_usage_only, query_all_telemetry, query_codex_telemetry,
+    query_codex_usage_only,
 };
 pub use transport::{SemVer, resolve_confined_path};
 pub use types::{

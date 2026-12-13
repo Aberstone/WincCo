@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use winc_config::Json;
 
 use crate::agy::resolve_agy_launch;
-use crate::codex::resolve_codex_binary;
+use crate::codex::{probe_codex_version_cached, resolve_codex_binary};
 use crate::rpc::{RpcConnection, RpcMode};
 use crate::transport::{ManagedProcess, effective_env, run_command_capture_streams};
 use crate::types::AgentKind;
@@ -38,17 +38,46 @@ pub struct QuotaWindow {
     pub reset_epoch_secs: Option<u64>,
 }
 
-/// 从官方 CLI 实时发现的一条可用模型及其支持的推理强度。
+/// 模型支持的服务加速档位选项（如 Codex 的 `priority` / `Fast`、`ultrafast` / `Ultrafast`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceTierOption {
+    /// 传给 `thread/start` 与 `turn/start` `serviceTier` 字段的原生档位 ID（如 `"priority"`、`"fast"`）。
+    pub id: String,
+    /// 面向界面展示的档位名称（如 `"Fast"`、`"Ultrafast"`）。
+    pub name: String,
+    /// 可选的档位说明（如 `"2x speed, increased usage"`）。
+    pub description: Option<String>,
+}
+
+/// 从官方 CLI 实时发现的一条可用模型及其支持的推理强度与服务加速档位。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredModel {
-    /// 传给后端的原始模型 ID（如 `"gpt-6.3-astra"`、`"gemini-4-neon-high"`）。
+    /// 传给后端的原始模型 ID（如 `"gpt-6.3-astra"`、`"gemini-4-neon"`）。
     pub id: String,
-    /// 面向界面展示的模型名称（如 `"GPT-6.3-Astra"`、`"Gemini 4 Neon (High)"`）。
+    /// 面向界面展示的模型名称（如 `"GPT-6.3-Astra"`、`"Gemini 4 Neon"`）。
     pub display_name: String,
+    /// 是否为后端标记的默认推荐模型（Codex 解析 `isDefault`，Agy 首个发现模型为 `true`）。
+    pub is_default: bool,
     /// 后端建议的默认推理强度（如 `"medium"`）。
     pub default_effort: Option<String>,
     /// 该模型支持的推理强度选项列表（如 `["low", "medium", "high", "xhigh"]`）。
     pub supported_efforts: Vec<String>,
+    /// 该模型支持的服务加速档位列表（如 Codex 的 `Fast` / `Ultrafast`）。
+    pub service_tiers: Vec<ServiceTierOption>,
+    /// 后端声明的默认服务档位 ID（若有）。
+    pub default_service_tier: Option<String>,
+}
+
+impl DiscoveredModel {
+    /// 查找该模型支持的 `Fast` 加速档位（`name` 忽略大小写为 `"fast"`，或 `id` 为 `"priority"` / `"fast"`）。
+    #[must_use]
+    pub fn fast_tier(&self) -> Option<&ServiceTierOption> {
+        self.service_tiers.iter().find(|tier| {
+            tier.name.eq_ignore_ascii_case("fast")
+                || tier.id.eq_ignore_ascii_case("priority")
+                || tier.id.eq_ignore_ascii_case("fast")
+        })
+    }
 }
 
 /// 单个官方 Harness（Codex 或 Antigravity）的实时订阅、配额与模型快照。
@@ -124,24 +153,36 @@ pub fn query_codex_telemetry(
     program_override: Option<&Path>,
     env: &[(String, String)],
 ) -> HarnessTelemetry {
+    query_codex_telemetry_inner(program_override, &[], env)
+}
+
+/// 按需刷新 `OpenAI Codex` 的实时账号与配额用量。
+///
+/// 当 `cached_models` 非空时直接复用已有模型列表，仅发送 `account/read` 与
+/// `account/rateLimits/read`，省去 `model/list` 大包往返；当 `cached_models` 为空时仍会查询 `model/list`。
+#[must_use]
+pub fn query_codex_usage_only(
+    program_override: Option<&Path>,
+    cached_models: &[DiscoveredModel],
+    env: &[(String, String)],
+) -> HarnessTelemetry {
+    query_codex_telemetry_inner(program_override, cached_models, env)
+}
+
+fn query_codex_telemetry_inner(
+    program_override: Option<&Path>,
+    cached_models: &[DiscoveredModel],
+    env: &[(String, String)],
+) -> HarnessTelemetry {
     let binary = match resolve_codex_binary(program_override, env) {
         Ok(path) => path,
         Err(err) => return HarnessTelemetry::unavailable(AgentKind::Codex, false, err.to_string()),
     };
 
-    let version = run_command_capture_streams(
-        &binary,
-        &["--version".to_owned()],
-        None,
-        env,
-        Duration::from_secs(5),
-    )
-    .ok()
-    .and_then(|(_, out, err)| {
-        let combined = if out.trim().is_empty() { err } else { out };
-        let line = combined.lines().next()?.trim().to_owned();
-        (!line.is_empty()).then_some(line)
-    });
+    let version = probe_codex_version_cached(&binary, env)
+        .ok()
+        .map(|(_, line)| line)
+        .filter(|s| !s.is_empty());
 
     let cwd = std::env::temp_dir();
     let args = vec!["app-server".to_owned(), "--stdio".to_owned()];
@@ -208,7 +249,7 @@ pub fn query_codex_telemetry(
     let mut account_email = None;
     let mut credits_label = None;
     let mut quotas = Vec::new();
-    let mut models = Vec::new();
+    let mut models = cached_models.to_vec();
     let mut first_error = None;
 
     match rpc.request(
@@ -237,11 +278,13 @@ pub fn query_codex_telemetry(
         credits_label = credits;
     }
 
-    if let Ok(res) = rpc.request(
-        "model/list",
-        Some(Json::Object(BTreeMap::new())),
-        Some(CODEX_TELEMETRY_TIMEOUT),
-    ) {
+    if models.is_empty()
+        && let Ok(res) = rpc.request(
+            "model/list",
+            Some(Json::Object(BTreeMap::new())),
+            Some(CODEX_TELEMETRY_TIMEOUT),
+        )
+    {
         models = parse_codex_models(&res);
     }
 
@@ -263,9 +306,32 @@ pub fn query_codex_telemetry(
 }
 
 /// 探测 `Google Antigravity`（`agy`）的实时用量分桶、登录态、版本与可用模型列表。
+///
+/// 内部并行执行 `agy usage --json` 与 `agy models`，并复用进程内二进制路径与版本缓存。
 #[must_use]
 pub fn query_agy_telemetry(
     program_override: Option<&Path>,
+    env: &[(String, String)],
+) -> HarnessTelemetry {
+    query_agy_telemetry_inner(program_override, &[], env)
+}
+
+/// 按需刷新 `Google Antigravity`（`agy`）的实时用量分桶与登录态。
+///
+/// 当 `cached_models` 非空时仅运行 `agy usage --json` 单个命令并复用已有模型列表；
+/// 当 `cached_models` 为空时并行运行 `agy usage --json` 与 `agy models`。
+#[must_use]
+pub fn query_agy_usage_only(
+    program_override: Option<&Path>,
+    cached_models: &[DiscoveredModel],
+    env: &[(String, String)],
+) -> HarnessTelemetry {
+    query_agy_telemetry_inner(program_override, cached_models, env)
+}
+
+fn query_agy_telemetry_inner(
+    program_override: Option<&Path>,
+    cached_models: &[DiscoveredModel],
     env: &[(String, String)],
 ) -> HarnessTelemetry {
     let target = match resolve_agy_launch(program_override, env) {
@@ -276,18 +342,58 @@ pub fn query_agy_telemetry(
     let version = target.version.map(|v| format!("v{v}"));
     let mut signed_in = true;
     let mut quotas = Vec::new();
-    let mut models = Vec::new();
+    let mut models = cached_models.to_vec();
     let mut first_error = None;
     let now_secs = now_unix_secs();
 
     if target.is_cli_server {
-        match run_command_capture_streams(
-            &target.program,
-            &["usage".to_owned(), "--json".to_owned()],
-            None,
-            &target.env,
-            AGY_TELEMETRY_TIMEOUT,
-        ) {
+        let need_models = models.is_empty();
+        let (usage_res, models_res) = if need_models {
+            let usage_args = ["usage".to_owned(), "--json".to_owned()];
+            let models_args = ["models".to_owned()];
+            std::thread::scope(|scope| {
+                let usage_handle = scope.spawn(|| {
+                    run_command_capture_streams(
+                        &target.program,
+                        &usage_args,
+                        None,
+                        &target.env,
+                        AGY_TELEMETRY_TIMEOUT,
+                    )
+                });
+                let models_handle = scope.spawn(|| {
+                    run_command_capture_streams(
+                        &target.program,
+                        &models_args,
+                        None,
+                        &target.env,
+                        AGY_TELEMETRY_TIMEOUT,
+                    )
+                });
+                let usage = usage_handle.join().unwrap_or_else(|_| {
+                    Err(crate::types::AgentError::Closed(
+                        "agy usage 采集线程异常".into(),
+                    ))
+                });
+                let models_out = models_handle.join().unwrap_or_else(|_| {
+                    Err(crate::types::AgentError::Closed(
+                        "agy models 采集线程异常".into(),
+                    ))
+                });
+                (usage, Some(models_out))
+            })
+        } else {
+            let usage = run_command_capture_streams(
+                &target.program,
+                &["usage".to_owned(), "--json".to_owned()],
+                None,
+                &target.env,
+                AGY_TELEMETRY_TIMEOUT,
+            );
+            (usage, None)
+        };
+
+        match usage_res {
             Ok((status, stdout, stderr)) => {
                 let lower = format!("{stdout}\n{stderr}").to_ascii_lowercase();
                 if lower.contains("please sign in") || lower.contains("not signed in") {
@@ -307,31 +413,27 @@ pub fn query_agy_telemetry(
             Err(err) => first_error = Some(err.to_string()),
         }
 
-        match run_command_capture_streams(
-            &target.program,
-            &["models".to_owned()],
-            None,
-            &target.env,
-            AGY_TELEMETRY_TIMEOUT,
-        ) {
-            Ok((status, stdout, stderr)) => {
-                let lower = format!("{stdout}\n{stderr}").to_ascii_lowercase();
-                if lower.contains("please sign in") || lower.contains("not signed in") {
-                    signed_in = false;
+        if let Some(models_res) = models_res {
+            match models_res {
+                Ok((status, stdout, stderr)) => {
+                    let lower = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+                    if lower.contains("please sign in") || lower.contains("not signed in") {
+                        signed_in = false;
+                    }
+                    models = parse_agy_models_tsv(&stdout);
+                    if !status.success() && models.is_empty() && first_error.is_none() {
+                        let msg = stderr.trim();
+                        first_error = Some(if msg.is_empty() {
+                            format!("agy models 失败（{status}）")
+                        } else {
+                            msg.to_owned()
+                        });
+                    }
                 }
-                models = parse_agy_models_tsv(&stdout);
-                if !status.success() && models.is_empty() && first_error.is_none() {
-                    let msg = stderr.trim();
-                    first_error = Some(if msg.is_empty() {
-                        format!("agy models 失败（{status}）")
-                    } else {
-                        msg.to_owned()
-                    });
-                }
-            }
-            Err(err) => {
-                if first_error.is_none() {
-                    first_error = Some(err.to_string());
+                Err(err) => {
+                    if first_error.is_none() {
+                        first_error = Some(err.to_string());
+                    }
                 }
             }
         }
@@ -540,13 +642,24 @@ pub fn parse_codex_models(value: &Json) -> Vec<DiscoveredModel> {
                 }
             }
         }
+        let is_default = item.get("isDefault").and_then(Json::as_bool) == Some(true);
+        let default_service_tier = item
+            .get("defaultServiceTier")
+            .and_then(Json::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let service_tiers = parse_codex_service_tiers(item);
         let model = DiscoveredModel {
             id: id.to_owned(),
             display_name,
+            is_default,
             default_effort,
             supported_efforts,
+            service_tiers,
+            default_service_tier,
         };
-        if item.get("isDefault").and_then(Json::as_bool) == Some(true) {
+        if is_default {
             default_models.push(model);
         } else {
             other_models.push(model);
@@ -554,6 +667,75 @@ pub fn parse_codex_models(value: &Json) -> Vec<DiscoveredModel> {
     }
     default_models.extend(other_models);
     default_models
+}
+
+/// 解析 Codex 模型条目中的 `serviceTiers`；若为空则从兼容旧版的 `additionalSpeedTiers` 回退生成。
+fn parse_codex_service_tiers(item: &Json) -> Vec<ServiceTierOption> {
+    let mut tiers: Vec<ServiceTierOption> = Vec::new();
+    if let Some(Json::Array(entries)) = item.get("serviceTiers") {
+        for entry in entries {
+            let Some(id) = entry
+                .get("id")
+                .and_then(Json::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if tiers.iter().any(|t| t.id == id) {
+                continue;
+            }
+            let name = entry
+                .get("name")
+                .and_then(Json::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map_or_else(|| capitalize_tier_label(id), str::to_owned);
+            let description = entry
+                .get("description")
+                .and_then(Json::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            tiers.push(ServiceTierOption {
+                id: id.to_owned(),
+                name,
+                description,
+            });
+        }
+    }
+
+    if tiers.is_empty()
+        && let Some(Json::Array(speed_tiers)) = item.get("additionalSpeedTiers")
+    {
+        for entry in speed_tiers {
+            let Some(id) = entry.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if tiers.iter().any(|t| t.id == id) {
+                continue;
+            }
+            tiers.push(ServiceTierOption {
+                id: id.to_owned(),
+                name: capitalize_tier_label(id),
+                description: None,
+            });
+        }
+    }
+
+    tiers
+}
+
+/// 将旧版 `additionalSpeedTiers` 中的小写标识（如 `"fast"`、`"ultrafast"`）转为首字母大写的展示标签。
+fn capitalize_tier_label(raw: &str) -> String {
+    let mut chars = raw.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let mut out = String::with_capacity(raw.len());
+    out.push(first.to_ascii_uppercase());
+    out.push_str(chars.as_str());
+    out
 }
 
 /// 解析 `agy usage --json` 输出中的配额分组与剩余比例。
@@ -661,14 +843,19 @@ pub fn parse_agy_models_tsv(stdout: &str) -> Vec<DiscoveredModel> {
                     existing.supported_efforts.push(level.to_owned());
                 }
             } else {
+                let is_default = models.is_empty();
                 models.push(DiscoveredModel {
                     id: base_id.to_owned(),
                     display_name: clean_display,
+                    is_default,
                     default_effort: Some(level.to_owned()),
                     supported_efforts: vec![level.to_owned()],
+                    service_tiers: Vec::new(),
+                    default_service_tier: None,
                 });
             }
         } else if !models.iter().any(|m| m.id == id) {
+            let is_default = models.is_empty();
             models.push(DiscoveredModel {
                 id: id.to_owned(),
                 display_name: if display.is_empty() {
@@ -676,8 +863,11 @@ pub fn parse_agy_models_tsv(stdout: &str) -> Vec<DiscoveredModel> {
                 } else {
                     display.to_owned()
                 },
+                is_default,
                 default_effort: None,
                 supported_efforts: Vec::new(),
+                service_tiers: Vec::new(),
+                default_service_tier: None,
             });
         }
     }
@@ -1076,6 +1266,7 @@ mod tests {
         assert_eq!(models.len(), 5);
 
         assert_eq!(models[0].id, "gemini-4-neon");
+        assert!(models[0].is_default);
         assert_eq!(models[0].display_name, "Gemini 4 Neon");
         assert_eq!(models[0].default_effort.as_deref(), Some("high"));
         assert_eq!(
@@ -1084,6 +1275,7 @@ mod tests {
         );
 
         assert_eq!(models[1].id, "gemini-4-carbon");
+        assert!(!models[1].is_default);
         assert_eq!(models[1].display_name, "Gemini 4 Carbon");
         assert_eq!(models[1].default_effort.as_deref(), Some("medium"));
         assert_eq!(models[1].supported_efforts, vec!["low", "medium", "high"]);
@@ -1127,5 +1319,98 @@ mod tests {
             crate::split_model_variant("gemini-pro-orchestrator-argon"),
             None
         );
+    }
+
+    #[test]
+    fn parses_codex_service_tiers_additional_speed_tiers_fallback_and_fast_tier() {
+        let payload = Json::parse(
+            r#"{
+                "data": [
+                    {
+                        "id": "gpt-5.4-legacy",
+                        "displayName": "GPT-5.4 Legacy",
+                        "hidden": false,
+                        "isDefault": false,
+                        "serviceTiers": [],
+                        "additionalSpeedTiers": ["fast", "ultrafast"]
+                    },
+                    {
+                        "id": "gpt-6.2-sol",
+                        "displayName": "GPT-6.2-Sol",
+                        "hidden": false,
+                        "isDefault": true,
+                        "defaultServiceTier": "priority",
+                        "serviceTiers": [
+                            {
+                                "id": "priority",
+                                "name": "Fast",
+                                "description": "2x speed, increased usage"
+                            },
+                            {
+                                "id": "ultrafast",
+                                "name": "Ultrafast",
+                                "description": "Maximum throughput"
+                            }
+                        ]
+                    },
+                    {
+                        "id": "gpt-standard",
+                        "displayName": "GPT Standard",
+                        "hidden": false,
+                        "isDefault": false
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let models = parse_codex_models(&payload);
+        assert_eq!(models.len(), 3);
+
+        // isDefault 模型置顶，完整解析 serviceTiers 与 defaultServiceTier。
+        let sol = &models[0];
+        assert_eq!(sol.id, "gpt-6.2-sol");
+        assert!(sol.is_default);
+        assert_eq!(sol.default_service_tier.as_deref(), Some("priority"));
+        assert_eq!(sol.service_tiers.len(), 2);
+        assert_eq!(sol.service_tiers[0].id, "priority");
+        assert_eq!(sol.service_tiers[0].name, "Fast");
+        assert_eq!(
+            sol.service_tiers[0].description.as_deref(),
+            Some("2x speed, increased usage")
+        );
+        assert_eq!(sol.service_tiers[1].id, "ultrafast");
+        assert_eq!(sol.service_tiers[1].name, "Ultrafast");
+        assert_eq!(sol.fast_tier().map(|t| t.id.as_str()), Some("priority"));
+
+        // serviceTiers 为空时从 additionalSpeedTiers 回退生成。
+        let legacy = &models[1];
+        assert_eq!(legacy.id, "gpt-5.4-legacy");
+        assert!(!legacy.is_default);
+        assert_eq!(legacy.service_tiers.len(), 2);
+        assert_eq!(
+            legacy.service_tiers[0],
+            ServiceTierOption {
+                id: "fast".into(),
+                name: "Fast".into(),
+                description: None,
+            }
+        );
+        assert_eq!(
+            legacy.service_tiers[1],
+            ServiceTierOption {
+                id: "ultrafast".into(),
+                name: "Ultrafast".into(),
+                description: None,
+            }
+        );
+        assert_eq!(legacy.fast_tier().map(|t| t.id.as_str()), Some("fast"));
+
+        // 无加速档位时 fast_tier() 返回 None。
+        let standard = &models[2];
+        assert_eq!(standard.id, "gpt-standard");
+        assert!(!standard.is_default);
+        assert!(standard.service_tiers.is_empty());
+        assert_eq!(standard.fast_tier(), None);
     }
 }
