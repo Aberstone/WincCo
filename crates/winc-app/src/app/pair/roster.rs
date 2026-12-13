@@ -28,6 +28,31 @@ pub(crate) const TASK_FILE_NAME: &str = "TASK.md";
 /// 沙盒内隔离隐藏目录名。
 pub(crate) const WINCCO_SANDBOX_DIR: &str = ".wincco";
 
+/// 归一化持久化或编辑中的模型与推理强度：
+/// 若 `harness == AgentPreset::Agy` 且 `model` 为旧版带强度后缀的变体 ID（如 `"gemini-4-carbon-medium"`），
+/// 自动拆分为基础模型 `"gemini-4-carbon"`，并在 `effort` 为空时补齐拆分出的原生强度 `"medium"`。
+#[must_use]
+pub(crate) fn normalize_model_and_effort(
+    harness: AgentPreset,
+    model: Option<String>,
+    effort: Option<String>,
+) -> (Option<String>, Option<String>) {
+    let clean_model = model.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    let clean_effort = effort
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    if harness == AgentPreset::Agy
+        && let Some(raw_model) = clean_model.as_deref()
+        && let Some((base_id, level)) = wincco_agent::split_model_variant(raw_model)
+    {
+        return (
+            Some(base_id.to_owned()),
+            clean_effort.or_else(|| Some(level.to_owned())),
+        );
+    }
+    (clean_model, clean_effort)
+}
+
 /// 一名持久化的 Agent 员工档案。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AgentEmployee {
@@ -290,18 +315,19 @@ fn load_employee_from_dir(dir: &Path) -> Option<AgentEmployee> {
         "agy" | "antigravity" => AgentPreset::Agy,
         _ => AgentPreset::Codex,
     };
-    let model = json
+    let raw_model = json
         .get("model")
         .and_then(Json::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let effort = json
+    let raw_effort = json
         .get("effort")
         .and_then(Json::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let (model, effort) = normalize_model_and_effort(harness, raw_model, raw_effort);
     let soul_markdown = fs::read_to_string(dir.join(CO_SOUL_FILE_NAME)).unwrap_or_default();
 
     Some(AgentEmployee {

@@ -16,25 +16,47 @@ use super::{
     draw_pill_tag,
 };
 use crate::app::App;
-use crate::app::pair::{FilePickerTab, PairBusy, PairFieldId, PairHit, PairModal, SourceKind};
+use crate::app::pair::{
+    AgentPreset, FilePickerTab, PairBusy, PairFieldId, PairHit, PairModal, PairState, SourceKind,
+};
 use crate::layout::pair::{PAIR_BUTTON_H, layout_delivery_modal};
-use crate::theme::{RADIUS_ROW, RADIUS_TAB};
+use crate::theme::{RADIUS_POPUP, RADIUS_ROW, RADIUS_TAB};
 use crate::view::{
-    center, ellipsize, icons, label as text_label, mono_label, ui_text, ui_text_small,
+    center, draw_card, ellipsize, icons, label as text_label, mono_label, ui_text, ui_text_small,
 };
 
-/// 绘制当前打开中的结对模态对话框（若有）。
+/// 绘制当前打开中的结对模态对话框或锚定下拉选择菜单（若有）。
 pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>) {
     let Some(modal) = app.pair.modal.clone() else {
         return;
     };
     let window = app.layout.window;
+
+    // 客户端 / 模型 / 推理强度三行使用 Winc 原生贴合设置行的弹出浮层菜单（不压暗全屏）。
+    match modal {
+        PairModal::ClientPicker => {
+            app.pair.push_hit(window, PairHit::ModalScrim);
+            draw_client_dropdown(app, frame, window);
+            return;
+        }
+        PairModal::ModelPicker => {
+            app.pair.push_hit(window, PairHit::ModalScrim);
+            draw_model_dropdown(app, frame, window);
+            return;
+        }
+        PairModal::EffortPicker => {
+            app.pair.push_hit(window, PairHit::ModalScrim);
+            draw_effort_dropdown(app, frame, window);
+            return;
+        }
+        _ => {}
+    }
+
     frame.rect(window, app.palette.scrim_strong);
     app.pair.push_hit(window, PairHit::ModalScrim);
 
     match modal {
         PairModal::EmployeePicker(peer) => draw_employee_picker(app, frame, window, peer),
-        PairModal::ModelPicker => draw_model_picker(app, frame, window),
         PairModal::FilePicker => draw_file_picker(app, frame, window),
         PairModal::IssuePicker => draw_issue_picker(app, frame, window),
         PairModal::SourcePreview(kind) => draw_source_preview(app, frame, window, kind),
@@ -42,6 +64,7 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>) {
             draw_confirm_remove_modal(app, frame, window, &name);
         }
         PairModal::Delivery => draw_delivery_modal(app, frame, window),
+        PairModal::ClientPicker | PairModal::ModelPicker | PairModal::EffortPicker => {}
     }
 }
 
@@ -256,59 +279,166 @@ fn draw_employee_picker(app: &mut App, frame: &mut Frame<'_>, window: Rect, peer
     app.pair.modal_content_h = (y - start_y).max(0.0);
 }
 
-/// `460px` 模型选择弹窗（展示探测到的真实可用模型 + 客户端默认）。
-fn draw_model_picker(app: &mut App, frame: &mut Frame<'_>, window: Rect) {
+/// 下拉选择菜单的单条选项数据。
+struct DropdownItem {
+    label: String,
+    selected: bool,
+    hit: PairHit,
+}
+
+/// 贴合「客户端」设置行弹出的 Winc 原生下拉选择菜单。
+fn draw_client_dropdown(app: &mut App, frame: &mut Frame<'_>, window: Rect) {
+    let current = app.pair.employee_draft.harness;
+    let items: Vec<DropdownItem> = AgentPreset::ALL
+        .into_iter()
+        .map(|preset| DropdownItem {
+            label: preset.client_label().to_owned(),
+            selected: preset == current,
+            hit: PairHit::PickClient(preset),
+        })
+        .collect();
+    draw_anchored_dropdown(app, frame, window, app.pair.dropdown_anchor, &items);
+}
+
+/// 贴合「模型」设置行弹出的 Winc 原生下拉选择菜单。
+fn draw_model_dropdown(app: &mut App, frame: &mut Frame<'_>, window: Rect) {
     let options = app.pair.model_options(app.pair.employee_draft.harness);
-    let desired_h = (64.0 + options.len() as f32 * 38.0).clamp(200.0, 460.0);
-    let (_card, content) = draw_dialog_shell(
-        app,
-        frame,
-        window,
-        460.0,
-        desired_h,
-        t!("pair-emp-field-model"),
-    );
-    app.pair.modal_viewport = content;
-
     let current = app.pair.employee_draft.model.clone();
-    let start_y = content.y - app.pair.modal_scroll;
-    let mut y = start_y;
-    let (mx, my) = app.pair_mouse_position();
+    let items: Vec<DropdownItem> = options
+        .into_iter()
+        .map(|(model_id, label)| DropdownItem {
+            selected: current == model_id,
+            label,
+            hit: PairHit::PickModel(model_id),
+        })
+        .collect();
+    draw_anchored_dropdown(app, frame, window, app.pair.dropdown_anchor, &items);
+}
 
-    for (model_id, label) in options {
-        let row = Rect::new(content.x, y, content.w, 36.0);
-        let selected = current == model_id;
-        if selected {
-            frame.rect_clipped(row, RADIUS_TAB, app.palette.selected_inactive, content);
-        } else if row.contains(mx, my) {
-            frame.rect_clipped(row, RADIUS_TAB, app.palette.hover, content);
-        }
-        let avail = (row.w - 40.0).max(40.0);
-        let shown = ellipsize(frame, &label, app.fonts.ui, avail);
-        ui_text(
-            frame,
-            app,
-            row.x + 10.0,
-            row,
-            &shown,
-            app.palette.text,
-            content,
+/// 贴合「推理强度」设置行弹出的 Winc 原生下拉选择菜单（展示客户端原生英文标识）。
+fn draw_effort_dropdown(app: &mut App, frame: &mut Frame<'_>, window: Rect) {
+    let options = app.pair.effort_options_for(
+        app.pair.employee_draft.harness,
+        app.pair.employee_draft.model.as_deref(),
+    );
+    let current = app.pair.employee_draft.effort.clone();
+    let items: Vec<DropdownItem> = options
+        .into_iter()
+        .map(|effort| DropdownItem {
+            label: PairState::effort_label(effort.as_deref()),
+            selected: current == effort,
+            hit: PairHit::PickEffort(effort),
+        })
+        .collect();
+    draw_anchored_dropdown(app, frame, window, app.pair.dropdown_anchor, &items);
+}
+
+/// Winc 原生风格锚定下拉选择浮层（`popup_bg` + `popup_border` + 阴影卡片，空间不足时自动向上翻转，超长可滚轮滚动）。
+fn draw_anchored_dropdown(
+    app: &mut App,
+    frame: &mut Frame<'_>,
+    window: Rect,
+    anchor: Rect,
+    items: &[DropdownItem],
+) {
+    const PAD: f32 = 5.0;
+    const ROW_H: f32 = 30.0;
+    const ROW_GAP: f32 = 2.0;
+    const MAX_H: f32 = 300.0;
+
+    let max_label_w = items
+        .iter()
+        .map(|item| frame.measure(Font::ui(app.fonts.ui), &item.label))
+        .fold(0.0_f32, f32::max);
+    let menu_w = (max_label_w + 56.0)
+        .clamp(200.0, 320.0)
+        .min((window.w - 24.0).max(160.0));
+
+    let content_h = if items.is_empty() {
+        ROW_H
+    } else {
+        items.len() as f32 * ROW_H + items.len().saturating_sub(1) as f32 * ROW_GAP
+    };
+    let menu_h = (content_h + PAD * 2.0)
+        .min(MAX_H)
+        .min((window.h - 24.0).max(60.0));
+
+    let (x, y) = if anchor.w > 0.0 && anchor.h > 0.0 {
+        let x = (anchor.right() - 8.0 - menu_w).clamp(
+            window.x + 12.0,
+            (window.right() - 12.0 - menu_w).max(window.x + 12.0),
         );
-        if selected {
-            icons::check(
-                frame,
-                (row.right() - 16.0, row.y + row.h / 2.0),
-                10.0,
-                app.palette.accent,
-                content,
-            );
-        }
-        app.pair
-            .push_hit(row.intersect(content), PairHit::PickModel(model_id));
-        y += 38.0;
+        let below_y = anchor.bottom() + 4.0;
+        let room_below = window.bottom() - 12.0 - below_y;
+        let room_above = anchor.y - 4.0 - (window.y + 12.0);
+        let y = if room_below >= menu_h || room_below >= room_above {
+            below_y.min((window.bottom() - 12.0 - menu_h).max(window.y + 12.0))
+        } else {
+            (anchor.y - 4.0 - menu_h).max(window.y + 12.0)
+        };
+        (x.round(), y.round())
+    } else {
+        (
+            (window.x + (window.w - menu_w) / 2.0).round(),
+            (window.y + (window.h - menu_h) / 2.0).round(),
+        )
+    };
+
+    let card = Rect::new(x, y, menu_w, menu_h);
+    draw_card(
+        frame,
+        &app.palette,
+        card,
+        RADIUS_POPUP,
+        app.palette.popup_bg,
+    );
+    app.pair.push_hit(card, PairHit::ModalSurface);
+
+    let viewport = card.inset(PAD, PAD);
+    app.pair.modal_viewport = viewport;
+    app.pair.modal_content_h = content_h;
+
+    let max_scroll = (content_h - viewport.h).max(0.0);
+    if app.pair.modal_scroll > max_scroll {
+        app.pair.modal_scroll = max_scroll;
     }
 
-    app.pair.modal_content_h = (y - start_y + 8.0).max(0.0);
+    let mut row_y = viewport.y - app.pair.modal_scroll;
+    let (mx, my) = app.pair_mouse_position();
+
+    for item in items {
+        let row = Rect::new(viewport.x, row_y, viewport.w, ROW_H);
+        if row.bottom() >= viewport.y && row.y <= viewport.bottom() {
+            if item.selected {
+                frame.rect_clipped(row, RADIUS_ROW, app.palette.selected_inactive, viewport);
+            } else if row.contains(mx, my) {
+                frame.rect_clipped(row, RADIUS_ROW, app.palette.hover, viewport);
+            }
+
+            let avail = (row.w - 36.0).max(40.0);
+            let shown = ellipsize(frame, &item.label, app.fonts.ui, avail);
+            ui_text(
+                frame,
+                app,
+                row.x + 10.0,
+                row,
+                &shown,
+                app.palette.text,
+                viewport,
+            );
+            if item.selected {
+                icons::check(
+                    frame,
+                    (row.right() - 14.0, row.y + row.h / 2.0),
+                    10.0,
+                    app.palette.accent,
+                    viewport,
+                );
+            }
+            app.pair.push_hit(row.intersect(viewport), item.hit.clone());
+        }
+        row_y += ROW_H + ROW_GAP;
+    }
 }
 
 /// `560px` 「添加需求文件」弹窗（打开的标签 / 项目文件 / 本地文件）。

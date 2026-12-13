@@ -36,7 +36,8 @@ pub(crate) use follow::FollowController;
 pub(crate) use multiline::PairMultilineField;
 pub(crate) use roster::{
     AgentEmployee, agents_root_dir, allocate_employee_id, default_employees, delete_employee,
-    employee_soul_path, load_or_seed_roster, match_saved_employee_soul, save_employee,
+    employee_soul_path, load_or_seed_roster, match_saved_employee_soul, normalize_model_and_effort,
+    save_employee,
 };
 pub(crate) use runtime::{PairCommand, PairRuntimeHandle, PairSnapshot, PairUiMessage};
 pub(crate) use sources::{
@@ -94,20 +95,24 @@ pub(crate) enum SourceKind {
     File(usize),
 }
 
-/// 结对模块中当前激活的模态对话框类型。
+/// 结对模块中当前激活的模态对话框或下拉菜单类型。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PairModal {
-    /// `460px`：为指定槽位选择结对员工。
+    /// `460px`：为指定槽位选择结对 Agent。
     EmployeePicker(PairPeer),
-    /// `460px`：为正在编辑的员工选择客户端可用模型。
+    /// 贴合「客户端」设置行的下拉选择菜单。
+    ClientPicker,
+    /// 贴合「模型」设置行的下拉选择菜单。
     ModelPicker,
+    /// 贴合「推理强度」设置行的下拉选择菜单。
+    EffortPicker,
     /// `560px`：添加需求文件（打开的标签 / 项目文件 / 本地文件）。
     FilePicker,
     /// `560px`：检索并添加 GitHub Issue。
     IssuePicker,
     /// `560px`：只读查看单条已添加来源的正文。
     SourcePreview(SourceKind),
-    /// `460px`：显式确认移除 Agent 员工。
+    /// `460px`：显式确认移除 Agent。
     ConfirmRemoveEmployee { id: String, name: String },
     /// 完成开发 · 交付分支预览对话框。
     Delivery,
@@ -183,16 +188,20 @@ pub(crate) enum PairHit {
     RemoveSource(SourceKind),
     /// 提交创建结对表单。
     SubmitCreate,
-    /// 员工详情页：选择徽章颜色下标。
+    /// Agent 详情页：选择徽章颜色下标。
     SetEmployeeBadge(usize),
-    /// 员工详情页：切换客户端（`Codex` / `Antigravity`）。
-    ToggleEmployeeClient,
-    /// 员工详情页：打开模型选择弹窗。
+    /// Agent 详情页：打开「客户端」下拉选择列表。
+    OpenClientPicker,
+    /// Agent 详情页：从列表中选择客户端（`Codex` / `Antigravity`）。
+    PickClient(AgentPreset),
+    /// Agent 详情页：打开「模型」下拉选择列表。
     OpenModelPicker,
-    /// 员工详情页：选中某个模型（`None` 表示客户端默认）。
+    /// Agent 详情页：从列表中选择模型（`None` 表示客户端默认）。
     PickModel(Option<String>),
-    /// 员工详情页：循环切换推理强度。
-    CycleEmployeeEffort,
+    /// Agent 详情页：打开「推理强度」下拉选择列表。
+    OpenEffortPicker,
+    /// Agent 详情页：从列表中选择客户端原生推理强度（`None` 表示 `"default"`）。
+    PickEffort(Option<String>),
     /// 手动刷新本机客户端订阅与用量遥测。
     RefreshTelemetry,
     /// 员工详情页：在 Winc 原生编辑区打开该员工的 `CO-SOUL.md` 标签页。
@@ -265,11 +274,13 @@ impl Default for EmployeeDraft {
 }
 
 impl EmployeeDraft {
-    /// 从已有员工档案初始化编辑草稿。
+    /// 从已有员工档案初始化编辑草稿（自动兼容并归一化旧版 Agy 带强度后缀模型 ID）。
     #[must_use]
     pub(crate) fn from_employee(emp: &AgentEmployee) -> Self {
         let mut name = TextField::default();
         name.set_text(&emp.name);
+        let (model, effort) =
+            normalize_model_and_effort(emp.harness, emp.model.clone(), emp.effort.clone());
         Self {
             editing_id: Some(emp.id.clone()),
             assign_to_slot: None,
@@ -277,8 +288,8 @@ impl EmployeeDraft {
             role_title: emp.role_title.clone(),
             badge_index: emp.badge_index % winc_config::BADGE_COLORS,
             harness: emp.harness,
-            model: emp.model.clone(),
-            effort: emp.effort.clone(),
+            model,
+            effort,
             soul_markdown: emp.soul_markdown.clone(),
             error: None,
         }
@@ -451,6 +462,12 @@ pub(crate) struct PairState {
     pub(crate) modal_content_h: f32,
     /// 需求多行输入框本帧矩形（用于优先响应内部滚轮滚动）。
     pub(crate) requirement_rect: Rect,
+    /// 当前锚定下拉菜单（客户端 / 模型 / 推理强度）所对应的设置行矩形。
+    pub(crate) dropdown_anchor: Rect,
+    /// 本帧「客户端 / 模型 / 推理强度」三行设置项的屏幕矩形（供点击时锚定下拉菜单）。
+    pub(crate) client_row_rect: Rect,
+    pub(crate) model_row_rect: Rect,
+    pub(crate) effort_row_rect: Rect,
     /// 交付预览差异区与测试输出区滚动状态。
     pub(crate) delivery_diff_scroll: f32,
     pub(crate) delivery_test_scroll: f32,
@@ -498,6 +515,10 @@ impl Default for PairState {
             modal_viewport: Rect::default(),
             modal_content_h: 0.0,
             requirement_rect: Rect::default(),
+            dropdown_anchor: Rect::default(),
+            client_row_rect: Rect::default(),
+            model_row_rect: Rect::default(),
+            effort_row_rect: Rect::default(),
             delivery_diff_scroll: 0.0,
             delivery_test_scroll: 0.0,
             delivery_diff_viewport: Rect::default(),
@@ -519,6 +540,9 @@ impl PairState {
         self.timeline_viewport = Rect::default();
         self.modal_viewport = Rect::default();
         self.requirement_rect = Rect::default();
+        self.client_row_rect = Rect::default();
+        self.model_row_rect = Rect::default();
+        self.effort_row_rect = Rect::default();
         self.delivery_diff_viewport = Rect::default();
         self.delivery_test_viewport = Rect::default();
     }
@@ -696,25 +720,131 @@ impl PairState {
         model_id.to_owned()
     }
 
-    /// 返回指定客户端支持的推理强度选项列表。
+    /// 返回指定客户端的默认基础模型 ID（优先取遥测模型列表首项，离线返回 `None`）。
     #[must_use]
-    pub(crate) fn effort_options(harness: AgentPreset) -> &'static [Option<&'static str>] {
+    pub(crate) fn default_model_for(&self, harness: AgentPreset) -> Option<String> {
+        self.telemetry_for(harness)
+            .and_then(|tele| tele.models.first())
+            .map(|m| m.id.clone())
+    }
+
+    /// 查询某客户端指定模型探测到的原生 `supported_efforts`：
+    /// - `Some(vec![])` 表示已知该模型不支持独立推理强度（如 `Orchestrator (Neon)`）；
+    /// - `Some(non_empty)` 表示该模型明确声明的客户端原生强度列表；
+    /// - `None` 表示遥测尚未就绪或该模型不在当前探测列表中，应使用客户端离线回退列表。
+    #[must_use]
+    pub(crate) fn model_supported_efforts(
+        &self,
+        harness: AgentPreset,
+        model: Option<&str>,
+    ) -> Option<Vec<String>> {
+        let tele = self.telemetry_for(harness)?;
+        if tele.models.is_empty() {
+            return None;
+        }
+        let target = match model.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => tele.models.iter().find(|m| m.id == id)?,
+            None => tele.models.first()?,
+        };
+        Some(target.supported_efforts.clone())
+    }
+
+    /// 返回指定客户端与模型对应的默认原生推理强度原词（若模型无独立强度则返回 `None`）。
+    #[must_use]
+    pub(crate) fn default_effort_for(
+        &self,
+        harness: AgentPreset,
+        model: Option<&str>,
+    ) -> Option<String> {
+        if let Some(tele) = self.telemetry_for(harness)
+            && !tele.models.is_empty()
+        {
+            let target = match model.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(id) => tele.models.iter().find(|m| m.id == id),
+                None => tele.models.first(),
+            };
+            if let Some(m) = target {
+                if m.supported_efforts.is_empty() {
+                    return None;
+                }
+                if let Some(def) = m.default_effort.as_deref()
+                    && m.supported_efforts.iter().any(|e| e == def)
+                {
+                    return Some(def.to_owned());
+                }
+                return m.supported_efforts.first().cloned();
+            }
+        }
         match harness {
-            AgentPreset::Codex => &[Some("low"), Some("medium"), Some("high"), Some("xhigh")],
-            AgentPreset::Agy => &[None, Some("low"), Some("high")],
+            AgentPreset::Codex => Some("high".to_owned()),
+            AgentPreset::Agy => Some("medium".to_owned()),
         }
     }
 
-    /// 将推理强度值格式化为 Winc 原生短标签。
+    /// 返回当前客户端与模型可选的客户端原生推理强度列表（原样英文标识，绝不翻译为中文）。
+    #[must_use]
+    pub(crate) fn effort_options_for(
+        &self,
+        harness: AgentPreset,
+        model: Option<&str>,
+    ) -> Vec<Option<String>> {
+        if let Some(supported) = self.model_supported_efforts(harness, model) {
+            if supported.is_empty() {
+                return vec![None];
+            }
+            let mut out = Vec::with_capacity(supported.len() + 1);
+            if model.map(str::trim).is_none_or(str::is_empty) {
+                out.push(None);
+            }
+            out.extend(supported.into_iter().map(Some));
+            return out;
+        }
+        let fallback: &[&str] = match harness {
+            AgentPreset::Codex => &["low", "medium", "high", "xhigh", "max", "ultra"],
+            AgentPreset::Agy => &["low", "medium", "high", "xhigh"],
+        };
+        let mut out = Vec::with_capacity(fallback.len() + 1);
+        if model.map(str::trim).is_none_or(str::is_empty) {
+            out.push(None);
+        }
+        out.extend(fallback.iter().map(|s| Some((*s).to_owned())));
+        out
+    }
+
+    /// 将推理强度值格式化为客户端原生英文原词（绝不翻译为中文；未指定时返回 `"default"`）。
     #[must_use]
     pub(crate) fn effort_label(effort: Option<&str>) -> String {
         match effort.map(str::trim) {
-            Some("low") => t!("pair-effort-low").to_owned(),
-            Some("medium") => t!("pair-effort-medium").to_owned(),
-            Some("high") => t!("pair-effort-high").to_owned(),
-            Some("xhigh") => t!("pair-effort-xhigh").to_owned(),
-            Some(other) if !other.is_empty() => other.to_owned(),
-            _ => t!("pair-effort-default").to_owned(),
+            Some(raw) if !raw.is_empty() => raw.to_owned(),
+            _ => "default".to_owned(),
+        }
+    }
+
+    /// 在切换模型后校验并自动对齐 `employee_draft.effort` 至新模型实际支持的合法原生强度。
+    pub(crate) fn align_draft_effort_to_model(&mut self) {
+        let harness = self.employee_draft.harness;
+        let model = self.employee_draft.model.clone();
+        match self.model_supported_efforts(harness, model.as_deref()) {
+            Some(supported) if supported.is_empty() => {
+                self.employee_draft.effort = None;
+            }
+            Some(supported) => {
+                let valid = self
+                    .employee_draft
+                    .effort
+                    .as_deref()
+                    .is_some_and(|cur| supported.iter().any(|e| e == cur));
+                if !valid {
+                    self.employee_draft.effort = self.default_effort_for(harness, model.as_deref());
+                }
+            }
+            None => {
+                let opts = self.effort_options_for(harness, model.as_deref());
+                let valid = opts.contains(&self.employee_draft.effort);
+                if !valid {
+                    self.employee_draft.effort = self.default_effort_for(harness, model.as_deref());
+                }
+            }
         }
     }
 
@@ -1005,8 +1135,9 @@ impl App {
             return;
         }
         self.pair.telemetry_loading = true;
+        let proxy = self.link.proxy.clone();
         self.ensure_pair_runtime()
-            .send(PairCommand::RefreshTelemetry);
+            .send(PairCommand::RefreshTelemetry { proxy });
         self.request_redraw();
     }
 
@@ -1055,14 +1186,19 @@ impl App {
             .clone()
             .unwrap_or_else(|| allocate_employee_id(&name, &self.pair.roster));
         let assign_slot = self.pair.employee_draft.assign_to_slot;
+        let (model, effort) = normalize_model_and_effort(
+            self.pair.employee_draft.harness,
+            self.pair.employee_draft.model.clone(),
+            self.pair.employee_draft.effort.clone(),
+        );
         let emp = AgentEmployee {
             id: id.clone(),
             name,
             role_title: self.pair.employee_draft.role_title.clone(),
             badge_index: self.pair.employee_draft.badge_index % winc_config::BADGE_COLORS,
             harness: self.pair.employee_draft.harness,
-            model: self.pair.employee_draft.model.clone(),
-            effort: self.pair.employee_draft.effort.clone(),
+            model,
+            effort,
             soul_markdown: self.pair.employee_draft.soul_markdown.clone(),
         };
 
@@ -1606,6 +1742,9 @@ impl App {
                     self.pair.codex_telemetry = Some(*codex);
                     self.pair.agy_telemetry = Some(*agy);
                 }
+                PairUiMessage::TelemetryRefreshFailed => {
+                    self.pair.telemetry_loading = false;
+                }
                 PairUiMessage::GitHubIssuesListed(res) => {
                     self.pair.form.issues_loading = false;
                     match res {
@@ -2135,29 +2274,39 @@ impl App {
             PairHit::SetEmployeeBadge(idx) => {
                 self.pair.employee_draft.badge_index = idx % winc_config::BADGE_COLORS;
             }
-            PairHit::ToggleEmployeeClient => {
-                let next = self.pair.employee_draft.harness.toggle();
-                self.pair.employee_draft.harness = next;
-                self.pair.employee_draft.model = None;
-                self.pair.employee_draft.effort = match next {
-                    AgentPreset::Codex => Some("high".to_owned()),
-                    AgentPreset::Agy => None,
-                };
+            PairHit::OpenClientPicker => {
+                self.pair.modal_scroll = 0.0;
+                self.pair.dropdown_anchor = self.pair.client_row_rect;
+                self.pair.modal = Some(PairModal::ClientPicker);
+            }
+            PairHit::PickClient(harness) => {
+                if harness != self.pair.employee_draft.harness {
+                    self.pair.employee_draft.harness = harness;
+                    let next_model = self.pair.default_model_for(harness);
+                    let next_effort = self.pair.default_effort_for(harness, next_model.as_deref());
+                    self.pair.employee_draft.model = next_model;
+                    self.pair.employee_draft.effort = next_effort;
+                }
+                self.pair.modal = None;
             }
             PairHit::OpenModelPicker => {
                 self.pair.modal_scroll = 0.0;
+                self.pair.dropdown_anchor = self.pair.model_row_rect;
                 self.pair.modal = Some(PairModal::ModelPicker);
             }
             PairHit::PickModel(model) => {
                 self.pair.employee_draft.model = model;
+                self.pair.align_draft_effort_to_model();
                 self.pair.modal = None;
             }
-            PairHit::CycleEmployeeEffort => {
-                let opts = PairState::effort_options(self.pair.employee_draft.harness);
-                let cur = self.pair.employee_draft.effort.as_deref();
-                let pos = opts.iter().position(|&o| o == cur).unwrap_or(0);
-                let next = opts[(pos + 1) % opts.len()];
-                self.pair.employee_draft.effort = next.map(str::to_owned);
+            PairHit::OpenEffortPicker => {
+                self.pair.modal_scroll = 0.0;
+                self.pair.dropdown_anchor = self.pair.effort_row_rect;
+                self.pair.modal = Some(PairModal::EffortPicker);
+            }
+            PairHit::PickEffort(effort) => {
+                self.pair.employee_draft.effort = effort;
+                self.pair.modal = None;
             }
             PairHit::RefreshTelemetry => self.pair_refresh_telemetry(),
             PairHit::OpenEmployeeSoul => self.pair_open_current_employee_soul(),

@@ -92,19 +92,35 @@ impl AgentDriver for AgyDriver {
     }
 }
 
-/// 拆分模型变体名称（如 `"gemini-3.8-flash-high"` → `Some(("gemini-3.8-flash", "high"))`）。
+/// 已知客户端推理强度 / 速度后缀的标准自然顺序（小写规范原词）。
+pub(crate) const KNOWN_EFFORT_SUFFIXES: [&str; 11] = [
+    "minimal",
+    "ultrafast",
+    "fast",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+    "thinking",
+];
+
+/// 拆分模型变体名称（如 `"gemini-4-carbon-medium"` → `Some(("gemini-4-carbon", "medium"))`）。
 ///
-/// 仅匹配结尾为 `-minimal`、`-low`、`-medium`、`-high`、`-xhigh` 且前缀非空的模型名，
-/// 与 `agyacp/driver.go` 的 `splitModelVariant` 保持完全一致。
+/// 大小写不敏感匹配结尾为已知推理强度/速度后缀（`-minimal`、`-ultrafast`、`-fast`、`-low`、
+/// `-medium`、`-high`、`-xhigh`、`-max`、`-ultra`、`-persistent`、`-thinking`）且前缀非空的模型名，
+/// 返回 `(base_id, lowercase_canonical_effort)`；不会误切 `-neon` / `-argon` / `-carbon` 等基础模型后缀。
 #[must_use]
 pub fn split_model_variant(model: &str) -> Option<(&str, &str)> {
-    const SUFFIXES: [&str; 5] = ["minimal", "low", "medium", "high", "xhigh"];
     let trimmed = model.trim();
-    for level in SUFFIXES {
-        if let Some(prefix) = trimmed.strip_suffix(level)
-            && let Some(base) = prefix.strip_suffix('-')
-            && !base.is_empty()
-        {
+    let (base, tail) = trimmed.rsplit_once('-')?;
+    if base.is_empty() {
+        return None;
+    }
+    for level in KNOWN_EFFORT_SUFFIXES {
+        if tail.eq_ignore_ascii_case(level) {
             return Some((base, level));
         }
     }

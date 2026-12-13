@@ -492,13 +492,14 @@ fn format_with_commas(n: u64) -> String {
     out.chars().rev().collect()
 }
 
-/// 解析 `codex app-server` 的 `model/list` 响应体，过滤 `hidden == true` 的模型。
+/// 解析 `codex app-server` 的 `model/list` 响应体，过滤 `hidden == true` 的模型，并将 `isDefault == true` 的模型置顶。
 #[must_use]
 pub fn parse_codex_models(value: &Json) -> Vec<DiscoveredModel> {
     let Some(Json::Array(items)) = value.get("data") else {
         return Vec::new();
     };
-    let mut models = Vec::new();
+    let mut default_models = Vec::new();
+    let mut other_models = Vec::new();
     for item in items {
         if item.get("hidden").and_then(Json::as_bool) == Some(true) {
             continue;
@@ -539,14 +540,20 @@ pub fn parse_codex_models(value: &Json) -> Vec<DiscoveredModel> {
                 }
             }
         }
-        models.push(DiscoveredModel {
+        let model = DiscoveredModel {
             id: id.to_owned(),
             display_name,
             default_effort,
             supported_efforts,
-        });
+        };
+        if item.get("isDefault").and_then(Json::as_bool) == Some(true) {
+            default_models.push(model);
+        } else {
+            other_models.push(model);
+        }
     }
-    models
+    default_models.extend(other_models);
+    default_models
 }
 
 /// 解析 `agy usage --json` 输出中的配额分组与剩余比例。
@@ -619,10 +626,16 @@ fn agy_group_prefix(name: &str) -> String {
     }
 }
 
-/// 解析 `agy models` 标准输出中的 `<model_id>\t<display_name>` 行列表。
+/// 解析 `agy models` 标准输出中的 `<model_id>\t<display_name>` 行列表，并按基础模型聚合强度变体。
+///
+/// - 例如 `gemini-4-carbon-{medium,high,low}` 合并为唯一条目 `id = "gemini-4-carbon"`、
+///   `display_name = "Gemini 4 Carbon"`、`default_effort = Some("medium")`（首条出现）、
+///   `supported_efforts = ["low", "medium", "high"]`（按自然强度顺序排列）；
+/// - 无独立强度后缀的模型（如 `gemini-pro-orchestrator-neon\tOrchestrator (Neon)`）保持原样，
+///   `default_effort = None` 且 `supported_efforts = []`。
 #[must_use]
 pub fn parse_agy_models_tsv(stdout: &str) -> Vec<DiscoveredModel> {
-    let mut models = Vec::new();
+    let mut models: Vec<DiscoveredModel> = Vec::new();
     for raw_line in stdout.lines() {
         let line = raw_line.trim();
         if line.is_empty() {
@@ -636,20 +649,79 @@ pub fn parse_agy_models_tsv(stdout: &str) -> Vec<DiscoveredModel> {
         if id.is_empty() || id.contains(' ') {
             continue;
         }
-        let default_effort = crate::agy::split_model_variant(id).map(|(_, lvl)| lvl.to_owned());
-        let supported_efforts = default_effort.iter().cloned().collect();
-        models.push(DiscoveredModel {
-            id: id.to_owned(),
-            display_name: if display.is_empty() {
-                id.to_owned()
+
+        if let Some((base_id, level)) = crate::agy::split_model_variant(id) {
+            let clean_display = if display.is_empty() {
+                base_id.to_owned()
             } else {
-                display.to_owned()
-            },
-            default_effort,
-            supported_efforts,
-        });
+                strip_effort_paren_suffix(display, level).to_owned()
+            };
+            if let Some(existing) = models.iter_mut().find(|m| m.id == base_id) {
+                if !existing.supported_efforts.iter().any(|e| e == level) {
+                    existing.supported_efforts.push(level.to_owned());
+                }
+            } else {
+                models.push(DiscoveredModel {
+                    id: base_id.to_owned(),
+                    display_name: clean_display,
+                    default_effort: Some(level.to_owned()),
+                    supported_efforts: vec![level.to_owned()],
+                });
+            }
+        } else if !models.iter().any(|m| m.id == id) {
+            models.push(DiscoveredModel {
+                id: id.to_owned(),
+                display_name: if display.is_empty() {
+                    id.to_owned()
+                } else {
+                    display.to_owned()
+                },
+                default_effort: None,
+                supported_efforts: Vec::new(),
+            });
+        }
+    }
+
+    for model in &mut models {
+        sort_efforts_naturally(&mut model.supported_efforts);
     }
     models
+}
+
+/// 剥离展示名末尾与当前强度变体匹配的括号后缀（如 `"Gemini 4 Carbon (Medium)"` → `"Gemini 4 Carbon"`）。
+fn strip_effort_paren_suffix<'a>(display: &'a str, level: &str) -> &'a str {
+    let trimmed = display.trim();
+    let Some(without_close) = trimmed.strip_suffix(')') else {
+        return trimmed;
+    };
+    let Some((prefix, inner)) = without_close.rsplit_once(" (") else {
+        return trimmed;
+    };
+    let inner_trimmed = inner.trim();
+    let compact: String = inner_trimmed
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let matches_level = inner_trimmed.eq_ignore_ascii_case(level)
+        || compact == level
+        || inner_trimmed.eq_ignore_ascii_case("extra")
+        || (level == "xhigh" && compact == "extrahigh");
+    if matches_level && !prefix.trim().is_empty() {
+        prefix.trim()
+    } else {
+        trimmed
+    }
+}
+
+/// 按自然推理强度权重稳定排序；未知新词保持发现顺序排在末尾。
+fn sort_efforts_naturally(efforts: &mut [String]) {
+    efforts.sort_by_key(|level| {
+        crate::agy::KNOWN_EFFORT_SUFFIXES
+            .iter()
+            .position(|known| known.eq_ignore_ascii_case(level))
+            .unwrap_or(usize::MAX)
+    });
 }
 
 /// 将目标 Unix 秒时间戳格式化为相对 `now_secs` 的简短中文倒计时（如 `"5d 15h 后重置"`）。
@@ -872,15 +944,31 @@ mod tests {
             r#"{
                 "data": [
                     {
+                        "id": "gpt-5.4",
+                        "displayName": "GPT-5.4",
+                        "hidden": false,
+                        "isDefault": false,
+                        "defaultReasoningEffort": "high",
+                        "supportedReasoningEfforts": [
+                            { "reasoningEffort": "low" },
+                            { "reasoningEffort": "medium" },
+                            { "reasoningEffort": "high" }
+                        ]
+                    },
+                    {
                         "id": "gpt-6.3-astra",
                         "displayName": "GPT-6.3-Astra",
                         "hidden": false,
+                        "isDefault": true,
                         "defaultReasoningEffort": "medium",
                         "supportedReasoningEfforts": [
                             { "reasoningEffort": "low" },
                             { "reasoningEffort": "medium" },
                             { "reasoningEffort": "high" },
-                            { "reasoningEffort": "xhigh" }
+                            { "reasoningEffort": "xhigh" },
+                            { "reasoningEffort": "max" },
+                            { "reasoningEffort": "ultra" },
+                            { "reasoningEffort": "persistent" }
                         ]
                     },
                     {
@@ -893,14 +981,24 @@ mod tests {
         )
         .unwrap();
         let models = parse_codex_models(&models_json);
-        assert_eq!(models.len(), 1);
+        assert_eq!(models.len(), 2);
+        // `isDefault: true` 模型排在最前，且完整保留全部原生推理强度原词。
         assert_eq!(models[0].id, "gpt-6.3-astra");
         assert_eq!(models[0].display_name, "GPT-6.3-Astra");
         assert_eq!(models[0].default_effort.as_deref(), Some("medium"));
         assert_eq!(
             models[0].supported_efforts,
-            vec!["low", "medium", "high", "xhigh"]
+            vec![
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max",
+                "ultra",
+                "persistent"
+            ]
         );
+        assert_eq!(models[1].id, "gpt-5.4");
     }
 
     #[test]
@@ -957,13 +1055,77 @@ mod tests {
         assert!((quotas[2].remaining_percent - 100.0).abs() < 0.01);
         assert_eq!(quotas[3].label, "Claude/GPT · 周");
 
-        let tsv = "gemini-4-neon-high\tGemini 4 Neon (High)\nclaude-4-sonnet\tClaude 4 Sonnet\n";
+        let tsv = concat!(
+            "gemini-4-neon-high\tGemini 4 Neon (High)\n",
+            "gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n",
+            "gemini-4-neon-medium\tGemini 4 Neon (Medium)\n",
+            "gemini-4-neon-low\tGemini 4 Neon (Low)\n",
+            "gemini-4-carbon-medium\tGemini 4 Carbon (Medium)\n",
+            "gemini-4-carbon-high\tGemini 4 Carbon (High)\n",
+            "gemini-4-carbon-low\tGemini 4 Carbon (Low)\n",
+            "claude-opus-5-5-low\tClaude Opus 5.5 (Low)\n",
+            "claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)\n",
+            "claude-opus-5-5-high\tClaude Opus 5.5 (High)\n",
+            "gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n",
+            "gpt-6.3-astra-ultra\tGPT-6.3-Astra (Ultra)\n",
+            "gpt-6.3-astra-fast\tGPT-6.3-Astra (Fast)\n",
+            "gpt-6.3-astra-max\tGPT-6.3-Astra (Max)\n",
+            "gpt-6.3-astra-persistent\tGPT-6.3-Astra (Persistent)\n",
+        );
         let models = parse_agy_models_tsv(tsv);
-        assert_eq!(models.len(), 2);
-        assert_eq!(models[0].id, "gemini-4-neon-high");
-        assert_eq!(models[0].display_name, "Gemini 4 Neon (High)");
+        assert_eq!(models.len(), 5);
+
+        assert_eq!(models[0].id, "gemini-4-neon");
+        assert_eq!(models[0].display_name, "Gemini 4 Neon");
         assert_eq!(models[0].default_effort.as_deref(), Some("high"));
-        assert_eq!(models[1].id, "claude-4-sonnet");
-        assert_eq!(models[1].default_effort, None);
+        assert_eq!(
+            models[0].supported_efforts,
+            vec!["low", "medium", "high", "xhigh"]
+        );
+
+        assert_eq!(models[1].id, "gemini-4-carbon");
+        assert_eq!(models[1].display_name, "Gemini 4 Carbon");
+        assert_eq!(models[1].default_effort.as_deref(), Some("medium"));
+        assert_eq!(models[1].supported_efforts, vec!["low", "medium", "high"]);
+
+        assert_eq!(models[2].id, "claude-opus-5-5");
+        assert_eq!(models[2].display_name, "Claude Opus 5.5");
+        assert_eq!(models[2].default_effort.as_deref(), Some("low"));
+        assert_eq!(models[2].supported_efforts, vec!["low", "medium", "high"]);
+
+        assert_eq!(models[3].id, "gemini-pro-orchestrator-neon");
+        assert_eq!(models[3].display_name, "Orchestrator (Neon)");
+        assert_eq!(models[3].default_effort, None);
+        assert!(models[3].supported_efforts.is_empty());
+
+        assert_eq!(models[4].id, "gpt-6.3-astra");
+        assert_eq!(models[4].display_name, "GPT-6.3-Astra");
+        assert_eq!(models[4].default_effort.as_deref(), Some("ultra"));
+        assert_eq!(
+            models[4].supported_efforts,
+            vec!["fast", "max", "ultra", "persistent"]
+        );
+
+        // 验证大小写不敏感变体拆分与非强度后缀保护。
+        assert_eq!(
+            crate::split_model_variant("gemini-4-neon-XHigh"),
+            Some(("gemini-4-neon", "xhigh"))
+        );
+        assert_eq!(
+            crate::split_model_variant("model-Ultra"),
+            Some(("model", "ultra"))
+        );
+        assert_eq!(
+            crate::split_model_variant("model-Persistent"),
+            Some(("model", "persistent"))
+        );
+        assert_eq!(
+            crate::split_model_variant("gemini-pro-orchestrator-neon"),
+            None
+        );
+        assert_eq!(
+            crate::split_model_variant("gemini-pro-orchestrator-argon"),
+            None
+        );
     }
 }

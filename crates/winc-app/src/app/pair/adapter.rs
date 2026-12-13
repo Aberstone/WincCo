@@ -24,14 +24,8 @@ pub(crate) enum AgentPreset {
 }
 
 impl AgentPreset {
-    /// 在 `Codex` 与 `Agy` 之间切换预设。
-    #[must_use]
-    pub(crate) const fn toggle(self) -> Self {
-        match self {
-            Self::Codex => Self::Agy,
-            Self::Agy => Self::Codex,
-        }
-    }
+    /// 全部可选客户端列表（用于「客户端」下拉选择菜单）。
+    pub(crate) const ALL: [Self; 2] = [Self::Codex, Self::Agy];
 
     /// 返回简短的后端显示名称。
     #[must_use]

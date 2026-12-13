@@ -621,13 +621,23 @@ fn draw_employee_slot_row(
         app.palette.text,
         line1.intersect(clip),
     );
-    let meta = format!(
-        "{} · {} · {}",
-        emp.harness.client_label(),
-        app.pair
-            .model_display_name(emp.harness, emp.model.as_deref()),
-        PairState::effort_label(emp.effort.as_deref()),
-    );
+    let model_name = app
+        .pair
+        .model_display_name(emp.harness, emp.model.as_deref());
+    let meta = match emp
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(effort) => format!(
+            "{} · {} · {}",
+            emp.harness.client_label(),
+            model_name,
+            effort
+        ),
+        None => format!("{} · {}", emp.harness.client_label(), model_name),
+    };
     let meta_shown = ellipsize(frame, &meta, app.fonts.ui_small, text_w);
     ui_text_small(
         frame,
@@ -778,6 +788,7 @@ fn draw_employee_page(app: &mut App, frame: &mut Frame<'_>, viewport: Rect) {
     // 2c. 客户端（Codex / Antigravity）
     draw_inset_separator(&app.palette, frame, g1, r1.bottom(), viewport);
     let r2 = Rect::new(g1.x, r1.bottom(), g1.w, ROW_H);
+    app.pair.client_row_rect = r2;
     draw_picker_setting_row(
         app,
         frame,
@@ -785,12 +796,13 @@ fn draw_employee_page(app: &mut App, frame: &mut Frame<'_>, viewport: Rect) {
         t!("pair-emp-field-client"),
         app.pair.employee_draft.harness.client_label(),
         viewport,
-        PairHit::ToggleEmployeeClient,
+        PairHit::OpenClientPicker,
     );
 
     // 2d. 模型
     draw_inset_separator(&app.palette, frame, g1, r2.bottom(), viewport);
     let r3 = Rect::new(g1.x, r2.bottom(), g1.w, ROW_H);
+    app.pair.model_row_rect = r3;
     let model_name = app.pair.model_display_name(
         app.pair.employee_draft.harness,
         app.pair.employee_draft.model.as_deref(),
@@ -805,9 +817,10 @@ fn draw_employee_page(app: &mut App, frame: &mut Frame<'_>, viewport: Rect) {
         PairHit::OpenModelPicker,
     );
 
-    // 2e. 推理强度
+    // 2e. 推理强度（客户端原生英文标识，点击展开选择列表）
     draw_inset_separator(&app.palette, frame, g1, r3.bottom(), viewport);
     let r4 = Rect::new(g1.x, r3.bottom(), g1.w, ROW_H);
+    app.pair.effort_row_rect = r4;
     let effort_name = PairState::effort_label(app.pair.employee_draft.effort.as_deref());
     draw_picker_setting_row(
         app,
@@ -816,7 +829,7 @@ fn draw_employee_page(app: &mut App, frame: &mut Frame<'_>, viewport: Rect) {
         t!("pair-emp-field-effort"),
         &effort_name,
         viewport,
-        PairHit::CycleEmployeeEffort,
+        PairHit::OpenEffortPicker,
     );
 
     y = g1.bottom() + 16.0;

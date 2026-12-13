@@ -10,13 +10,16 @@ use std::ffi::OsStr;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::types::AgentError;
 
 /// 标准错误尾部缓冲保留的最大字节数（16 KiB）。
 const MAX_STDERR_TAIL_BYTES: usize = 16 << 10;
+
+/// 子进程与作业对象退出后，从管道读取线程接收剩余字节的最大等待时长。
+const STREAM_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// 已启动的智能体子进程及其进程树控制器。
 ///
@@ -137,8 +140,9 @@ impl ManagedProcess {
 
         #[cfg(windows)]
         {
-            if !reaped {
-                // 先借助 `taskkill /T /F` 结束 `.cmd` / Node 包装脚本派生的整棵进程树。
+            // 优先直接通过内核作业对象瞬时终止整棵进程树；仅在未绑定作业对象或终止失败时回退 `taskkill`。
+            let terminated_via_job = terminate_job(self.job.as_ref());
+            if !reaped && !terminated_via_job {
                 let mut taskkill = Command::new("taskkill");
                 taskkill
                     .args(["/PID", &self.child.id().to_string(), "/T", "/F"])
@@ -147,16 +151,6 @@ impl ManagedProcess {
                     .stderr(Stdio::null());
                 configure_no_window(&mut taskkill);
                 let _ = taskkill.status();
-            }
-            if let Some(job) = &self.job {
-                use std::os::windows::io::AsRawHandle;
-                // SAFETY: `job` 由 `self` 持有，调用期间句柄有效；终止作业只会结束作业中的进程。
-                unsafe {
-                    windows_sys::Win32::System::JobObjects::TerminateJobObject(
-                        job.as_raw_handle(),
-                        1,
-                    )
-                };
             }
         }
 
@@ -229,20 +223,8 @@ pub(crate) fn run_command_with_timeout(
     #[cfg(windows)]
     let job = job_for(&child);
 
-    let stdout_handle = child.stdout.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
-            buf
-        })
-    });
-    let stderr_handle = child.stderr.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
-            buf
-        })
-    });
+    let stdout_rx = spawn_pipe_reader(child.stdout.take());
+    let stderr_rx = spawn_pipe_reader(child.stderr.take());
 
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -260,6 +242,8 @@ pub(crate) fn run_command_with_timeout(
                     ()
                 }
             });
+            #[cfg(windows)]
+            drop(job);
             let _ = child.wait();
             return Err(AgentError::Timeout(format!(
                 "命令 {:?} {:?} 执行超过 {}s",
@@ -271,14 +255,21 @@ pub(crate) fn run_command_with_timeout(
         std::thread::sleep(Duration::from_millis(15));
     };
 
+    // 在接收管道读线程结果之前先终止并关闭作业对象，确保继承了管道写端的派生孙进程立刻关闭句柄，避免永久阻塞。
+    #[cfg(windows)]
+    {
+        let _ = terminate_job(job.as_ref());
+        drop(job);
+    }
+
     let mut combined = Vec::new();
-    if let Some(h) = stdout_handle
-        && let Ok(bytes) = h.join()
+    if let Some(rx) = stdout_rx
+        && let Ok(bytes) = rx.recv_timeout(STREAM_DRAIN_TIMEOUT)
     {
         combined.extend_from_slice(&bytes);
     }
-    if let Some(h) = stderr_handle
-        && let Ok(bytes) = h.join()
+    if let Some(rx) = stderr_rx
+        && let Ok(bytes) = rx.recv_timeout(STREAM_DRAIN_TIMEOUT)
     {
         if !combined.is_empty() && !combined.ends_with(b"\n") && !bytes.is_empty() {
             combined.push(b'\n');
@@ -313,20 +304,8 @@ pub(crate) fn run_command_capture_streams(
     #[cfg(windows)]
     let job = job_for(&child);
 
-    let stdout_handle = child.stdout.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
-            buf
-        })
-    });
-    let stderr_handle = child.stderr.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
-            buf
-        })
-    });
+    let stdout_rx = spawn_pipe_reader(child.stdout.take());
+    let stderr_rx = spawn_pipe_reader(child.stderr.take());
 
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -344,6 +323,8 @@ pub(crate) fn run_command_capture_streams(
                     ()
                 }
             });
+            #[cfg(windows)]
+            drop(job);
             let _ = child.wait();
             return Err(AgentError::Timeout(format!(
                 "命令 {:?} {:?} 执行超过 {}s",
@@ -355,35 +336,63 @@ pub(crate) fn run_command_capture_streams(
         std::thread::sleep(Duration::from_millis(15));
     };
 
-    let stdout = stdout_handle
-        .and_then(|h| h.join().ok())
+    // 在接收管道读线程结果之前先终止并关闭作业对象，确保继承了管道写端的派生孙进程立刻关闭句柄，避免永久阻塞。
+    #[cfg(windows)]
+    {
+        let _ = terminate_job(job.as_ref());
+        drop(job);
+    }
+
+    let stdout = stdout_rx
+        .and_then(|rx| rx.recv_timeout(STREAM_DRAIN_TIMEOUT).ok())
         .map(|b| String::from_utf8_lossy(&b).into_owned())
         .unwrap_or_default();
-    let stderr = stderr_handle
-        .and_then(|h| h.join().ok())
+    let stderr = stderr_rx
+        .and_then(|rx| rx.recv_timeout(STREAM_DRAIN_TIMEOUT).ok())
         .map(|b| String::from_utf8_lossy(&b).into_owned())
         .unwrap_or_default();
 
     Ok((status, stdout, stderr))
 }
 
+/// 在后台读线程中排空子进程管道，并通过有界单次通道返回读到的字节，避免调用方无限期 `join`。
+fn spawn_pipe_reader<R: Read + Send + 'static>(pipe: Option<R>) -> Option<mpsc::Receiver<Vec<u8>>> {
+    let mut pipe = pipe?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    let _ = std::thread::Builder::new()
+        .name("wincco-pipe-drain".into())
+        .spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            let _ = tx.send(buf);
+        });
+    Some(rx)
+}
+
 #[cfg(windows)]
-#[allow(unsafe_code, reason = "超时后通过作业对象终止探测子进程树")]
+#[allow(unsafe_code, reason = "通过 Windows 作业对象内核态立即终止子进程树")]
+fn terminate_job(job: Option<&std::os::windows::io::OwnedHandle>) -> bool {
+    let Some(job) = job else {
+        return false;
+    };
+    use std::os::windows::io::AsRawHandle;
+    // SAFETY: `job` 在调用期间有效；终止作业仅结束归属于该作业的子进程。
+    unsafe {
+        windows_sys::Win32::System::JobObjects::TerminateJobObject(job.as_raw_handle(), 1) != 0
+    }
+}
+
+#[cfg(windows)]
 fn kill_child_and_job(child: &mut Child, job: Option<&std::os::windows::io::OwnedHandle>) {
-    let mut taskkill = Command::new("taskkill");
-    taskkill
-        .args(["/PID", &child.id().to_string(), "/T", "/F"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    configure_no_window(&mut taskkill);
-    let _ = taskkill.status();
-    if let Some(job) = job {
-        use std::os::windows::io::AsRawHandle;
-        // SAFETY: `job` 在调用期间有效。
-        unsafe {
-            windows_sys::Win32::System::JobObjects::TerminateJobObject(job.as_raw_handle(), 1)
-        };
+    if !terminate_job(job) {
+        let mut taskkill = Command::new("taskkill");
+        taskkill
+            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        configure_no_window(&mut taskkill);
+        let _ = taskkill.status();
     }
     let _ = child.kill();
 }

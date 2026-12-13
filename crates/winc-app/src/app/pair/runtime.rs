@@ -29,10 +29,13 @@ use wincco_pair::{
 /// 活跃会话期间后台轮询文件监视器与事件流的周期（毫秒）。
 const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
+/// 订阅与用量后台刷新外层兜底超时，避免底层探针异常阻塞导致刷新按钮永久停留在加载态。
+const TELEMETRY_REFRESH_TIMEOUT: Duration = Duration::from_secs(12);
+
 /// 界面线程下发给结对后台线程的指令。
 pub(crate) enum PairCommand {
     /// 后台刷新本机 Codex 与 Antigravity 的实时订阅、配额与模型遥测。
-    RefreshTelemetry,
+    RefreshTelemetry { proxy: Option<WindowProxy> },
     /// 后台列出当前 GitHub 仓库的开放 Issue 列表。
     ListGitHubIssues { repo_root: PathBuf },
     /// 后台拉取指定 GitHub Issue 的完整正文与评论。
@@ -119,6 +122,8 @@ pub(crate) enum PairUiMessage {
         codex: Box<HarnessTelemetry>,
         agy: Box<HarnessTelemetry>,
     },
+    /// 后台遥测刷新超过兜底时限或探测线程异常，用于恢复刷新按钮状态。
+    TelemetryRefreshFailed,
     /// 当前仓库开放 GitHub Issue 列表已拉取。
     GitHubIssuesListed(Result<Vec<GitHubIssueSummary>, String>),
     /// 单个 GitHub Issue 详情已拉取。
@@ -264,7 +269,7 @@ fn run_worker(
     cmd_rx: Receiver<PairCommand>,
     wake_tx: Sender<PairCommand>,
     ui_tx: Sender<PairUiMessage>,
-    proxy: Option<WindowProxy>,
+    mut proxy: Option<WindowProxy>,
 ) {
     let mut running: Option<RunningPair> = None;
 
@@ -290,21 +295,41 @@ fn run_worker(
                     }
                     break;
                 }
-                PairCommand::RefreshTelemetry => {
+                PairCommand::RefreshTelemetry { proxy: fresh_proxy } => {
+                    if proxy.is_none() && fresh_proxy.is_some() {
+                        proxy = fresh_proxy.clone();
+                    }
                     let ui_tx = ui_tx.clone();
-                    let proxy = proxy.clone();
+                    let wake_proxy = fresh_proxy.or_else(|| proxy.clone());
                     let _ = thread::Builder::new()
-                        .name("wincco-telemetry".to_owned())
+                        .name("wincco-telemetry-guard".to_owned())
                         .spawn(move || {
-                            let (codex, agy) = query_all_telemetry(&[]);
-                            emit_ui(
-                                &ui_tx,
-                                &proxy,
-                                PairUiMessage::TelemetryReady {
-                                    codex: Box::new(codex),
-                                    agy: Box::new(agy),
-                                },
-                            );
+                            let (done_tx, done_rx) = mpsc::sync_channel(1);
+                            let spawned = thread::Builder::new()
+                                .name("wincco-telemetry".to_owned())
+                                .spawn(move || {
+                                    let result = query_all_telemetry(&[]);
+                                    let _ = done_tx.send(result);
+                                });
+                            if spawned.is_err() {
+                                emit_ui(&ui_tx, &wake_proxy, PairUiMessage::TelemetryRefreshFailed);
+                                return;
+                            }
+                            match done_rx.recv_timeout(TELEMETRY_REFRESH_TIMEOUT) {
+                                Ok((codex, agy)) => emit_ui(
+                                    &ui_tx,
+                                    &wake_proxy,
+                                    PairUiMessage::TelemetryReady {
+                                        codex: Box::new(codex),
+                                        agy: Box::new(agy),
+                                    },
+                                ),
+                                Err(_) => emit_ui(
+                                    &ui_tx,
+                                    &wake_proxy,
+                                    PairUiMessage::TelemetryRefreshFailed,
+                                ),
+                            }
                         });
                 }
                 PairCommand::ListGitHubIssues { repo_root } => {

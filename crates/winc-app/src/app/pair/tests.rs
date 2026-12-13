@@ -588,3 +588,178 @@ fn short_quota_summary_falls_back_to_weekly_window_without_duplication() {
     assert!(!warn);
     assert!(is_weekly_fallback);
 }
+
+#[test]
+fn client_model_effort_pickers_open_dropdowns_and_align_native_efforts() {
+    use super::{PairHit, PairMainPage, PairModal, PairState};
+    use crate::app::App;
+    use wincco_agent::{AgentKind, DiscoveredModel, HarnessTelemetry};
+
+    let mut app = App::for_test(
+        winc_editor::Editor::default(),
+        winc_config::Config::default(),
+    );
+    app.pair.main_page = PairMainPage::Employee;
+    app.pair.employee_draft.harness = AgentPreset::Codex;
+    app.pair.employee_draft.model = Some("gpt-6.3-astra".to_owned());
+    app.pair.employee_draft.effort = Some("ultra".to_owned());
+
+    app.pair.codex_telemetry = Some(HarnessTelemetry {
+        kind: AgentKind::Codex,
+        installed: true,
+        signed_in: true,
+        version: Some("0.1.0".to_owned()),
+        plan_label: Some("ChatGPT Pro".to_owned()),
+        account_email: None,
+        credits_label: None,
+        quotas: Vec::new(),
+        models: vec![DiscoveredModel {
+            id: "gpt-6.3-astra".to_owned(),
+            display_name: "GPT-6.3-Astra".to_owned(),
+            default_effort: Some("medium".to_owned()),
+            supported_efforts: vec![
+                "low".into(),
+                "medium".into(),
+                "high".into(),
+                "xhigh".into(),
+                "max".into(),
+                "ultra".into(),
+                "persistent".into(),
+            ],
+        }],
+        error: None,
+    });
+    app.pair.agy_telemetry = Some(HarnessTelemetry {
+        kind: AgentKind::Agy,
+        installed: true,
+        signed_in: true,
+        version: Some("v1.5.4".to_owned()),
+        plan_label: Some("Google Antigravity".to_owned()),
+        account_email: None,
+        credits_label: None,
+        quotas: Vec::new(),
+        models: vec![
+            DiscoveredModel {
+                id: "gemini-4-neon".to_owned(),
+                display_name: "Gemini 4 Neon".to_owned(),
+                default_effort: Some("high".to_owned()),
+                supported_efforts: vec![
+                    "low".into(),
+                    "medium".into(),
+                    "high".into(),
+                    "xhigh".into(),
+                ],
+            },
+            DiscoveredModel {
+                id: "gemini-4-carbon".to_owned(),
+                display_name: "Gemini 4 Carbon".to_owned(),
+                default_effort: Some("medium".to_owned()),
+                supported_efforts: vec!["low".into(), "medium".into(), "high".into()],
+            },
+            DiscoveredModel {
+                id: "gemini-pro-orchestrator-neon".to_owned(),
+                display_name: "Orchestrator (Neon)".to_owned(),
+                default_effort: None,
+                supported_efforts: Vec::new(),
+            },
+        ],
+        error: None,
+    });
+
+    // 1. 点击「客户端」「模型」「推理强度」三行均打开下拉菜单，绝不直接盲切草稿值。
+    app.execute_pair_hit(PairHit::OpenClientPicker, 0.0, 0.0);
+    assert_eq!(app.pair.modal, Some(PairModal::ClientPicker));
+    assert_eq!(app.pair.employee_draft.harness, AgentPreset::Codex);
+
+    app.execute_pair_hit(PairHit::OpenModelPicker, 0.0, 0.0);
+    assert_eq!(app.pair.modal, Some(PairModal::ModelPicker));
+    assert_eq!(
+        app.pair.employee_draft.model.as_deref(),
+        Some("gpt-6.3-astra")
+    );
+
+    app.execute_pair_hit(PairHit::OpenEffortPicker, 0.0, 0.0);
+    assert_eq!(app.pair.modal, Some(PairModal::EffortPicker));
+    assert_eq!(app.pair.employee_draft.effort.as_deref(), Some("ultra"));
+
+    // 2. 推理强度标签严格保持客户端原生英文原词，绝不翻译为中文。
+    assert_eq!(PairState::effort_label(Some("low")), "low");
+    assert_eq!(PairState::effort_label(Some("medium")), "medium");
+    assert_eq!(PairState::effort_label(Some("high")), "high");
+    assert_eq!(PairState::effort_label(Some("xhigh")), "xhigh");
+    assert_eq!(PairState::effort_label(Some("ultra")), "ultra");
+    assert_eq!(PairState::effort_label(Some("persistent")), "persistent");
+    assert_eq!(PairState::effort_label(None), "default");
+
+    // 3. 切换客户端为 Antigravity：自动切到默认基础模型（Gemini 4 Neon）并对齐其默认强度（high）。
+    app.execute_pair_hit(PairHit::PickClient(AgentPreset::Agy), 0.0, 0.0);
+    assert_eq!(app.pair.modal, None);
+    assert_eq!(app.pair.employee_draft.harness, AgentPreset::Agy);
+    assert_eq!(
+        app.pair.employee_draft.model.as_deref(),
+        Some("gemini-4-neon")
+    );
+    assert_eq!(app.pair.employee_draft.effort.as_deref(), Some("high"));
+
+    // 选中 xhigh 后切换到不支持 xhigh 的 Gemini 4 Carbon：自动回落到 Carbon 的默认强度 medium。
+    app.execute_pair_hit(PairHit::PickEffort(Some("xhigh".to_owned())), 0.0, 0.0);
+    assert_eq!(app.pair.employee_draft.effort.as_deref(), Some("xhigh"));
+    app.execute_pair_hit(
+        PairHit::PickModel(Some("gemini-4-carbon".to_owned())),
+        0.0,
+        0.0,
+    );
+    assert_eq!(
+        app.pair.employee_draft.model.as_deref(),
+        Some("gemini-4-carbon")
+    );
+    assert_eq!(app.pair.employee_draft.effort.as_deref(), Some("medium"));
+
+    // 切换到无独立思考强度变体的 Orchestrator (Neon)：effort 自动归为 None（仅显示 default）。
+    app.execute_pair_hit(
+        PairHit::PickModel(Some("gemini-pro-orchestrator-neon".to_owned())),
+        0.0,
+        0.0,
+    );
+    assert_eq!(app.pair.employee_draft.effort, None);
+    assert_eq!(
+        app.pair
+            .effort_options_for(AgentPreset::Agy, Some("gemini-pro-orchestrator-neon")),
+        vec![None]
+    );
+}
+
+#[test]
+fn legacy_agy_variant_profile_normalizes_to_base_model_and_effort() {
+    use super::EmployeeDraft;
+    use super::roster::{AgentEmployee, load_roster_existing, save_employee};
+
+    let tmp = std::env::temp_dir().join(format!("winc-pair-legacy-agy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 模拟旧版持久化档案：Agy 模型字段带有 `-medium` 后缀且 `effort` 为空。
+    let legacy = AgentEmployee {
+        id: "legacy-agy".to_owned(),
+        name: "织雾".to_owned(),
+        role_title: String::new(),
+        badge_index: 4,
+        harness: AgentPreset::Agy,
+        model: Some("gemini-4-carbon-medium".to_owned()),
+        effort: None,
+        soul_markdown: "# 织雾\n".to_owned(),
+    };
+    save_employee(&tmp, &legacy).unwrap();
+
+    let loaded = load_roster_existing(&tmp);
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].model.as_deref(), Some("gemini-4-carbon"));
+    assert_eq!(loaded[0].effort.as_deref(), Some("medium"));
+
+    // 打开编辑草稿时同样自动归一化。
+    let draft = EmployeeDraft::from_employee(&legacy);
+    assert_eq!(draft.model.as_deref(), Some("gemini-4-carbon"));
+    assert_eq!(draft.effort.as_deref(), Some("medium"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
