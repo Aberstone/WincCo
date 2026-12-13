@@ -239,7 +239,7 @@ pub enum PeerActivityKind {
 
 /// 单个结对伙伴在 `dev-worktree/` 合并坐标系中的实时在场状态。
 ///
-/// 专供编辑器渲染 Zed 风格多人协同效果：彩色远端光标 + 悬浮名牌胶囊、半透明编辑/聚焦行跨度、
+/// 专供编辑器渲染双 Agent 实时协同效果：彩色远端光标 + 悬浮名牌胶囊、半透明编辑/聚焦行跨度、
 /// 装订线色条、滚动条标记点以及顶部栏点击跟随模式。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerPresence {
