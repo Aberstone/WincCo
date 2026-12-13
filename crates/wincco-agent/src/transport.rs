@@ -140,9 +140,10 @@ impl ManagedProcess {
 
         #[cfg(windows)]
         {
-            // 优先直接通过内核作业对象瞬时终止整棵进程树；仅在未绑定作业对象或终止失败时回退 `taskkill`。
+            // 优先直接通过内核作业对象瞬时终止整棵进程树；未绑定作业对象或终止失败时无条件回退 `taskkill`，
+            // 确保 `.cmd` 包装进程即使已提前退出，其派生的孙进程树仍会被清理。
             let terminated_via_job = terminate_job(self.job.as_ref());
-            if !reaped && !terminated_via_job {
+            if !terminated_via_job {
                 let mut taskkill = Command::new("taskkill");
                 taskkill
                     .args(["/PID", &self.child.id().to_string(), "/T", "/F"])
@@ -166,12 +167,36 @@ impl ManagedProcess {
             let _ = self.child.kill();
         }
     }
+
+    /// 终止子进程及其整个进程树，并同步等待直属子进程退出及 Windows 作业对象内所有活动进程归零。
+    ///
+    /// 在 Windows 上，`TerminateJobObject` 属于异步内核操作；轮询 `QueryInformationJobObject`
+    /// 直到 `ActiveProcesses == 0` 可保证所有后代进程（如 `cmd.exe`、`node.exe`、`codex.exe`、
+    /// `agy.exe`、终端工具）彻底释放 `cwd` 目录句柄，避免紧随其后的目录清理触发 `os error 32`。
+    pub(crate) fn kill_and_wait(&mut self, timeout: Duration) {
+        self.kill();
+        let deadline = Instant::now() + timeout;
+
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+
+        #[cfg(windows)]
+        wait_job_empty(self.job.as_ref(), deadline);
+    }
 }
 
 impl Drop for ManagedProcess {
     fn drop(&mut self) {
-        self.kill();
-        let _ = self.child.wait();
+        self.kill_and_wait(Duration::from_secs(2));
     }
 }
 
@@ -379,6 +404,49 @@ fn terminate_job(job: Option<&std::os::windows::io::OwnedHandle>) -> bool {
     // SAFETY: `job` 在调用期间有效；终止作业仅结束归属于该作业的子进程。
     unsafe {
         windows_sys::Win32::System::JobObjects::TerminateJobObject(job.as_raw_handle(), 1) != 0
+    }
+}
+
+/// 轮询 Windows 作业对象的 `ActiveProcesses`，直至归零或超过 `deadline`。
+#[cfg(windows)]
+#[allow(
+    unsafe_code,
+    reason = "调用 Win32 QueryInformationJobObject 等待作业内全部后代进程彻底退出并释放目录句柄"
+)]
+fn wait_job_empty(job: Option<&std::os::windows::io::OwnedHandle>, deadline: Instant) {
+    let Some(job) = job else {
+        return;
+    };
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::JobObjects::{
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation,
+        QueryInformationJobObject,
+    };
+
+    loop {
+        // SAFETY: 全零是 `JOBOBJECT_BASIC_ACCOUNTING_INFORMATION` 的有效初始值。
+        let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+        let Ok(size) = u32::try_from(std::mem::size_of_val(&info)) else {
+            return;
+        };
+        let mut returned = 0u32;
+        // SAFETY: `job` 句柄在调用期间有效，`info` 指针与长度 `size` 精确匹配。
+        let ok = unsafe {
+            QueryInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectBasicAccountingInformation,
+                std::ptr::from_mut(&mut info).cast(),
+                size,
+                &mut returned,
+            )
+        };
+        if ok == 0 || info.ActiveProcesses == 0 {
+            return;
+        }
+        if Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 

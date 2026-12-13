@@ -1691,3 +1691,96 @@ while ($true) {{
         "两次刷新均应拉取最新配额：{codex_calls:?}"
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_shutdown_releases_cwd_handle_for_immediate_remove_dir_all() {
+    // 1. 直接验证 `ManagedProcess::kill_and_wait`：启动 `cmd.exe /c ...` 并派生持续占用同一 `cwd` 的孙进程，
+    //    在句柄尚未 Drop 时调用 `kill_and_wait`，紧接着零重试调用 `remove_dir_all` 必须立刻成功（无 os error 32）。
+    let root = TempDir::new("cwd-lock-release");
+    let direct_cwd = root.path().join("direct-cwd");
+    std::fs::create_dir_all(&direct_cwd).expect("create direct cwd");
+
+    let mut proc = ManagedProcess::spawn(
+        Path::new("cmd.exe"),
+        &[
+            "/c".to_owned(),
+            "echo HOLDING& ping -n 30 127.0.0.1 >nul".to_owned(),
+        ],
+        &direct_cwd,
+        &[],
+    )
+    .expect("spawn cmd holding cwd");
+
+    let stdout = proc.take_stdout().expect("stdout");
+    let mut br = BufReader::new(stdout);
+    let mut line = String::new();
+    br.read_line(&mut line).expect("read HOLDING");
+    assert_eq!(line.trim(), "HOLDING");
+
+    proc.kill_and_wait(Duration::from_secs(2));
+    // 故意保持 `proc` 仍处于作用域内（尚未 Drop），验证 `kill_and_wait` 已同步等待 JobObject 归零。
+    std::fs::remove_dir_all(&direct_cwd)
+        .expect("remove_dir_all must succeed immediately after kill_and_wait without os error 32");
+    drop(proc);
+
+    // 2. 端到端验证 `AgentSession::shutdown()`：模拟真实配对场景下 `.cmd` -> PowerShell 进程树持有 `cwd`，
+    //    在 `session` 仍存活于作用域时调用 `shutdown()`，紧接着零重试删除 `cwd` 必须立即成功。
+    let scripts_dir = root.path().join("scripts");
+    let session_cwd = root.path().join("agent-a");
+    std::fs::create_dir_all(&scripts_dir).expect("create scripts dir");
+    std::fs::create_dir_all(&session_cwd).expect("create agent-a dir");
+
+    let mock_ps1 = scripts_dir.join("mock_codex_lock.ps1");
+    let mock_cmd = scripts_dir.join("mock_codex_lock.cmd");
+    let ps_script = r#"
+$ErrorActionPreference = 'Stop'
+if ($args.Count -gt 0 -and $args[0] -eq '--version') {
+    [Console]::Out.WriteLine('codex-cli 0.177.1')
+    exit 0
+}
+# Spawn a lingering grandchild holding the exact same cwd inside the JobObject.
+Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 60' -WindowStyle Hidden
+function Send($obj) {
+    [Console]::Out.WriteLine(($obj | ConvertTo-Json -Compress -Depth 10))
+    [Console]::Out.Flush()
+}
+while ($true) {
+    $raw = [Console]::In.ReadLine()
+    if ($null -eq $raw) {
+        # Intentionally linger after stdin EOF so shutdown must kill_and_wait the JobObject.
+        Start-Sleep -Seconds 60
+        break
+    }
+    if ([string]::IsNullOrWhiteSpace($raw)) { continue }
+    $msg = $raw | ConvertFrom-Json
+    if ($msg.method -eq 'initialize') {
+        Send @{ id = $msg.id; result = @{ userAgent = 'mock-codex' } }
+    } elseif ($msg.method -eq 'thread/start') {
+        Send @{ id = $msg.id; result = @{ thread = @{ id = 'thr-lock-1' }; model = 'gpt-5.4' } }
+    }
+}
+"#;
+    std::fs::write(&mock_ps1, ps_script).expect("write mock lock ps1");
+    std::fs::write(
+        &mock_cmd,
+        "@echo off\r\npowershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"%~dp0mock_codex_lock.ps1\" %*\r\n",
+    )
+    .expect("write mock lock cmd");
+
+    let mut cfg = SessionConfig::new(AgentKind::Codex, session_cwd.clone());
+    cfg.program_override = Some(mock_cmd);
+
+    let session = AgentSession::spawn(cfg).expect("spawn codex session holding cwd");
+    let mut events = Vec::new();
+    wait_for_event(&session, Duration::from_secs(5), &mut events, |e| {
+        matches!(e, AgentEvent::Ready { .. })
+    });
+
+    session.shutdown();
+    // 故意保持 `session` 仍未 Drop，模拟配对交付流程在 `shutdown()` 返回后立即删除 `agent-a/`。
+    std::fs::remove_dir_all(&session_cwd).expect(
+        "remove_dir_all must succeed immediately after AgentSession::shutdown without os error 32",
+    );
+    drop(session);
+}
