@@ -950,7 +950,7 @@ impl SessionBackend for AcpBackend {
             std::thread::sleep(Duration::from_millis(20));
         }
         if let Ok(mut proc) = self.process.lock() {
-            proc.kill();
+            proc.kill_and_wait(Duration::from_secs(2));
         }
     }
 }
@@ -1703,7 +1703,7 @@ impl TerminalManager {
         if let Ok(mut map) = self.entries.lock() {
             for (_, term) in map.drain() {
                 if let Ok(mut proc) = term.process.lock() {
-                    proc.kill();
+                    proc.kill_and_wait(Duration::from_secs(2));
                 }
             }
         }

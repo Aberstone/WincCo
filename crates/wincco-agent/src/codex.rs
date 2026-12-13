@@ -799,7 +799,7 @@ impl SessionBackend for CodexBackend {
             std::thread::sleep(Duration::from_millis(20));
         }
         if let Ok(mut proc) = self.process.lock() {
-            proc.kill();
+            proc.kill_and_wait(Duration::from_secs(2));
         }
     }
 }
