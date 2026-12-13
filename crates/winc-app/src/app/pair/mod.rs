@@ -718,21 +718,36 @@ impl PairState {
         }
     }
 
-    /// 返回某位员工在侧栏或选择行右侧显示的 5 小时短配额文本与是否预警（无进度条）。
+    /// 返回某位 Agent 的短配额文本、是否预警以及是否回退为周窗口（无进度条）。
+    ///
+    /// 优先显示 5 小时窗口；当客户端仅提供周窗口（如部分 Codex 订阅）时自动回退显示周余量。
     #[must_use]
-    pub(crate) fn short_quota_summary(&self, emp: &AgentEmployee) -> (String, bool) {
+    pub(crate) fn short_quota_summary_with_kind(
+        &self,
+        emp: &AgentEmployee,
+    ) -> (String, bool, bool) {
         let Some(tele) = self.telemetry_for(emp.harness) else {
-            return (String::new(), false);
+            return (String::new(), false, false);
         };
         if !tele.installed || !tele.signed_in {
-            return (t!("pair-quota-signed-out").to_owned(), true);
+            return (t!("pair-quota-signed-out").to_owned(), true, false);
         }
         if let Some(win) = matching_quota_window(tele, emp.model.as_deref(), false) {
             let pct = win.remaining_percent.round() as u32;
-            let warn = pct <= 10;
-            return (t!("pair-quota-5h-short", pct = pct), warn);
+            return (t!("pair-quota-5h-short", pct = pct), pct <= 10, false);
         }
-        (String::new(), false)
+        if let Some(win) = matching_quota_window(tele, emp.model.as_deref(), true) {
+            let pct = win.remaining_percent.round() as u32;
+            return (t!("pair-quota-week-short", pct = pct), pct <= 10, true);
+        }
+        (String::new(), false, false)
+    }
+
+    /// 返回某位 Agent 在侧栏或选择器右侧显示的短配额文本与是否预警（无进度条）。
+    #[must_use]
+    pub(crate) fn short_quota_summary(&self, emp: &AgentEmployee) -> (String, bool) {
+        let (text, warn, _) = self.short_quota_summary_with_kind(emp);
+        (text, warn)
     }
 
     /// 返回某位员工的每周短配额文本（若有），用于「发起结对」54px 员工选择行右侧。
@@ -745,6 +760,25 @@ impl PairState {
         let win = matching_quota_window(tele, emp.model.as_deref(), true)?;
         let pct = win.remaining_percent.round() as u32;
         Some((t!("pair-quota-week-short", pct = pct), pct <= 10))
+    }
+
+    /// 返回某位置命中 `self.pair.hits` 最上层条目的下标。
+    #[must_use]
+    pub(crate) fn pair_hit_index_at(&self, x: f32, y: f32) -> Option<usize> {
+        self.hits
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, (rect, _))| rect.contains(x, y))
+            .map(|(idx, _)| idx)
+    }
+
+    /// 返回某位置命中 `self.pair.top_bar_pills` 的下标。
+    #[must_use]
+    pub(crate) fn pair_pill_index_at(&self, x: f32, y: f32) -> Option<usize> {
+        self.top_bar_pills
+            .iter()
+            .position(|(rect, _)| rect.contains(x, y))
     }
 
     /// 判断一条时间线事件是否通过当前轨道筛选器。
@@ -1056,11 +1090,23 @@ impl App {
 
         if let Some(peer) = assign_slot {
             self.pair_select_employee(peer, &emp.id);
-            self.pair.main_page = PairMainPage::Create;
-            self.pair.main_scroll = 0.0;
         }
+        self.pair_close_employee_page();
         self.flash(t!("pair-notice-employee-saved", name = emp.display_name()));
         self.request_redraw();
+    }
+
+    /// 关闭主编辑岛「Agent」配置页：有活跃结对会话时返回实时代码编辑器，否则返回「发起结对」页。
+    pub(in crate::app) fn pair_close_employee_page(&mut self) {
+        if self.pair.is_active() {
+            self.pair.main_page = PairMainPage::Editor;
+            self.set_focus(Focus::Editor);
+        } else {
+            self.pair.main_page = PairMainPage::Create;
+            self.pair.main_scroll = 0.0;
+            self.pair.active_field = PairFieldId::Requirement;
+            self.set_focus(Focus::Pair);
+        }
     }
 
     /// 删除指定员工并清理草稿槽位引用（至少保留 1 名员工）。
@@ -1790,6 +1836,109 @@ impl App {
         self.request_redraw();
     }
 
+    /// 返回供结对界面绘制悬停态使用的鼠标坐标；指针移出窗口时返回无效坐标以立即清除悬停态。
+    #[must_use]
+    pub(crate) fn pair_mouse_position(&self) -> (f32, f32) {
+        if self.pointer.cursor_inside {
+            self.pointer.mouse
+        } else {
+            (-1.0, -1.0)
+        }
+    }
+
+    /// 判断坐标是否位于结对主编辑岛区域（兼容真实渲染窗口与无渲染器单元测试布局）。
+    #[must_use]
+    fn pair_in_main_island(&self, x: f32, y: f32) -> bool {
+        self.editor_card().contains(x, y)
+            || self.layout.editor.contains(x, y)
+            || self.layout.top_bar.contains(x, y)
+    }
+
+    /// 返回结对弹窗、主编辑岛配置页与结对侧栏区域的鼠标光标样式：
+    /// 仅输入框显示 `CursorIcon::Text`，其余按钮、卡片空白与列表行均显示 `CursorIcon::Default`。
+    #[must_use]
+    pub(in crate::app) fn pair_cursor_icon(
+        &self,
+        x: f32,
+        y: f32,
+    ) -> Option<winit::window::CursorIcon> {
+        use winit::window::CursorIcon;
+        let hit_is_field = || {
+            self.pair
+                .pair_hit_index_at(x, y)
+                .is_some_and(|i| matches!(self.pair.hits[i].1, PairHit::Field(_)))
+        };
+
+        if self.pair_modal_open() {
+            return Some(if hit_is_field() {
+                CursorIcon::Text
+            } else {
+                CursorIcon::Default
+            });
+        }
+        if self.resize_edge_at(x, y).is_some()
+            || self.layout.controls.contains(x, y)
+            || self.layout.controls_left.contains(x, y)
+            || self.layout.sidebar_button.contains(x, y)
+        {
+            return None;
+        }
+        if self.pair_shows_main_island() && self.pair_in_main_island(x, y) {
+            return Some(if hit_is_field() {
+                CursorIcon::Text
+            } else {
+                CursorIcon::Default
+            });
+        }
+        if self.panels.sidebar.view == SidebarView::Pair && self.layout.tree.contains(x, y) {
+            return Some(if hit_is_field() {
+                CursorIcon::Text
+            } else {
+                CursorIcon::Default
+            });
+        }
+        None
+    }
+
+    /// 鼠标在窗口内移动时同步结对控件悬停重绘与光标样式（消除 `Hover::None` 导致的悬停延迟）。
+    pub(in crate::app) fn pair_on_mouse_move(&mut self, old_x: f32, old_y: f32, x: f32, y: f32) {
+        if !self.pair_enabled() {
+            return;
+        }
+        let relevant = self.pair_modal_open()
+            || self.pair_shows_main_island()
+            || self.panels.sidebar.view == SidebarView::Pair
+            || !self.pair.top_bar_pills.is_empty();
+        if !relevant {
+            return;
+        }
+        let old_state = (
+            self.pair.pair_hit_index_at(old_x, old_y),
+            self.pair.pair_pill_index_at(old_x, old_y),
+        );
+        let new_state = (
+            self.pair.pair_hit_index_at(x, y),
+            self.pair.pair_pill_index_at(x, y),
+        );
+        if old_state != new_state {
+            self.request_redraw();
+            self.update_cursor_icon();
+        }
+    }
+
+    /// 鼠标离开窗口时清除残留的结对悬停高亮。
+    pub(in crate::app) fn pair_on_cursor_left(&mut self) {
+        if !self.pair_enabled() {
+            return;
+        }
+        let (x, y) = self.pointer.mouse;
+        if self.pair.pair_hit_index_at(x, y).is_some()
+            || self.pair.pair_pill_index_at(x, y).is_some()
+        {
+            self.request_redraw();
+        }
+    }
+
     /// 处理顶栏伙伴胶囊、结对侧栏、结对主编辑岛与结对模态框的鼠标点击；命中并消费时返回 `true`。
     pub(in crate::app) fn pair_handle_click(
         &mut self,
@@ -1836,8 +1985,8 @@ impl App {
             return true;
         }
 
-        // 4. 主编辑岛结对页面（发起结对 / Agent 员工）。
-        if self.pair_shows_main_island() && self.editor_card().contains(x, y) {
+        // 4. 主编辑岛结对页面（发起结对 / Agent）。
+        if self.pair_shows_main_island() && self.pair_in_main_island(x, y) {
             if let Some(hit) = self
                 .pair
                 .hits
@@ -2018,9 +2167,8 @@ impl App {
                     && let Some(orig) = self.pair.employee_by_id(&id).cloned()
                 {
                     self.pair.employee_draft = EmployeeDraft::from_employee(&orig);
-                } else {
-                    self.pair.main_page = PairMainPage::Create;
                 }
+                self.pair_close_employee_page();
             }
             PairHit::AskRemoveEmployee => {
                 if let Some(id) = self.pair.employee_draft.editing_id.clone() {
@@ -2135,6 +2283,10 @@ impl App {
                         }
                         self.request_redraw();
                     }
+                    return true;
+                }
+                if self.pair.main_page == PairMainPage::Employee {
+                    self.execute_pair_hit(PairHit::CancelEmployee, 0.0, 0.0);
                     return true;
                 }
                 if self.focus == Focus::Pair {

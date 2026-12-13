@@ -32,7 +32,7 @@ pub(in crate::view) fn badge_colors(p: &Palette, badge_index: usize) -> (Color, 
     p.badges[badge_index % p.badges.len()]
 }
 
-/// 绘制 `20×20 R6` Agent 员工头像徽章。
+/// 绘制 Agent 头像徽章（自适应字号，使用 Winc 原生 `caps_label` 垂直居中，汉字与英文首字母均不裁顶）。
 pub(in crate::view) fn draw_employee_badge(
     app: &App,
     frame: &mut Frame<'_>,
@@ -42,13 +42,21 @@ pub(in crate::view) fn draw_employee_badge(
     clip: Rect,
 ) {
     let (bg, fg) = badge_colors(&app.palette, badge_index);
-    frame.rect_clipped(rect, 6.0, bg, clip);
-    let size = (app.fonts.ui - 3.0).max(8.0);
+    let radius = (rect.h * 0.25).clamp(6.0, 7.0);
+    frame.rect_clipped(rect, radius, bg, clip);
+    let size = (rect.h * 0.52).round().clamp(10.0, 14.0);
     let font = Font::ui(size);
     let tw = frame.measure(font, initial);
-    let tx = rect.x + ((rect.w - tw) / 2.0).max(1.0);
-    let ty = rect.y + (rect.h - size) / 2.0 - 0.5;
-    frame.text(font, (tx, ty), initial, fg, rect.intersect(clip));
+    let tx = rect.x + (rect.w - tw) / 2.0;
+    caps_label(
+        frame,
+        app,
+        size,
+        (tx, rect),
+        initial,
+        fg,
+        rect.intersect(clip),
+    );
 }
 
 /// 绘制设置组内的内缩发丝分隔线（左右各内缩 `14px`）。
@@ -103,7 +111,7 @@ pub(in crate::view) fn draw_pair_button(
     clip: Rect,
     hit: PairHit,
 ) {
-    let (x, y) = app.mouse_position();
+    let (x, y) = app.pair_mouse_position();
     let hovered = !disabled && rect.contains(x, y);
     let p = &*app.palette;
     let (bg, fg, border) = if primary {
@@ -150,7 +158,7 @@ pub(in crate::view) fn draw_ghost_button(
     clip: Rect,
     hit: PairHit,
 ) {
-    let (mx, my) = app.mouse_position();
+    let (mx, my) = app.pair_mouse_position();
     let hovered = rect.contains(mx, my);
     let p = &*app.palette;
     if hovered {
@@ -208,7 +216,7 @@ pub(in crate::view) fn draw_inline_setting_input(
     clip: Rect,
 ) {
     let focused = app.focus == crate::app::Focus::Pair && app.pair.active_field == field_id;
-    let (mx, my) = app.mouse_position();
+    let (mx, my) = app.pair_mouse_position();
     let hovered = rect.contains(mx, my);
     let p = &*app.palette;
     if focused {

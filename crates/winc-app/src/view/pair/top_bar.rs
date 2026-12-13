@@ -55,7 +55,7 @@ pub(in crate::view) fn draw_pair_top_bar_pills(app: &mut App, frame: &mut Frame<
     }
 
     let pills = layout_top_bar_peer_pills(app.layout.top_bar, right_edge, w_a, w_b);
-    let (mx, my) = app.mouse_position();
+    let (mx, my) = app.pair_mouse_position();
     let following = app.pair.follow.following();
     let presences = app.pair.snapshot.as_ref().map(|s| s.presences.clone());
     let clip = app.layout.top_bar;

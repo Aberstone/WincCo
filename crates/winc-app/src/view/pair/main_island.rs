@@ -18,7 +18,7 @@ use crate::app::pair::{
     format_quota_reset_display,
 };
 use crate::theme::{RADIUS_ROW, RADIUS_TAB, TAB_GAP, TAB_HEIGHT};
-use crate::view::{center, ellipsize, icons, ui_text, ui_text_small};
+use crate::view::{center, ellipsize, icons, label as text_label, ui_text, ui_text_small};
 
 /// 主栏最大内容宽（含两侧 `20px` 内边距）。
 const PAPER_MAX_W: f32 = 700.0;
@@ -70,7 +70,7 @@ fn draw_top_tabs(app: &mut App, frame: &mut Frame<'_>) {
     }
     let tab_y = bar.y + (bar.h - TAB_HEIGHT) / 2.0;
     let active_page = app.pair.main_page;
-    let (mx, my) = app.mouse_position();
+    let (mx, my) = app.pair_mouse_position();
 
     let tabs = [
         (PairMainPage::Create, t!("pair-tab-create")),
@@ -162,9 +162,11 @@ fn draw_create_page(app: &mut App, frame: &mut Frame<'_>, viewport: Rect) {
     let title_h = 32.0;
     let title_rect = Rect::new(paper_x, y, inner_w, title_h);
     let title_size = app.fonts.ui + 7.0;
-    frame.text(
-        Font::ui(title_size),
-        (title_rect.x, title_rect.y + 2.0),
+    text_label(
+        frame,
+        app,
+        title_size,
+        (title_rect.x, title_rect),
         t!("pair-title-create"),
         app.palette.text,
         viewport,
@@ -249,7 +251,7 @@ fn draw_create_page(app: &mut App, frame: &mut Frame<'_>, viewport: Rect) {
                 (chip_rect.w - 22.0).max(16.0),
                 chip_rect.h,
             );
-            let (mx, my) = app.mouse_position();
+            let (mx, my) = app.pair_mouse_position();
             let p = &*app.palette;
             frame.rect_clipped(chip_rect, RADIUS_ROW, p.editor_bg, viewport);
             if open_rect.contains(mx, my) {
@@ -549,12 +551,19 @@ fn draw_employee_slot_row(
     clip: Rect,
 ) {
     let emp = app.pair.resolve_selected_employee(peer);
-    let (mx, my) = app.mouse_position();
+    let (mx, my) = app.pair_mouse_position();
     if rect.contains(mx, my) {
         frame.rect_clipped(rect, RADIUS_ROW, app.palette.hover, clip);
     }
 
-    let badge_rect = Rect::new(rect.x + 14.0, rect.y + (rect.h - 20.0) / 2.0, 20.0, 20.0);
+    let cy = rect.y + rect.h / 2.0;
+    let badge_size = 26.0;
+    let badge_rect = Rect::new(
+        rect.x + 14.0,
+        (cy - badge_size / 2.0).round(),
+        badge_size,
+        badge_size,
+    );
     draw_employee_badge(
         app,
         frame,
@@ -564,12 +573,15 @@ fn draw_employee_slot_row(
         clip,
     );
 
-    // 右侧上下箭头与用量短文本
-    let arrow_c = (rect.right() - 20.0, rect.y + rect.h / 2.0);
+    // 右侧上下箭头与用量短文本（若短配额已回退为周窗口，不再重复绘制第二次周余量）
+    let arrow_c = (rect.right() - 20.0, cy);
     icons::up_down(frame, arrow_c, app.palette.text_dim, clip);
     let mut right_edge = rect.right() - 36.0;
 
+    let (short_text, short_warn, is_weekly_fallback) = app.pair.short_quota_summary_with_kind(&emp);
+
     if rect.w >= 460.0
+        && !is_weekly_fallback
         && let Some((week_text, week_warn)) = app.pair.weekly_quota_summary(&emp)
     {
         let w = frame.measure(Font::ui(app.fonts.ui_small), &week_text);
@@ -582,7 +594,6 @@ fn draw_employee_slot_row(
         right_edge -= w + 16.0;
     }
 
-    let (short_text, short_warn) = app.pair.short_quota_summary(&emp);
     if !short_text.is_empty() {
         let w = frame.measure(Font::ui(app.fonts.ui_small), &short_text);
         let col = if short_warn {
@@ -594,11 +605,12 @@ fn draw_employee_slot_row(
         right_edge -= w + 14.0;
     }
 
-    // 中间两行：员工姓名 + 客户端 · 模型 · 推理强度
-    let text_x = badge_rect.right() + 10.0;
+    // 中间两行严格以 cy 为中轴居中对齐（36px = 18 + 2 + 16）
+    let text_x = badge_rect.right() + 12.0;
     let text_w = (right_edge - text_x).max(60.0);
-    let line1 = Rect::new(text_x, rect.y + 8.0, text_w, 19.0);
-    let line2 = Rect::new(text_x, rect.y + 27.0, text_w, 18.0);
+    let block_top = (cy - 18.0).round();
+    let line1 = Rect::new(text_x, block_top, text_w, 18.0);
+    let line2 = Rect::new(text_x, block_top + 20.0, text_w, 16.0);
     let name_shown = ellipsize(frame, emp.display_name(), app.fonts.ui, text_w);
     ui_text(
         frame,
@@ -653,13 +665,15 @@ fn draw_employee_page(app: &mut App, frame: &mut Frame<'_>, viewport: Rect) {
         t!("pair-title-recruit").to_owned()
     };
 
-    // 1. 标题行：员工姓名 + 右侧明确的「移除」文字按钮（仅已有员工，绝不用 `...` 图标）
+    // 1. 标题行：Agent 名称 + 右侧明确的「移除」文字按钮（仅已有 Agent，绝不用 `...` 图标）
     let title_h = 32.0;
     let title_rect = Rect::new(paper_x, y, inner_w, title_h);
     let title_size = app.fonts.ui + 7.0;
-    frame.text(
-        Font::ui(title_size),
-        (title_rect.x, title_rect.y + 2.0),
+    text_label(
+        frame,
+        app,
+        title_size,
+        (title_rect.x, title_rect),
         &heading,
         app.palette.text,
         viewport,
@@ -732,8 +746,12 @@ fn draw_employee_page(app: &mut App, frame: &mut Frame<'_>, viewport: Rect) {
     let swatches_w = swatch_count as f32 * swatch_cell;
     let mut sx = r1.right() - 12.0 - swatches_w;
     let active_badge = app.pair.employee_draft.badge_index % swatch_count;
+    let (swatch_mx, swatch_my) = app.pair_mouse_position();
     for idx in 0..swatch_count {
         let cell = Rect::new(sx, r1.y + 7.0, swatch_cell, 26.0);
+        if cell.contains(swatch_mx, swatch_my) {
+            frame.rect_clipped(cell, RADIUS_ROW, app.palette.hover, viewport);
+        }
         let (dot_color, _) = badge_colors(&app.palette, idx);
         let dot_r = 7.0;
         let dot = Rect::new(
@@ -815,7 +833,7 @@ fn draw_employee_page(app: &mut App, frame: &mut Frame<'_>, viewport: Rect) {
         viewport,
     );
     let refresh_rect = Rect::new(quota_label_rect.right() - 24.0, y - 2.0, 24.0, 24.0);
-    let (mx, my) = app.mouse_position();
+    let (mx, my) = app.pair_mouse_position();
     if refresh_rect.contains(mx, my) {
         frame.rect_clipped(refresh_rect, RADIUS_ROW, app.palette.hover, viewport);
     }
@@ -973,7 +991,7 @@ fn draw_picker_setting_row(
     clip: Rect,
     hit: PairHit,
 ) {
-    let (mx, my) = app.mouse_position();
+    let (mx, my) = app.pair_mouse_position();
     if rect.contains(mx, my) {
         frame.rect_clipped(rect, RADIUS_ROW, app.palette.hover, clip);
     }
@@ -1013,7 +1031,7 @@ fn draw_tool_button(
     clip: Rect,
     hit: PairHit,
 ) {
-    let (mx, my) = app.mouse_position();
+    let (mx, my) = app.pair_mouse_position();
     let hovered = rect.contains(mx, my);
     let p = &*app.palette;
     if hovered {

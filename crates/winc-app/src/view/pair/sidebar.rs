@@ -63,7 +63,7 @@ fn draw_hub_sidebar(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
     // 若后台存在运行中/待交付会话，顶部提供一键返回入口
     if let Some(snap) = app.pair.snapshot.clone() {
         let row = Rect::new(x, y, w, 44.0);
-        let (mx, my) = app.mouse_position();
+        let (mx, my) = app.pair_mouse_position();
         if row.contains(mx, my) {
             frame.rect_clipped(row, RADIUS_TAB, app.palette.hover, area);
         }
@@ -109,7 +109,7 @@ fn draw_hub_sidebar(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
     {
         let row = Rect::new(x, y, w, 34.0);
         let selected = app.pair.main_page == PairMainPage::Create;
-        let (mx, my) = app.mouse_position();
+        let (mx, my) = app.pair_mouse_position();
         let bg = if selected {
             Some(app.palette.selected_inactive)
         } else if row.contains(mx, my) {
@@ -174,7 +174,7 @@ fn draw_hub_sidebar(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
     for emp in &roster {
         let row = Rect::new(x, y, w, 46.0);
         let selected = on_emp_page && editing_id.as_deref() == Some(emp.id.as_str());
-        let (mx, my) = app.mouse_position();
+        let (mx, my) = app.pair_mouse_position();
         let bg = if selected {
             Some(app.palette.selected_inactive)
         } else if row.contains(mx, my) {
@@ -186,7 +186,14 @@ fn draw_hub_sidebar(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
             frame.rect_clipped(row, RADIUS_TAB, bg, area);
         }
 
-        let badge_rect = Rect::new(row.x + 8.0, row.y + 8.0, 20.0, 20.0);
+        let cy = row.y + row.h / 2.0;
+        let badge_size = 22.0;
+        let badge_rect = Rect::new(
+            row.x + 8.0,
+            (cy - badge_size / 2.0).round(),
+            badge_size,
+            badge_size,
+        );
         draw_employee_badge(
             app,
             frame,
@@ -196,6 +203,7 @@ fn draw_hub_sidebar(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
             area,
         );
 
+        let block_top = (cy - 17.0).round();
         let (quota_text, quota_warn) = app.pair.short_quota_summary(emp);
         let quota_w = if quota_text.is_empty() {
             0.0
@@ -213,14 +221,14 @@ fn draw_hub_sidebar(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
                 frame,
                 app,
                 qx,
-                Rect::new(qx, row.y + 6.0, quota_w, 18.0),
+                Rect::new(qx, block_top, quota_w, 18.0),
                 &quota_text,
                 qc,
                 area,
             );
         }
 
-        let tx = badge_rect.right() + 9.0;
+        let tx = badge_rect.right() + 10.0;
         let top_avail = (row.right() - 8.0 - quota_w - tx).max(32.0);
         let bot_avail = (row.right() - 8.0 - tx).max(32.0);
         let name_shown = ellipsize(frame, emp.display_name(), app.fonts.ui, top_avail);
@@ -228,7 +236,7 @@ fn draw_hub_sidebar(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
             frame,
             app,
             tx,
-            Rect::new(tx, row.y + 5.0, top_avail, 18.0),
+            Rect::new(tx, block_top, top_avail, 18.0),
             &name_shown,
             app.palette.text,
             area,
@@ -241,7 +249,7 @@ fn draw_hub_sidebar(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
             frame,
             app,
             tx,
-            Rect::new(tx, row.y + 24.0, bot_avail, 16.0),
+            Rect::new(tx, block_top + 19.0, bot_avail, 15.0),
             &sub_shown,
             app.palette.text_muted,
             area,
@@ -256,7 +264,7 @@ fn draw_hub_sidebar(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
     y += 2.0;
     let recruit_row = Rect::new(x, y, w, 34.0);
     let recruit_selected = on_emp_page && editing_id.is_none();
-    let (mx, my) = app.mouse_position();
+    let (mx, my) = app.pair_mouse_position();
     if recruit_selected {
         frame.rect_clipped(recruit_row, RADIUS_TAB, app.palette.selected_inactive, area);
     } else if recruit_row.contains(mx, my) {
@@ -308,7 +316,7 @@ fn draw_sidebar_section_header(
         clip,
     );
     let plus_rect = Rect::new(rect.right() - 24.0, rect.y + 3.0, 24.0, 24.0);
-    let (mx, my) = app.mouse_position();
+    let (mx, my) = app.pair_mouse_position();
     if plus_rect.contains(mx, my) {
         frame.rect_clipped(plus_rect, RADIUS_ROW, app.palette.hover, clip);
     }
@@ -415,7 +423,7 @@ fn draw_dual_track_strip(
 ) {
     let thought_row = Rect::new(rect.x, rect.y, rect.w, 27.0);
     let edit_row = Rect::new(rect.x, rect.y + 29.0, rect.w, 27.0);
-    let (mx, my) = app.mouse_position();
+    let (mx, my) = app.pair_mouse_position();
 
     // 1. 思考主导轨（点击筛选/取消筛选思考事件）
     let thought_on = app.pair.timeline_filter == PairTimelineFilter::Thought;
@@ -565,7 +573,7 @@ fn draw_timeline(
 
     let mut y = view.y + 6.0 - app.pair.timeline_scroll;
     let start_y = y;
-    let (mx, my) = app.mouse_position();
+    let (mx, my) = app.pair_mouse_position();
 
     for entry in &filtered {
         let has_loc = entry.jump_target.is_some();
@@ -782,7 +790,7 @@ fn draw_composer(
             seg_inner.h,
         );
         let active = app.pair.composer_target == target;
-        let (mx, my) = app.mouse_position();
+        let (mx, my) = app.pair_mouse_position();
         if active {
             frame.rect_clipped(r, RADIUS_ROW, app.palette.selected_inactive, clip);
         } else if r.contains(mx, my) {

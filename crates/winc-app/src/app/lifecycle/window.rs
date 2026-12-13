@@ -36,6 +36,7 @@ impl App {
         if self.tabs.width_lock.take().is_some() || self.preview.markdown.drag.clear_hover() {
             self.request_redraw();
         }
+        self.pair_on_cursor_left();
         self.set_hover(Hover::None);
     }
 

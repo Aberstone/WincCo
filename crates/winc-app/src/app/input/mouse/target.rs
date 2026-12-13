@@ -110,7 +110,20 @@ impl App {
         if self.window.controls {
             client.extend(self.window_control_areas().map(|(r, _)| r));
         }
-        client.extend(self.tab_bar_controls());
+        if self.pair_shows_main_island() {
+            client.extend(
+                self.pair
+                    .hits
+                    .iter()
+                    .map(|(r, _)| *r)
+                    .filter(|r| r.y < TOP_BAR_END),
+            );
+        } else {
+            client.extend(self.tab_bar_controls());
+            if self.pair_active() {
+                client.extend(self.pair.top_bar_pills.iter().map(|(r, _)| *r));
+            }
+        }
         client.extend(self.background_tab_controls());
         client.extend(self.pane_divider_grips());
         client.extend(self.sidebar_tabs().iter().map(|(r, _)| *r));
@@ -171,6 +184,7 @@ impl App {
             || self.overlays.form_dialog.is_some()
             || self.overlays.picker.open
             || self.panels.name_input.is_some()
+            || self.pair_modal_open()
     }
 
     /// 窗口内的提示框或菜单是否处于打开状态；二者位于最上层且为模态，打开期间下方的部件不响应鼠标。

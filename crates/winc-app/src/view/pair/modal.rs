@@ -19,7 +19,9 @@ use crate::app::App;
 use crate::app::pair::{FilePickerTab, PairBusy, PairFieldId, PairHit, PairModal, SourceKind};
 use crate::layout::pair::{PAIR_BUTTON_H, layout_delivery_modal};
 use crate::theme::{RADIUS_ROW, RADIUS_TAB};
-use crate::view::{center, ellipsize, icons, ui_text, ui_text_small};
+use crate::view::{
+    center, ellipsize, icons, label as text_label, mono_label, ui_text, ui_text_small,
+};
 
 /// 绘制当前打开中的结对模态对话框（若有）。
 pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>) {
@@ -72,16 +74,18 @@ fn draw_dialog_shell(
 
     let title_row = Rect::new(card.x + 20.0, card.y + 12.0, card.w - 68.0, 28.0);
     let shown = ellipsize(frame, title, app.fonts.ui + 2.0, title_row.w);
-    frame.text(
-        Font::ui(app.fonts.ui + 2.0),
-        (title_row.x, title_row.y + 4.0),
+    text_label(
+        frame,
+        app,
+        app.fonts.ui + 2.0,
+        (title_row.x, title_row),
         &shown,
         p.text,
         card,
     );
 
     let close_rect = Rect::new(card.right() - 44.0, card.y + 12.0, 28.0, 28.0);
-    let (mx, my) = app.mouse_position();
+    let (mx, my) = app.pair_mouse_position();
     if close_rect.contains(mx, my) {
         frame.rect_clipped(close_rect, RADIUS_ROW, p.hover, card);
     }
@@ -122,7 +126,7 @@ fn draw_employee_picker(app: &mut App, frame: &mut Frame<'_>, window: Rect, peer
 
     let start_y = content.y - app.pair.modal_scroll;
     let mut y = start_y;
-    let (mx, my) = app.mouse_position();
+    let (mx, my) = app.pair_mouse_position();
 
     for emp in &roster {
         let row = Rect::new(content.x, y, content.w, 46.0);
@@ -133,7 +137,8 @@ fn draw_employee_picker(app: &mut App, frame: &mut Frame<'_>, window: Rect, peer
             frame.rect_clipped(row, RADIUS_TAB, app.palette.hover, content);
         }
 
-        let badge = Rect::new(row.x + 8.0, row.y + 13.0, 20.0, 20.0);
+        let cy = row.y + row.h / 2.0;
+        let badge = Rect::new(row.x + 8.0, (cy - 11.0).round(), 22.0, 22.0);
         draw_employee_badge(app, frame, badge, emp.badge_index, &emp.initial(), content);
 
         let right_edge = if is_other {
@@ -268,7 +273,7 @@ fn draw_model_picker(app: &mut App, frame: &mut Frame<'_>, window: Rect) {
     let current = app.pair.employee_draft.model.clone();
     let start_y = content.y - app.pair.modal_scroll;
     let mut y = start_y;
-    let (mx, my) = app.mouse_position();
+    let (mx, my) = app.pair_mouse_position();
 
     for (model_id, label) in options {
         let row = Rect::new(content.x, y, content.w, 36.0);
@@ -321,7 +326,7 @@ fn draw_file_picker(app: &mut App, frame: &mut Frame<'_>, window: Rect) {
         (FilePickerTab::ProjectFiles, t!("pair-files-tab-project")),
         (FilePickerTab::LocalFile, t!("pair-files-tab-local")),
     ];
-    let (mx, my) = app.mouse_position();
+    let (mx, my) = app.pair_mouse_position();
     for (idx, (tab, label)) in tabs.into_iter().enumerate() {
         let r = Rect::new(inner.x + idx as f32 * (sw + 2.0), inner.y, sw, inner.h);
         let active = app.pair.form.file_picker_tab == tab;
@@ -625,7 +630,7 @@ fn draw_issue_picker(app: &mut App, frame: &mut Frame<'_>, window: Rect) {
     let selected_num = app.pair.form.selected_issue.as_ref().map(|i| i.number);
     let start_y = list_view.y - app.pair.modal_scroll;
     let mut ly = start_y;
-    let (mx, my) = app.mouse_position();
+    let (mx, my) = app.pair_mouse_position();
 
     for it in issues {
         let row = Rect::new(list_view.x, ly, list_view.w, 42.0);
@@ -741,9 +746,11 @@ fn draw_source_preview(app: &mut App, frame: &mut Frame<'_>, window: Rect, kind:
     for line in body.lines().take(500) {
         if ly + lh >= body_view.y && ly <= body_view.bottom() {
             let shown = ellipsize(frame, line, app.fonts.code.min(12.5), body_view.w);
-            frame.text(
-                Font::mono(app.fonts.code.min(12.5)),
-                (body_view.x, ly),
+            mono_label(
+                frame,
+                app,
+                app.fonts.code.min(12.5),
+                (body_view.x, Rect::new(body_view.x, ly, body_view.w, lh)),
                 &shown,
                 app.palette.text,
                 body_view,
@@ -837,7 +844,7 @@ fn draw_delivery_modal(app: &mut App, frame: &mut Frame<'_>, window: Rect) {
         app.palette.text,
         layout.card,
     );
-    let (mx, my) = app.mouse_position();
+    let (mx, my) = app.pair_mouse_position();
     if layout.close.contains(mx, my) {
         frame.rect_clipped(layout.close, RADIUS_ROW, app.palette.hover, layout.card);
     }
@@ -1047,9 +1054,11 @@ fn draw_delivery_test_output(
     for line in combined.lines().take(200) {
         if y + lh >= view.y && y <= view.bottom() {
             let shown = ellipsize(frame, line, app.fonts.code.min(12.0), view.w - 16.0);
-            frame.text(
-                Font::mono(app.fonts.code.min(12.0)),
-                (view.x + 8.0, y),
+            mono_label(
+                frame,
+                app,
+                app.fonts.code.min(12.0),
+                (view.x + 8.0, Rect::new(view.x + 8.0, y, view.w - 16.0, lh)),
                 &shown,
                 if test_res.passed {
                     app.palette.text_muted
@@ -1103,7 +1112,7 @@ fn draw_delivery_files_list(
     }
 
     let mut y = header.bottom() + 6.0;
-    let (mx, my) = app.mouse_position();
+    let (mx, my) = app.pair_mouse_position();
     for file in &preview.changed_files {
         let row = Rect::new(view.x + 4.0, y, view.w - 8.0, 22.0);
         y += 24.0;
@@ -1195,9 +1204,11 @@ fn draw_delivery_diff_view(
                 frame.rect_clipped(Rect::new(body.x, y, body.w, lh), 2.0, bg, body);
             }
             let shown = ellipsize(frame, line, app.fonts.code.min(12.0), body.w - 8.0);
-            frame.text(
-                Font::mono(app.fonts.code.min(12.0)),
-                (body.x + 4.0, y),
+            mono_label(
+                frame,
+                app,
+                app.fonts.code.min(12.0),
+                (body.x + 4.0, Rect::new(body.x + 4.0, y, body.w - 8.0, lh)),
                 &shown,
                 fg,
                 body,

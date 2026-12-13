@@ -55,6 +55,7 @@ impl App {
             }
         }
         self.pointer.mouse = (x, y);
+        self.pair_on_mouse_move(old_x, old_y, x, y);
         self.update_scrollbar_hover(x, y);
         self.track_pdf_tools(x, y);
         // 在语言提示卡片中拖动选择文字：悬停的目标不变，卡片保持显示。

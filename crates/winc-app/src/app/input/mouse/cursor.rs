@@ -83,6 +83,15 @@ impl App {
             self.set_cursor_icon(icon);
             return;
         }
+        // Agent 结对弹窗、主编辑岛配置页与结对侧栏：仅输入框显示文本光标，其余位置显示箭头
+        // （保留窗口边缘与侧栏分隔条的调整大小指针优先级）。
+        if !matches!(self.pointer.hover, Hover::ResizeEdge(_))
+            && !self.on_sidebar_splitter(x, y)
+            && let Some(icon) = self.pair_cursor_icon(x, y)
+        {
+            self.set_cursor_icon(icon);
+            return;
+        }
 
         // 语言提示卡片上：链接显示手形，文字显示文本光标，其余位置显示箭头。
         if let Some(icon) = self.lsp_tip_cursor(x, y) {

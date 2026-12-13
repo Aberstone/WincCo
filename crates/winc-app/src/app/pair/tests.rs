@@ -391,3 +391,200 @@ fn config_pair_enabled_defaults_true_and_parses_toggle() {
     assert!(problems.is_empty(), "unexpected problems: {problems:?}");
     assert_eq!(parsed.module_pair, Some(false));
 }
+
+#[test]
+fn pair_caption_controls_include_main_island_tabs_and_running_peer_pills() {
+    use super::{PairHit, PairMainPage, PairSnapshot};
+    use crate::app::App;
+    use wincco_pair::{DualTrackState, PairSessionState};
+
+    let mut app = App::for_test(
+        winc_editor::Editor::default(),
+        winc_config::Config::default(),
+    );
+    app.layout.window = Rect::new(0.0, 0.0, 1280.0, 800.0);
+    app.relayout();
+
+    // 1. 主编辑岛「发起结对」顶栏标签应列入 caption_controls，防止被 Win32 HTCAPTION 吞掉点击。
+    app.pair.main_page = PairMainPage::Create;
+    let tab_create = Rect::new(320.0, 13.0, 100.0, 26.0);
+    let tab_agents = Rect::new(424.0, 13.0, 92.0, 26.0);
+    app.pair
+        .push_hit(tab_create, PairHit::OpenMainPage(PairMainPage::Create));
+    app.pair
+        .push_hit(tab_agents, PairHit::OpenMainPage(PairMainPage::Employee));
+    let controls = app.caption_controls();
+    assert!(controls.contains(&tab_create));
+    assert!(controls.contains(&tab_agents));
+    // 顶栏右侧空白仍可用于双击最大化与拖拽窗口。
+    assert!(app.title_bar_double_click_zooms(900.0));
+
+    // 2. 运行态下顶栏伙伴跟随胶囊也必须列入 caption_controls。
+    app.pair.main_page = PairMainPage::Editor;
+    app.pair.snapshot = Some(PairSnapshot {
+        dev_worktree: PathBuf::from("dev"),
+        base_oid: "abc1234".to_owned(),
+        target_branch: "feat/test".to_owned(),
+        agent_a_name: "凌风".to_owned(),
+        agent_a_role: String::new(),
+        agent_a_badge: 5,
+        agent_a_preset: AgentPreset::Codex,
+        agent_a_model: None,
+        agent_b_name: "织雾".to_owned(),
+        agent_b_role: String::new(),
+        agent_b_badge: 4,
+        agent_b_preset: AgentPreset::Agy,
+        agent_b_model: None,
+        state: PairSessionState::Active,
+        dual_track: DualTrackState::default(),
+        presences: [
+            PeerPresence::idle(PairPeer::AgentA, "凌风"),
+            PeerPresence::idle(PairPeer::AgentB, "织雾"),
+        ],
+        timeline: Vec::new(),
+        preview: None,
+    });
+    let pill_a = Rect::new(980.0, 14.0, 72.0, 22.0);
+    let pill_b = Rect::new(1058.0, 14.0, 72.0, 22.0);
+    app.pair.top_bar_pills = vec![(pill_a, PairPeer::AgentA), (pill_b, PairPeer::AgentB)];
+    let live_controls = app.caption_controls();
+    assert!(live_controls.contains(&pill_a));
+    assert!(live_controls.contains(&pill_b));
+}
+
+#[test]
+fn pair_cursor_icon_and_hover_redraw_work_on_main_island_and_modals() {
+    use super::{PairFieldId, PairHit, PairMainPage, PairModal};
+    use crate::app::App;
+    use winit::window::CursorIcon;
+
+    let mut app = App::for_test(
+        winc_editor::Editor::default(),
+        winc_config::Config::default(),
+    );
+    app.layout.window = Rect::new(0.0, 0.0, 1280.0, 800.0);
+    app.layout.top_bar = Rect::new(303.0, 6.0, 971.0, 40.0);
+    app.layout.editor = Rect::new(303.0, 46.0, 971.0, 728.0);
+    app.pair.main_page = PairMainPage::Create;
+    app.pointer.cursor_inside = true;
+
+    let field_rect = Rect::new(360.0, 120.0, 400.0, 110.0);
+    let btn_rect = Rect::new(660.0, 520.0, 100.0, 30.0);
+    app.pair
+        .push_hit(field_rect, PairHit::Field(PairFieldId::Requirement));
+    app.pair.push_hit(btn_rect, PairHit::SubmitCreate);
+
+    // 输入框显示 Text，按钮与主岛空白区域显示 Default（绝不能错误显示 I-beam）。
+    assert_eq!(app.pair_cursor_icon(400.0, 150.0), Some(CursorIcon::Text));
+    assert_eq!(
+        app.pair_cursor_icon(700.0, 535.0),
+        Some(CursorIcon::Default)
+    );
+    assert_eq!(
+        app.pair_cursor_icon(500.0, 350.0),
+        Some(CursorIcon::Default)
+    );
+
+    // 鼠标移入按钮时立即触发重绘，移出按钮时也立即触发重绘。
+    app.frame.dirty = false;
+    app.pair_on_mouse_move(500.0, 350.0, 700.0, 535.0);
+    assert!(app.frame.dirty);
+
+    app.frame.dirty = false;
+    app.pair_on_mouse_move(700.0, 535.0, 500.0, 350.0);
+    assert!(app.frame.dirty);
+
+    // 模态框打开时非输入框区域返回 Default。
+    app.pair.modal = Some(PairModal::ModelPicker);
+    assert_eq!(
+        app.pair_cursor_icon(500.0, 350.0),
+        Some(CursorIcon::Default)
+    );
+}
+
+#[test]
+fn pair_cancel_employee_restores_draft_and_closes_agent_page() {
+    use super::{EmployeeDraft, PairHit, PairMainPage, PairSnapshot};
+    use crate::app::App;
+    use wincco_pair::{DualTrackState, PairSessionState};
+
+    let mut app = App::for_test(
+        winc_editor::Editor::default(),
+        winc_config::Config::default(),
+    );
+    app.pair.roster = super::roster::default_employees();
+    app.pair.roster_loaded = true;
+    let first = app.pair.roster[0].clone();
+    app.pair.employee_draft = EmployeeDraft::from_employee(&first);
+    app.pair.employee_draft.name.set_text("临时改名");
+    app.pair.main_page = PairMainPage::Employee;
+
+    // 空闲态点击取消：恢复原名称并关闭 Agent 配置页回到「发起结对」。
+    app.execute_pair_hit(PairHit::CancelEmployee, 0.0, 0.0);
+    assert_eq!(app.pair.main_page, PairMainPage::Create);
+    assert_eq!(app.pair.employee_draft.name.text(), first.name);
+
+    // 存在活跃结对会话时点击取消：关闭 Agent 配置页返回实时代码编辑器。
+    app.pair.snapshot = Some(PairSnapshot {
+        dev_worktree: PathBuf::from("dev"),
+        base_oid: "abc1234".to_owned(),
+        target_branch: "feat/test".to_owned(),
+        agent_a_name: "凌风".to_owned(),
+        agent_a_role: String::new(),
+        agent_a_badge: 5,
+        agent_a_preset: AgentPreset::Codex,
+        agent_a_model: None,
+        agent_b_name: "织雾".to_owned(),
+        agent_b_role: String::new(),
+        agent_b_badge: 4,
+        agent_b_preset: AgentPreset::Agy,
+        agent_b_model: None,
+        state: PairSessionState::Active,
+        dual_track: DualTrackState::default(),
+        presences: [
+            PeerPresence::idle(PairPeer::AgentA, "凌风"),
+            PeerPresence::idle(PairPeer::AgentB, "织雾"),
+        ],
+        timeline: Vec::new(),
+        preview: None,
+    });
+    app.pair.main_page = PairMainPage::Employee;
+    app.execute_pair_hit(PairHit::CancelEmployee, 0.0, 0.0);
+    assert_eq!(app.pair.main_page, PairMainPage::Editor);
+}
+
+#[test]
+fn short_quota_summary_falls_back_to_weekly_window_without_duplication() {
+    use super::PairState;
+    use wincco_agent::{AgentKind, HarnessTelemetry, QuotaWindow};
+
+    let mut state = PairState::default();
+    let codex_emp = super::roster::default_employees()
+        .into_iter()
+        .find(|e| e.harness == AgentPreset::Codex)
+        .unwrap();
+
+    // 仅含周窗口（无 5h 窗口）的 Codex 订阅：侧栏应回退显示「周余 99%」，且标记为回退防止双份重复。
+    state.codex_telemetry = Some(HarnessTelemetry {
+        kind: AgentKind::Codex,
+        installed: true,
+        signed_in: true,
+        version: Some("0.1.0".to_owned()),
+        plan_label: Some("ChatGPT Pro".to_owned()),
+        account_email: None,
+        credits_label: None,
+        quotas: vec![QuotaWindow {
+            label: "周配额".to_owned(),
+            remaining_percent: 99.0,
+            reset_in: Some("6d 2h 后重置".to_owned()),
+            reset_epoch_secs: None,
+        }],
+        models: Vec::new(),
+        error: None,
+    });
+
+    let (text, warn, is_weekly_fallback) = state.short_quota_summary_with_kind(&codex_emp);
+    assert_eq!(text, "周余 99%");
+    assert!(!warn);
+    assert!(is_weekly_fallback);
+}
