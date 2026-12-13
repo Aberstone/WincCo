@@ -30,6 +30,6 @@ pub use crdt::{CrdtDoc, CrdtOp, OpId, ReplicaSite, diff_to_ops};
 pub use error::PairError;
 pub use sandbox::{
     ChangedFile, ChangedFileKind, CommandCheckResult, DEFAULT_VERIFY_TIMEOUT, DeliveredBranch,
-    DeliveryPreview, PairSandbox,
+    DeliveryPreview, PairSandbox, RETIRED_MARKER_FILE,
 };
 pub use sync::{FileLineEnding, SiteEditSpan, SyncEngine, SyncMetrics, SyncOutcome};

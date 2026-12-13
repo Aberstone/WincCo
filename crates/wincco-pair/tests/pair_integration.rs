@@ -21,8 +21,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use wincco_pair::{
     ChangedFileKind, CrdtDoc, CrdtOp, JumpLocation, OpId, PairAgent, PairAgentEvent, PairError,
     PairPeer, PairSandbox, PairSession, PairSessionConfig, PairSessionState, PeerActivityKind,
-    PeerIntentKind, RelayPolicy, ReplicaSite, SelectionContext, SyncEngine, SyncOutcome,
-    TargetPeer, TimelineEventKind, build_initial_framing_prompt, diff_to_ops, extract_peer_intents,
+    PeerIntentKind, RETIRED_MARKER_FILE, RelayPolicy, ReplicaSite, SelectionContext, SyncEngine,
+    SyncOutcome, TargetPeer, TimelineEventKind, build_initial_framing_prompt, diff_to_ops,
+    extract_peer_intents,
 };
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -110,12 +111,13 @@ fn init_temp_repo(dir: &Path, files: &[(&str, &[u8])]) -> String {
     run_git(dir, &["rev-parse", "HEAD"])
 }
 
-/// 测试用可脚本化模拟智能体，记录收到的 `prompt`、`steer` 与 `cancel` 调用。
+/// 测试用可脚本化模拟智能体，记录收到的 `prompt`、`steer`、`cancel` 与 `shutdown` 调用。
 #[derive(Debug, Default)]
 struct MockAgentState {
     prompts: Vec<String>,
     steers: Vec<(String, bool)>,
     cancelled: usize,
+    shutdown_count: usize,
     turn_active: bool,
     events: VecDeque<PairAgentEvent>,
 }
@@ -142,6 +144,10 @@ impl MockAgentHandle {
 
     fn cancelled_count(&self) -> usize {
         self.0.lock().unwrap().cancelled
+    }
+
+    fn shutdown_count(&self) -> usize {
+        self.0.lock().unwrap().shutdown_count
     }
 }
 
@@ -188,6 +194,12 @@ impl PairAgent for MockPairAgent {
 
     fn is_turn_active(&self) -> bool {
         self.state.0.lock().unwrap().turn_active
+    }
+
+    fn shutdown(&mut self) {
+        let mut guard = self.state.0.lock().unwrap();
+        guard.shutdown_count += 1;
+        guard.turn_active = false;
     }
 }
 
@@ -1591,4 +1603,392 @@ fn sync_engine_isolates_dot_wincco_and_injected_root_co_soul_from_sync_and_deliv
         &["show", "--name-only", "--format=", &delivered.commit_oid],
     );
     assert_eq!(committed_files.trim(), "src/app.rs");
+}
+
+/// 在指定目录启动一个直接持工作目录句柄的子进程（复现 Windows 上运行中进程锁住 `cwd` 的真实场景）。
+fn spawn_cwd_holder(dir: &Path) -> std::process::Child {
+    let mut cmd = if cfg!(windows) {
+        let mut c = Command::new("ping.exe");
+        c.args(["-n", "30", "127.0.0.1"]);
+        c
+    } else {
+        let mut c = Command::new("sleep");
+        c.arg("30");
+        c
+    };
+    cmd.current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.spawn().expect("启动目录占用测试子进程失败")
+}
+
+/// 持有真实子进程 `cwd` 锁并在 `shutdown()` 时同步终止释放的模拟智能体。
+struct CwdLockingAgent {
+    cwd: PathBuf,
+    child: Option<std::process::Child>,
+    shutdown_before_dir_removed: Arc<Mutex<Option<bool>>>,
+    turn_active: bool,
+}
+
+impl CwdLockingAgent {
+    fn new(cwd: PathBuf) -> (Self, Arc<Mutex<Option<bool>>>) {
+        let child = spawn_cwd_holder(&cwd);
+        let flag = Arc::new(Mutex::new(None));
+        (
+            Self {
+                cwd,
+                child: Some(child),
+                shutdown_before_dir_removed: flag.clone(),
+                turn_active: true,
+            },
+            flag,
+        )
+    }
+}
+
+impl Drop for CwdLockingAgent {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl PairAgent for CwdLockingAgent {
+    fn prompt(&mut self, _text: &str) -> Result<(), PairError> {
+        self.turn_active = true;
+        Ok(())
+    }
+
+    fn steer(&mut self, _text: &str, _interrupt: bool) -> Result<(), PairError> {
+        Ok(())
+    }
+
+    fn cancel(&mut self) -> Result<(), PairError> {
+        self.turn_active = false;
+        Ok(())
+    }
+
+    fn try_recv(&mut self) -> Option<PairAgentEvent> {
+        None
+    }
+
+    fn is_turn_active(&self) -> bool {
+        self.turn_active
+    }
+
+    fn shutdown(&mut self) {
+        // 验证在清理 `agent-a/`、`agent-b/` 之前就已经调用了 `shutdown()`。
+        *self.shutdown_before_dir_removed.lock().unwrap() = Some(self.cwd.exists());
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.turn_active = false;
+    }
+}
+
+#[test]
+fn pre_cleanup_agent_shutdown_releases_cwd_locks_on_delivery_and_cancel() {
+    let tmp = TempDirGuard::new("pre-cleanup-shutdown");
+    let repo = tmp.path().join("repo");
+    let storage = tmp.path().join("storage");
+    init_temp_repo(&repo, &[("src/app.rs", b"pub fn v() -> i32 { 1 }\n")]);
+
+    // 1. 交付路径：两位智能体分别持有 `agent-a/` 与 `agent-b/` 的真实 OS `cwd` 进程锁，
+    //    `try_deliver_branch` 必须先 `shutdown()` 释放句柄，随后干净删除整个沙盒目录。
+    let sandbox =
+        PairSandbox::create(&repo, None, "feature/shutdown-deliver", Some(&storage)).unwrap();
+    let storage_dir = sandbox.storage_dir().to_path_buf();
+    let (agent_a, flag_a) = CwdLockingAgent::new(sandbox.agent_a_dir().to_path_buf());
+    let (agent_b, flag_b) = CwdLockingAgent::new(sandbox.agent_b_dir().to_path_buf());
+
+    let mut session = PairSession::start(
+        sandbox,
+        Box::new(agent_a),
+        Box::new(agent_b),
+        PairSessionConfig::new("验证交付前先关闭智能体释放目录锁"),
+    )
+    .unwrap();
+    session.sync_engine_mut().start_watcher().unwrap();
+
+    fs::write(
+        session.sandbox().agent_a_dir().join("src/app.rs"),
+        "pub fn v() -> i32 { 2 }\n",
+    )
+    .unwrap();
+    session.request_finish(None).unwrap();
+
+    let delivered = session
+        .try_deliver_branch("feat: shutdown agents before cleanup")
+        .unwrap();
+    assert_eq!(delivered.target_branch, "feature/shutdown-deliver");
+    assert_eq!(*flag_a.lock().unwrap(), Some(true));
+    assert_eq!(*flag_b.lock().unwrap(), Some(true));
+    assert!(!session.sync_engine().is_watcher_running());
+    assert!(
+        !storage_dir.exists(),
+        "智能体在清理前已同步退出，沙盒目录应完整删除"
+    );
+
+    // 2. 取消路径：`cancel()` 与 `cancel_with_options(true)` 同样必须先 `shutdown()` 再清理。
+    let sandbox2 =
+        PairSandbox::create(&repo, None, "feature/shutdown-cancel", Some(&storage)).unwrap();
+    let storage_dir2 = sandbox2.storage_dir().to_path_buf();
+    let (agent_a2, flag_a2) = CwdLockingAgent::new(sandbox2.agent_a_dir().to_path_buf());
+    let (agent_b2, flag_b2) = CwdLockingAgent::new(sandbox2.agent_b_dir().to_path_buf());
+    let session2 = PairSession::start(
+        sandbox2,
+        Box::new(agent_a2),
+        Box::new(agent_b2),
+        PairSessionConfig::new("验证取消前先关闭智能体"),
+    )
+    .unwrap();
+    session2.cancel().unwrap();
+    assert_eq!(*flag_a2.lock().unwrap(), Some(true));
+    assert_eq!(*flag_b2.lock().unwrap(), Some(true));
+    assert!(!storage_dir2.exists());
+
+    let sandbox3 =
+        PairSandbox::create(&repo, None, "feature/shutdown-cancel-keep", Some(&storage)).unwrap();
+    let storage_dir3 = sandbox3.storage_dir().to_path_buf();
+    let dev_dir3 = sandbox3.dev_worktree().to_path_buf();
+    let agent_a_dir3 = sandbox3.agent_a_dir().to_path_buf();
+    let agent_b_dir3 = sandbox3.agent_b_dir().to_path_buf();
+    let (agent_a3, flag_a3) = CwdLockingAgent::new(agent_a_dir3.clone());
+    let (agent_b3, flag_b3) = CwdLockingAgent::new(agent_b_dir3.clone());
+    let session3 = PairSession::start(
+        sandbox3,
+        Box::new(agent_a3),
+        Box::new(agent_b3),
+        PairSessionConfig::new("验证取消时保留 dev-worktree"),
+    )
+    .unwrap();
+    session3.cancel_with_options(true).unwrap();
+    assert_eq!(*flag_a3.lock().unwrap(), Some(true));
+    assert_eq!(*flag_b3.lock().unwrap(), Some(true));
+    assert!(!agent_a_dir3.exists());
+    assert!(!agent_b_dir3.exists());
+    assert!(dev_dir3.is_dir());
+    assert!(storage_dir3.join(RETIRED_MARKER_FILE).is_file());
+
+    // 取消保护后由延迟 GC 回收。
+    assert_eq!(
+        PairSandbox::sweep_retired_sandboxes(&repo, Some(&storage), &[]),
+        1
+    );
+    assert!(!storage_dir3.exists());
+}
+
+#[test]
+fn delivery_succeeds_when_dev_worktree_is_kept_or_locked_and_deferred_sweep_reclaims_later() {
+    let tmp = TempDirGuard::new("keep-or-locked-dev");
+    let repo = tmp.path().join("repo");
+    let storage = tmp.path().join("storage");
+    init_temp_repo(&repo, &[("src/app.rs", b"pub fn v() -> i32 { 1 }\n")]);
+
+    // 同时创建一个活跃未退役沙盒，验证延迟 GC 绝不误删活跃会话。
+    let active_sandbox =
+        PairSandbox::create(&repo, None, "feature/active-untouched", Some(&storage)).unwrap();
+
+    // 场景 A：`keep_dev_worktree == true`（编辑器正打开 `dev-worktree/` 下的文件）。
+    let sandbox_keep =
+        PairSandbox::create(&repo, None, "feature/keep-dev", Some(&storage)).unwrap();
+    let storage_keep = sandbox_keep.storage_dir().to_path_buf();
+    let dev_keep = sandbox_keep.dev_worktree().to_path_buf();
+    let (agent_a, handle_a) = MockPairAgent::new();
+    let (agent_b, handle_b) = MockPairAgent::new();
+    let mut session_keep = PairSession::start(
+        sandbox_keep,
+        Box::new(agent_a),
+        Box::new(agent_b),
+        PairSessionConfig::new("验证保留已打开的 dev-worktree"),
+    )
+    .unwrap();
+
+    fs::write(
+        session_keep.sandbox().agent_a_dir().join("src/app.rs"),
+        "pub fn v() -> i32 { 10 }\n",
+    )
+    .unwrap();
+    session_keep.request_finish(None).unwrap();
+
+    let delivered_keep = session_keep
+        .try_deliver_branch_with_options(None, "feat: deliver while keeping dev-worktree", true)
+        .unwrap();
+    assert_eq!(delivered_keep.target_branch, "feature/keep-dev");
+    assert_eq!(handle_a.shutdown_count(), 1);
+    assert_eq!(handle_b.shutdown_count(), 1);
+    assert!(!session_keep.sandbox().agent_a_dir().exists());
+    assert!(!session_keep.sandbox().agent_b_dir().exists());
+    assert!(dev_keep.join("src/app.rs").is_file());
+    assert!(storage_keep.join(RETIRED_MARKER_FILE).is_file());
+
+    // 文件仍被编辑器打开受保护时，延迟 GC 必须跳过该 `dev-worktree/`。
+    let protected = vec![dev_keep.join("src/app.rs")];
+    assert_eq!(
+        PairSandbox::sweep_retired_sandboxes(&repo, Some(&storage), &protected),
+        0
+    );
+    assert!(dev_keep.join("src/app.rs").is_file());
+
+    // 场景 B：`keep_dev_worktree == false`，但外部进程正占用 `dev-worktree/` 目录句柄：
+    //        分支交付仍必须返回 `Ok(DeliveredBranch)`，绝不能因为清理锁报错！
+    let sandbox_locked =
+        PairSandbox::create(&repo, None, "feature/locked-dev", Some(&storage)).unwrap();
+    let storage_locked = sandbox_locked.storage_dir().to_path_buf();
+    let dev_locked = sandbox_locked.dev_worktree().to_path_buf();
+    let (agent_a2, _handle_a2) = MockPairAgent::new();
+    let (agent_b2, _handle_b2) = MockPairAgent::new();
+    let mut session_locked = PairSession::start(
+        sandbox_locked,
+        Box::new(agent_a2),
+        Box::new(agent_b2),
+        PairSessionConfig::new("验证外部锁占用 dev-worktree 时交付仍成功"),
+    )
+    .unwrap();
+
+    fs::write(
+        session_locked.sandbox().agent_a_dir().join("src/app.rs"),
+        "pub fn v() -> i32 { 20 }\n",
+    )
+    .unwrap();
+    session_locked.request_finish(None).unwrap();
+
+    // 在 `dev-worktree/` 上挂一个外部进程锁（Windows 上必然导致目录删除触发 `os error 32`）。
+    let mut dev_lock_holder = spawn_cwd_holder(&dev_locked);
+    let delivered_locked = session_locked
+        .try_deliver_branch_with_options(None, "feat: deliver despite locked dev-worktree", false)
+        .unwrap();
+    assert_eq!(delivered_locked.target_branch, "feature/locked-dev");
+    assert_eq!(
+        run_git(&repo, &["rev-parse", "refs/heads/feature/locked-dev"]),
+        delivered_locked.commit_oid
+    );
+    assert!(!session_locked.sandbox().agent_a_dir().exists());
+    assert!(!session_locked.sandbox().agent_b_dir().exists());
+    #[cfg(windows)]
+    {
+        assert!(dev_locked.is_dir());
+        assert!(storage_locked.join(RETIRED_MARKER_FILE).is_file());
+        // 外部锁仍存在时，延迟 GC 静默跳过且不报错。
+        assert_eq!(
+            PairSandbox::sweep_retired_sandboxes(&repo, Some(&storage), &protected),
+            0
+        );
+    }
+
+    // 释放外部锁并解除受保护路径后，延迟 GC 一次性回收所有已退役沙盒，且绝不触碰活跃沙盒。
+    let _ = dev_lock_holder.kill();
+    let _ = dev_lock_holder.wait();
+
+    let swept = PairSandbox::sweep_retired_sandboxes(&repo, Some(&storage), &[]);
+    assert!(swept >= 1);
+    assert!(!storage_keep.exists());
+    assert!(!storage_locked.exists());
+    assert!(
+        active_sandbox.dev_worktree().is_dir(),
+        "未写入退役墓碑的活跃沙盒绝不能被延迟 GC 清理"
+    );
+
+    active_sandbox.cleanup().unwrap();
+}
+
+#[test]
+fn branch_collision_and_idempotent_head_allow_rename_retry_without_empty_delivery() {
+    let tmp = TempDirGuard::new("branch-rename-retry");
+    let repo = tmp.path().join("repo");
+    let storage = tmp.path().join("storage");
+    let base_oid = init_temp_repo(&repo, &[("src/app.rs", b"pub fn v() -> i32 { 1 }\n")]);
+
+    // 场景 A：结对期间主仓库外部创建了同名分支 `feature/collide`，首次交付返回 `BranchAlreadyExists`
+    //        且保留监视器与智能体，改名为 `feature/collide-2` 重试后立即成功，无 `EmptyDelivery`。
+    let sandbox = PairSandbox::create(&repo, None, "feature/collide", Some(&storage)).unwrap();
+    let (agent_a, handle_a) = MockPairAgent::new();
+    let (agent_b, handle_b) = MockPairAgent::new();
+    let mut session = PairSession::start(
+        sandbox,
+        Box::new(agent_a),
+        Box::new(agent_b),
+        PairSessionConfig::new("验证分支重名后改名重试"),
+    )
+    .unwrap();
+    session.sync_engine_mut().start_watcher().unwrap();
+
+    fs::write(
+        session.sandbox().agent_a_dir().join("src/app.rs"),
+        "pub fn v() -> i32 { 100 }\n",
+    )
+    .unwrap();
+    session.request_finish(None).unwrap();
+
+    // 外部在主仓库抢先创建同名分支 `feature/collide`。
+    run_git(&repo, &["branch", "feature/collide", "HEAD"]);
+
+    let err = session.try_deliver_branch_with_options(None, "feat: first try", false);
+    assert!(matches!(err, Err(PairError::BranchAlreadyExists(ref b)) if b == "feature/collide"));
+    assert_eq!(session.state(), PairSessionState::ReadyForDelivery);
+    assert!(session.sync_engine().is_watcher_running());
+    assert_eq!(handle_a.shutdown_count(), 0);
+    assert_eq!(handle_b.shutdown_count(), 0);
+
+    // 改名后重试交付成功，且新分支在基线上仅有 1 个提交。
+    let delivered = session
+        .try_deliver_branch_with_options(
+            Some("feature/collide-2"),
+            "feat: renamed delivery succeeds",
+            false,
+        )
+        .unwrap();
+    assert_eq!(delivered.target_branch, "feature/collide-2");
+    assert_eq!(handle_a.shutdown_count(), 1);
+    assert_eq!(handle_b.shutdown_count(), 1);
+    assert_eq!(
+        run_git(&repo, &["rev-parse", "feature/collide-2^"]),
+        base_oid
+    );
+    assert_eq!(
+        run_git(&repo, &["log", "-1", "--format=%s", "feature/collide-2"]),
+        "feat: renamed delivery succeeds"
+    );
+
+    // 场景 B：幂等提交复用/修订 —— 若 `dev-worktree` 的 `HEAD` 已先于 `base_oid` 提交且工作区干净，
+    //        使用新目标分支名重试时仍能修订提交信息并创建分支，绝不误报 `EmptyDelivery`。
+    let mut sandbox_idem =
+        PairSandbox::create(&repo, None, "feature/idem", Some(&storage)).unwrap();
+    fs::write(
+        sandbox_idem.dev_worktree().join("src/app.rs"),
+        "pub fn v() -> i32 { 200 }\n",
+    )
+    .unwrap();
+    run_git(sandbox_idem.dev_worktree(), &["add", "-A"]);
+    run_git(
+        sandbox_idem.dev_worktree(),
+        &["commit", "-m", "chore: pre-committed head"],
+    );
+
+    let delivered_idem = sandbox_idem
+        .try_deliver_local_branch_with_options(
+            Some("feature/idem-renamed"),
+            "feat: amended idempotent commit",
+            false,
+        )
+        .unwrap();
+    assert_eq!(delivered_idem.target_branch, "feature/idem-renamed");
+    assert_eq!(
+        run_git(&repo, &["rev-parse", "feature/idem-renamed^"]),
+        base_oid
+    );
+    assert_eq!(
+        run_git(&repo, &["log", "-1", "--format=%s", "feature/idem-renamed"]),
+        "feat: amended idempotent commit"
+    );
+    assert!(run_git(&repo, &["show", "feature/idem-renamed:src/app.rs"]).contains("200"));
 }
