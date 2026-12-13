@@ -130,8 +130,6 @@ pub(crate) struct PairSnapshot {
     pub(crate) timeline: Vec<TimelineEntry>,
     /// 最近一次生成的交付验证预览。
     pub(crate) preview: Option<DeliveryPreview>,
-    /// 当前未解决的并发同步冲突路径列表。
-    pub(crate) conflicts: Vec<PathBuf>,
 }
 
 /// 后台线程发回界面线程的通知消息。
@@ -163,7 +161,6 @@ pub(crate) enum PairUiMessage {
         task_id: u64,
         snapshot: Box<PairSnapshot>,
         dev_paths_changed: Vec<PathBuf>,
-        new_conflicts: Vec<PathBuf>,
     },
     /// 指定任务的收尾验证完成，交付预览已就绪。
     FinishReady {
@@ -243,7 +240,6 @@ struct RunningPair {
     last_timeline_len: usize,
     last_presences: [PeerPresence; 2],
     last_dual_track: DualTrackState,
-    last_conflict_len: usize,
 }
 
 impl RunningPair {
@@ -264,12 +260,6 @@ impl RunningPair {
             presences: [pa.clone(), pb.clone()],
             timeline: self.session.timeline().to_vec(),
             preview: self.session.delivery_preview().cloned(),
-            conflicts: self
-                .session
-                .conflicts()
-                .into_iter()
-                .map(|c| c.rel_path)
-                .collect(),
         }
     }
 
@@ -279,16 +269,13 @@ impl RunningPair {
         let presences = [pa.clone(), pb.clone()];
         let dual_track = self.session.dual_track().clone();
         let timeline_len = self.session.timeline().len();
-        let conflict_len = self.session.conflicts().len();
         let changed = timeline_len != self.last_timeline_len
-            || conflict_len != self.last_conflict_len
             || presences != self.last_presences
             || dual_track != self.last_dual_track;
         if changed {
             self.last_timeline_len = timeline_len;
             self.last_presences = presences;
             self.last_dual_track = dual_track;
-            self.last_conflict_len = conflict_len;
         }
         changed
     }
@@ -490,7 +477,6 @@ fn run_worker(
                                         task_id,
                                         snapshot: Box::new(active.snapshot()),
                                         dev_paths_changed: Vec::new(),
-                                        new_conflicts: Vec::new(),
                                     },
                                 );
                             }
@@ -527,7 +513,6 @@ fn run_worker(
                                         task_id,
                                         snapshot: Box::new(active.snapshot()),
                                         dev_paths_changed: Vec::new(),
-                                        new_conflicts: Vec::new(),
                                     },
                                 );
                             }
@@ -805,7 +790,6 @@ fn start_pair_session(
     let presences = [pa.clone(), pb.clone()];
     let dual_track = session.dual_track().clone();
     let timeline_len = session.timeline().len();
-    let conflict_len = session.conflicts().len();
     Ok(RunningPair {
         session,
         employee_a,
@@ -814,11 +798,10 @@ fn start_pair_session(
         last_timeline_len: timeline_len,
         last_presences: presences,
         last_dual_track: dual_track,
-        last_conflict_len: conflict_len,
     })
 }
 
-/// 用户在 `dev-worktree/` 保存文件后立即通过 `ReplicaSite::Dev` 同步到 `agent-a/` 与 `agent-b/`。
+/// 用户在 `dev-worktree/` 保存文件后立即通过 `ReplicaSite::Dev` 无冲突 CRDT 同步到 `agent-a/` 与 `agent-b/`。
 fn sync_dev_saved(
     task_id: u64,
     active: &mut RunningPair,
@@ -835,19 +818,6 @@ fn sync_dev_saved(
         .sync_engine_mut()
         .sync_file_from(ReplicaSite::Dev, rel)
     {
-        Ok(SyncOutcome::Conflict(conflict)) => {
-            active.take_changed();
-            emit_ui(
-                ui_tx,
-                proxy,
-                PairUiMessage::Updated {
-                    task_id,
-                    snapshot: Box::new(active.snapshot()),
-                    dev_paths_changed: Vec::new(),
-                    new_conflicts: vec![conflict.rel_path],
-                },
-            );
-        }
         Ok(SyncOutcome::Synced { written_sites, .. }) => {
             let dev_paths_changed = if written_sites.contains(&ReplicaSite::Dev) {
                 vec![dev_root.join(rel)]
@@ -862,7 +832,6 @@ fn sync_dev_saved(
                         task_id,
                         snapshot: Box::new(active.snapshot()),
                         dev_paths_changed,
-                        new_conflicts: Vec::new(),
                     },
                 );
             }
@@ -888,12 +857,6 @@ fn poll_active_session(
     proxy: &Option<WindowProxy>,
 ) {
     let prev_timeline = active.session.timeline().len();
-    let prev_conflicts: Vec<PathBuf> = active
-        .session
-        .conflicts()
-        .into_iter()
-        .map(|c| c.rel_path)
-        .collect();
 
     let report = match active.session.poll() {
         Ok(report) => report,
@@ -928,16 +891,7 @@ fn poll_active_session(
         }
     }
 
-    let mut new_conflicts = Vec::new();
-    if report.new_conflicts > 0 {
-        for conflict in active.session.conflicts() {
-            if !prev_conflicts.contains(&conflict.rel_path) {
-                new_conflicts.push(conflict.rel_path);
-            }
-        }
-    }
-
-    if active.take_changed() || !dev_paths_changed.is_empty() || !new_conflicts.is_empty() {
+    if active.take_changed() || !dev_paths_changed.is_empty() {
         emit_ui(
             ui_tx,
             proxy,
@@ -945,7 +899,6 @@ fn poll_active_session(
                 task_id,
                 snapshot: Box::new(active.snapshot()),
                 dev_paths_changed,
-                new_conflicts,
             },
         );
     }

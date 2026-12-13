@@ -157,7 +157,7 @@ impl PairTaskTab {
         }
     }
 
-    /// 返回该标签是否存在尚未交付的活跃/验证/冲突会话（关闭前需要显式确认停止并清理沙盒）。
+    /// 返回该标签是否存在尚未交付的活跃/验证会话（关闭前需要显式确认停止并清理沙盒）。
     #[must_use]
     pub(crate) fn needs_close_confirmation(&self) -> bool {
         self.snapshot.is_some() || self.busy.is_some()
@@ -335,7 +335,7 @@ impl App {
         self.request_redraw();
     }
 
-    /// 点击标签内 `×` 关闭按钮：草稿或已交付标签直接关闭；运行/验证/冲突/待交付任务弹出确认框。
+    /// 点击标签内 `×` 关闭按钮：草稿或已交付标签直接关闭；运行/验证/待交付任务弹出确认框。
     pub(in crate::app) fn pair_request_close_tab(&mut self, task_id: u64) {
         let Some(tab) = self.pair.tab_by_id(task_id) else {
             return;

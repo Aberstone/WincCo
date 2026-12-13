@@ -30,7 +30,6 @@ pair-col-delivery = 交付
 pair-filter-all = 全部
 pair-filter-edit = 实际编辑活动
 pair-sync-ok = 同步正常
-pair-sync-conflicts = { $count } 处冲突
 
 # 发起结对表单
 pair-field-requirement-placeholder = 输入需求描述…
@@ -115,7 +114,6 @@ pair-tag-counterexample = 反例
 pair-tag-contract = 约定
 pair-tag-relay = 引导转发
 pair-tag-edit = 代码编辑
-pair-tag-conflict = 同步冲突
 pair-tag-user = 用户指令
 pair-tag-selection = 选区补充
 pair-tag-error = 错误
@@ -137,7 +135,6 @@ pair-delivery-btn-delivering = 正在交付…
 # 通知与校验错误
 pair-notice-delivered = 本地分支 { $branch }（@ { $sha }）已就绪，已切换回主仓库。
 pair-notice-aborted = 已中止 Agent 结对会话并清理临时沙盒目录。
-pair-notice-conflict = 同步引擎在 { $path } 检测到并发冲突，已保留双方内容，请点击时间线检查。
 pair-notice-employee-saved = 已保存「{ $name }」
 pair-notice-employee-removed = 已移除「{ $name }」
 

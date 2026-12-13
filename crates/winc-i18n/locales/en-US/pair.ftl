@@ -30,7 +30,6 @@ pair-col-delivery = Delivery
 pair-filter-all = All
 pair-filter-edit = Edits
 pair-sync-ok = In sync
-pair-sync-conflicts = { $count } conflicts
 
 # Create form
 pair-field-requirement-placeholder = Describe the task…
@@ -115,7 +114,6 @@ pair-tag-counterexample = Counterexample
 pair-tag-contract = Contract
 pair-tag-relay = Relay
 pair-tag-edit = Code Edit
-pair-tag-conflict = Conflict
 pair-tag-user = User
 pair-tag-selection = Selection
 pair-tag-error = Error
@@ -137,7 +135,6 @@ pair-delivery-btn-delivering = Delivering…
 # Notices & validation errors
 pair-notice-delivered = Local branch { $branch } (@ { $sha }) is ready; switched back to main repository.
 pair-notice-aborted = Agent pair session aborted and temporary sandbox cleaned up.
-pair-notice-conflict = Sync conflict detected in { $path }; both sides preserved. Click timeline to review.
 pair-notice-employee-saved = Saved "{ $name }"
 pair-notice-employee-removed = Removed "{ $name }"
 

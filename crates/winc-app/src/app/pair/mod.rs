@@ -66,7 +66,7 @@ pub(crate) enum PairTimelineFilter {
     All,
     /// 仅显示思考主导相关事件（方案、反例、约定、用户指令等）。
     Thought,
-    /// 仅显示实际编辑活动相关事件（代码编辑、同步冲突）。
+    /// 仅显示实际编辑活动相关事件（代码编辑）。
     Edit,
 }
 
@@ -253,8 +253,6 @@ pub(crate) enum PairHit {
     Reverify,
     /// 底部面板「实时结对 / 交付」：点击时间线条目定位上方主编辑器文件与行号。
     Jump(JumpLocation),
-    /// 底部面板「实时结对」：点击冲突条目在主编辑器打开冲突文件。
-    OpenConflict(PathBuf),
     /// 底部面板「交付」：点击变更文件在主编辑器打开该文件/差异。
     DeliveryOpenFile(PathBuf),
     /// 底部面板「交付」：恢复继续开发。
@@ -1149,14 +1147,8 @@ impl PairState {
     ) -> bool {
         match filter {
             PairTimelineFilter::All => true,
-            PairTimelineFilter::Thought => !matches!(
-                kind,
-                TimelineEventKind::CodeEdit { .. } | TimelineEventKind::SyncConflict { .. }
-            ),
-            PairTimelineFilter::Edit => matches!(
-                kind,
-                TimelineEventKind::CodeEdit { .. } | TimelineEventKind::SyncConflict { .. }
-            ),
+            PairTimelineFilter::Thought => !matches!(kind, TimelineEventKind::CodeEdit { .. }),
+            PairTimelineFilter::Edit => matches!(kind, TimelineEventKind::CodeEdit { .. }),
         }
     }
 
@@ -2183,7 +2175,6 @@ impl App {
                 task_id,
                 snapshot,
                 dev_paths_changed,
-                new_conflicts,
             } => {
                 let is_active_tab = self.pair.active_tab_id == task_id;
                 if let Some(tab) = self.pair.tab_by_id_mut(task_id) {
@@ -2191,15 +2182,6 @@ impl App {
                 }
                 if !dev_paths_changed.is_empty() {
                     self.pair_reload_synced_files(dev_paths_changed);
-                }
-                for conflict_rel in new_conflicts {
-                    self.notify(
-                        NoticeKind::Warning,
-                        t!(
-                            "pair-notice-conflict",
-                            path = conflict_rel.display().to_string()
-                        ),
-                    );
                 }
                 if is_active_tab && !self.settings.open && self.pair.follow.following().is_some() {
                     self.pair_apply_follow_jump();
@@ -2355,11 +2337,7 @@ impl App {
             return;
         };
         let instruction = tab.composer.text().trim().to_owned();
-        let has_conflicts = tab
-            .snapshot
-            .as_ref()
-            .is_some_and(|s| !s.conflicts.is_empty());
-        if instruction.is_empty() || tab.snapshot.is_none() || has_conflicts {
+        if instruction.is_empty() || tab.snapshot.is_none() {
             return;
         }
         let task_id = tab.id;
@@ -2766,7 +2744,7 @@ impl App {
                 self.pair_detach_follow();
                 self.pair_jump_to_rel(&loc.rel_path, loc.line);
             }
-            PairHit::OpenConflict(rel) | PairHit::DeliveryOpenFile(rel) => {
+            PairHit::DeliveryOpenFile(rel) => {
                 self.pair_detach_follow();
                 self.pair_jump_to_rel(&rel, 1);
             }

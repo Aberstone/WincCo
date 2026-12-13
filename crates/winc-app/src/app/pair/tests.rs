@@ -62,7 +62,6 @@ fn make_snapshot(branch: &str, state: PairSessionState) -> PairSnapshot {
         ],
         timeline: Vec::new(),
         preview: None,
-        conflicts: Vec::new(),
     }
 }
 
@@ -398,6 +397,10 @@ fn pair_i18n_keys_resolve_and_have_zero_anthropomorphic_terms() {
                     && !val.to_ascii_lowercase().contains("employee")
                     && !val.to_ascii_lowercase().contains("recruit"),
                 "用户可见文案不应包含拟人化术语：{line}"
+            );
+            assert!(
+                !val.contains("冲突") && !val.to_ascii_lowercase().contains("conflict"),
+                "纯无冲突 RGA CRDT 同步不应包含任何冲突提示文案：{line}"
             );
         }
     }

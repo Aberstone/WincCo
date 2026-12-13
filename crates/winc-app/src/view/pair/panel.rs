@@ -813,7 +813,7 @@ fn draw_create_col_branch(app: &mut App, frame: &mut Frame<'_>, col: Rect, col_i
     );
 }
 
-/// 阶段 2 · 左栏「实时结对」：两位可点击跟随的伙伴行 + 底部 CRDT 同步/冲突状态。
+/// 阶段 2 · 左栏「实时结对」：两位可点击跟随的伙伴行 + 底部 CRDT 自动收敛状态。
 fn draw_live_col_peers(app: &mut App, frame: &mut Frame<'_>, col: Rect, col_idx: usize) {
     let (header, body) = draw_column_header(app, frame, col, t!("pair-col-live"));
     let req_label = t!("pair-col-requirement");
@@ -913,31 +913,17 @@ fn draw_live_col_peers(app: &mut App, frame: &mut Frame<'_>, col: Rect, col_idx:
             y += row.h + 4.0;
         }
 
-        // 底部 CRDT 同步状态 / 冲突入口
+        // 底部纯无冲突 RGA CRDT 同步状态（永不出现手动冲突解决按钮）。
         let sync_row = Rect::new(body.x + pad_x, (body.bottom() - 32.0).max(y + 4.0), w, 26.0);
-        if let Some(first_conflict) = snap.conflicts.first().cloned() {
-            let label = t!("pair-sync-conflicts", count = snap.conflicts.len());
-            draw_ghost_button(
-                app,
-                frame,
-                sync_row,
-                &label,
-                app.palette.warning,
-                body,
-                HitLayer::Panel,
-                PairHit::OpenConflict(first_conflict),
-            );
-        } else {
-            ui_text_small(
-                frame,
-                app,
-                sync_row.x + 6.0,
-                sync_row,
-                t!("pair-sync-ok"),
-                app.palette.text_dim,
-                body,
-            );
-        }
+        ui_text_small(
+            frame,
+            app,
+            sync_row.x + 6.0,
+            sync_row,
+            t!("pair-sync-ok"),
+            app.palette.text_dim,
+            body,
+        );
     });
 }
 
@@ -1234,10 +1220,6 @@ fn draw_live_col_composer(app: &mut App, frame: &mut Frame<'_>, col: Rect, col_i
         app.palette.separator,
         body,
     );
-    let has_conflicts = app
-        .pair
-        .active_snapshot()
-        .is_some_and(|s| !s.conflicts.is_empty());
     let has_text = app
         .pair
         .active_tab()
@@ -1298,7 +1280,7 @@ fn draw_live_col_composer(app: &mut App, frame: &mut Frame<'_>, col: Rect, col_i
         send_rect,
         send_label,
         false,
-        !has_text || has_conflicts,
+        !has_text,
         action_bar,
         HitLayer::Panel,
         PairHit::SendComposer,
@@ -1309,7 +1291,7 @@ fn draw_live_col_composer(app: &mut App, frame: &mut Frame<'_>, col: Rect, col_i
         finish_rect,
         finish_label,
         true,
-        busy_finishing || has_conflicts,
+        busy_finishing,
         action_bar,
         HitLayer::Panel,
         PairHit::RequestFinish,
@@ -1746,9 +1728,6 @@ fn timeline_tag(
         }
         TimelineEventKind::CodeEdit { .. } | TimelineEventKind::ToolCall { .. } => {
             (t!("pair-tag-edit"), p.selected_inactive, p.git_modified)
-        }
-        TimelineEventKind::SyncConflict { .. } => {
-            (t!("pair-tag-conflict"), p.selected_inactive, p.error)
         }
         TimelineEventKind::UserPrompt => (t!("pair-tag-user"), p.selected_inactive, p.text),
         TimelineEventKind::SelectionSupplement { .. } => {
