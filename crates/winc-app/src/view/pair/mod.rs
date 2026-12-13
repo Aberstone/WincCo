@@ -1,4 +1,4 @@
-//! Agent 结对 CPUI 绘制模块：底部多标签面板、锚定下拉与弹窗、Zed 风格编辑器远端协同叠加层与顶栏伙伴胶囊。
+//! Agent 结对 CPUI 绘制模块：右侧多标签面板、锚定下拉与弹窗、Winc CPUI 实时协同编辑器叠加层与顶栏伙伴胶囊。
 //!
 //! 全部视觉元素严格复用 Winc 的 [`Palette`] 语义色、`badges` 主题自适应色板、[`ViewFonts`]、
 //! [`RADIUS_ISLAND`] / [`RADIUS_POPUP`] / [`RADIUS_ROW`] 与 `cpui-icons`。

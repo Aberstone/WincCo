@@ -1,4 +1,4 @@
-//! Zed 风格远端多人协同编辑器视觉效果（迁移至 Winc CPUI 设计语言）。
+//! Winc CPUI 实时协同编辑器视觉与跟随伙伴效果。
 //!
 //! 挂接在 `view::editor::draw_editor` 与 `view::editor::ruler::draw_editor_scrollbar` 之后，
 //! 在 `dev-worktree/` 活动文档上渲染四项核心协同效果：
@@ -21,7 +21,7 @@ use crate::layout::{Ruler, drawn_scroll_line};
 use crate::theme::{RADIUS_ISLAND, RADIUS_ROW};
 use crate::view::ui_text_small;
 
-/// 绘制 `dev-worktree/` 活动文档上的 Zed 风格协同叠加层与跟随模式边框环。
+/// 绘制 `dev-worktree/` 活动文档上的 Winc CPUI 实时协同叠加层与跟随伙伴边框环。
 pub(in crate::view) fn draw_pair_editor_overlay(app: &App, frame: &mut Frame<'_>, index: usize) {
     if !app.pair_active() {
         return;

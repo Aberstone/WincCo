@@ -1,6 +1,6 @@
 //! `app::pair` 单元测试（定稿右侧停靠架构 + 生命周期保护）：
 //! 1. `wincco-agent` -> `wincco-pair` 事件归一化、`steer` 模式映射与 Codex `service_tier` 透传；
-//! 2. Zed 风格「Follow Peer」自动跳转与手动滚动/点击/按键自动解除；
+//! 2. 实时协同跟随伙伴（Follow Peer）自动跳转与手动滚动/点击/按键自动解除；
 //! 3. 编辑器远端光标名牌胶囊防重叠布局与顶栏伙伴胶囊排布；
 //! 4. 右侧停靠多标签 `PairPanel` 几何排布（`40px` 顶栏共线、默认宽 `392`、6px `ColResize` 分隔条拖动与双击复位、
 //!    `GitPanel` 共存、无最大化、窗口右上角固定 `layout.pair_button` `(W - 140, 12, 28, 28)` 且状态栏无结对项）；

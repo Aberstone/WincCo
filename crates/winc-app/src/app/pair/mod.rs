@@ -8,7 +8,7 @@
 //!    「订阅与用量」（60fps 平滑旋转刷新图标 + 快速 `query_*_usage_only`），详情子页配置名称、颜色、客户端、
 //!    模型、原生推理强度、Codex `速度`（`service_tier` / `Fast`）与 `CO-SOUL.md`；
 //! 3. **主编辑岛协同叠加层（`editor_overlay` + `top_bar`）**：仅在活跃任务运行期间为主编辑岛中的
-//!    `dev-worktree/` 代码文档叠加 Zed 风格伙伴光标、姓名旗标、7% 编辑范围底色、滚动条刻度与顶栏跟随胶囊。
+//!    `dev-worktree/` 代码文档叠加 Winc CPUI 实时协同伙伴光标、姓名旗标、7% 编辑范围底色、滚动条刻度与顶栏跟随胶囊。
 
 pub(crate) mod adapter;
 pub(crate) mod follow;
