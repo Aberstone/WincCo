@@ -42,6 +42,15 @@ impl AgentPreset {
         }
     }
 
+    /// 返回面向配置界面「客户端」设置行的完整客户端名称（`Codex` / `Antigravity`）。
+    #[must_use]
+    pub(crate) const fn client_label(self) -> &'static str {
+        match self {
+            Self::Codex => "Codex",
+            Self::Agy => "Antigravity",
+        }
+    }
+
     /// 转换为 `wincco-agent` 的 [`AgentKind`]。
     #[must_use]
     pub(crate) const fn to_agent_kind(self) -> AgentKind {

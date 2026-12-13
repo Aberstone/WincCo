@@ -67,15 +67,26 @@ impl AgentEmployee {
         format!("{} · {}", self.display_name(), self.harness.label())
     }
 
-    /// 提取头像首字（中文取首字，拉丁取首字母大写）。
-    #[allow(dead_code, reason = "供即将接入的新版 Agent 员工列表头像徽章调用")]
+    /// 提取头像缩写（拉丁名称取前 2 字母大写，中文或其它文字取首字）。
     #[must_use]
     pub(crate) fn initial(&self) -> String {
-        self.display_name()
-            .chars()
-            .next()
-            .map(|c| c.to_uppercase().to_string())
-            .unwrap_or_else(|| "A".to_owned())
+        let name = self.display_name();
+        let mut chars = name.chars();
+        let Some(first) = chars.next() else {
+            return "·".to_owned();
+        };
+        if first.is_ascii_alphabetic() {
+            let mut s = String::new();
+            s.push(first.to_ascii_uppercase());
+            if let Some(second) = chars.next()
+                && second.is_ascii_alphanumeric()
+            {
+                s.push(second.to_ascii_uppercase());
+            }
+            s
+        } else {
+            first.to_uppercase().to_string()
+        }
     }
 }
 
@@ -176,7 +187,6 @@ pub(crate) fn sanitize_employee_id(raw: &str) -> String {
 }
 
 /// 基于候选名称在现有花名册中生成不重复的员工 ID。
-#[allow(dead_code, reason = "供即将接入的新版 Agent 员工招募对话框生成唯一 ID")]
 #[must_use]
 pub(crate) fn allocate_employee_id(base_name: &str, existing: &[AgentEmployee]) -> String {
     let base = sanitize_employee_id(base_name);

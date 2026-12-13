@@ -1,11 +1,12 @@
 //! 实时双智能体结对编程会话控制器与界面状态。
 //!
-//! 本模块以低侵入插件方式挂载到 [`App`]，提供三阶段完整生命周期：
-//! 1. **创建结对**：在侧栏或居中模态框中填写需求、选择 Agent A/B（`Codex` / `Agy`）、目标分支与可选验证命令；
-//! 2. **一起开发**：后台线程托管 [`wincco_pair::PairSession`]，实时同步 `dev-worktree/` 与两位伙伴副本，
-//!    驱动双轨状态（思考主导 + 实际编辑）、统一时间线跳转、代码选区补充以及 Zed 风格远端协同叠加层与跟随模式；
-//! 3. **完成开发 · 交付分支**：后台收尾收敛并执行验证命令，弹出交付预览对话框，支持「继续开发」或
-//!    「创建本地分支」并自动切回用户原始主仓库。
+//! 本模块以低侵入插件方式挂载到 [`App`]，采用 Winc 原生「左侧栏导航/运行态 + 主编辑岛配置/代码」分工：
+//! 1. **主编辑岛 · 发起结对（`PairMainPage::Create`）**：居中 `700px` Winc 设置风格纸面，支持组合需求输入
+//!    （原生多行文本 + 关联本地/项目/已打开文件 + GitHub Issue）、结对员工选择、基于/分支名称/验证命令；
+//! 2. **主编辑岛 · Agent 员工（`PairMainPage::Employee`）**：单行设置项（名称、颜色、客户端、模型、推理强度）、
+//!    真实订阅与用量（Codex / Antigravity 实时探测）以及单行 `CO-SOUL.md`（点击在 Winc 原生编辑区打开并热重载）；
+//! 3. **一起开发 & 完成交付**：左侧栏实时展示双轨筛选、统一时间线（员工真实姓名与徽章色）及选区补充框，
+//!    主编辑岛显示 `dev-worktree/` 实时代码与 Zed 风格远端伙伴光标/姓名旗标/顶栏跟随胶囊。
 
 pub(crate) mod adapter;
 pub(crate) mod follow;
@@ -17,14 +18,16 @@ pub(crate) mod sources;
 mod tests;
 
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use cpui_render::Rect;
 use winc_core::Lines;
 use winc_editor::Changes;
 use winc_i18n::t;
-use wincco_agent::HarnessTelemetry;
-use wincco_pair::{JumpLocation, PairPeer, PeerPresence, SelectionContext, TargetPeer};
+use wincco_agent::{HarnessTelemetry, format_reset_clock};
+use wincco_pair::{
+    JumpLocation, PairPeer, PeerPresence, SelectionContext, TargetPeer, TimelineEventKind,
+};
 use winit::event::{ElementState, KeyEvent, MouseButton};
 use winit::keyboard::{Key, NamedKey};
 
@@ -32,25 +35,81 @@ pub(crate) use adapter::AgentPreset;
 pub(crate) use follow::FollowController;
 pub(crate) use multiline::PairMultilineField;
 pub(crate) use roster::{
-    AgentEmployee, agents_root_dir, default_employees, delete_employee, employee_soul_path,
-    load_or_seed_roster, match_saved_employee_soul, save_employee,
+    AgentEmployee, agents_root_dir, allocate_employee_id, default_employees, delete_employee,
+    employee_soul_path, load_or_seed_roster, match_saved_employee_soul, save_employee,
 };
 pub(crate) use runtime::{PairCommand, PairRuntimeHandle, PairSnapshot, PairUiMessage};
 pub(crate) use sources::{
-    AttachedFile, GitHubIssueDetail, GitHubIssueSummary, RequirementTab,
-    assemble_requirement_brief, load_attached_file, suggested_branch_for_issue,
+    AttachedFile, GitHubIssueDetail, GitHubIssueSummary, assemble_requirement_brief,
+    load_attached_file, suggested_branch_for_issue,
 };
 
+use super::workspace::files::Pick;
 use super::{App, Focus, NoticeKind};
 use crate::field::TextField;
 use crate::layout::SidebarView;
 
-/// 结对模块中当前激活的模态对话框类型。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PairModal {
-    /// 第一阶段：「创建结对」居中对话框。
+/// 主编辑岛当前展示的结对页面。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum PairMainPage {
+    /// 原生代码编辑器（以及结对运行态的 `dev-worktree/` 协同编辑器 / `CO-SOUL.md` Markdown 标签）。
+    #[default]
+    Editor,
+    /// 主岛居中 `700px` 纸面：「发起结对」多来源需求配置页。
     Create,
-    /// 第三阶段：「完成开发 · 交付分支」验证预览对话框。
+    /// 主岛居中 `700px` 纸面：「Agent 员工」详情或招募页。
+    Employee,
+}
+
+/// 结对运行态侧栏时间线的轨道筛选状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum PairTimelineFilter {
+    /// 显示全部事件。
+    #[default]
+    All,
+    /// 仅显示思考主导相关事件（方案、反例、约定、用户指令等）。
+    Thought,
+    /// 仅显示实际编辑活动相关事件（代码编辑、同步冲突）。
+    Edit,
+}
+
+/// 「添加文件」选择器弹窗内的三个来源分段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum FilePickerTab {
+    /// 当前在 Winc 编辑器中打开的标签页。
+    #[default]
+    OpenTabs,
+    /// 当前仓库工作目录内的文本文件。
+    ProjectFiles,
+    /// 通过系统文件对话框挑选的本机文本文件。
+    LocalFile,
+}
+
+/// 来源预览或移除操作所指向的条目类别。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SourceKind {
+    /// 已关联的 GitHub Issue。
+    Issue,
+    /// 已关联的本地/项目文件在 `attached_files` 中的下标。
+    File(usize),
+}
+
+/// 结对模块中当前激活的模态对话框类型。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PairModal {
+    /// `460px`：为指定槽位选择结对员工。
+    EmployeePicker(PairPeer),
+    /// `460px`：为正在编辑的员工选择客户端可用模型。
+    ModelPicker,
+    /// `560px`：添加需求文件（打开的标签 / 项目文件 / 本地文件）。
+    FilePicker,
+    /// `560px`：检索并添加 GitHub Issue。
+    IssuePicker,
+    /// `560px`：只读查看单条已添加来源的正文。
+    SourcePreview(SourceKind),
+    /// `460px`：显式确认移除 Agent 员工。
+    ConfirmRemoveEmployee { id: String, name: String },
+    /// 完成开发 · 交付分支预览对话框。
     Delivery,
 }
 
@@ -68,30 +127,86 @@ pub(crate) enum PairBusy {
 /// 结对界面中可持有 [`Focus::Pair`] 的输入框标识。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum PairFieldId {
-    /// 创建表单：需求描述。
+    /// 主岛「发起结对」：多行需求描述。
     #[default]
     Requirement,
-    /// 创建表单：目标分支名。
+    /// 主岛「发起结对」：分支名称。
     TargetBranch,
-    /// 创建表单：可选验证命令。
+    /// 主岛「发起结对」：验证命令。
     VerifyCommand,
-    /// 侧栏底部：补充指令输入框。
+    /// 侧栏运行态底部：补充指令输入框。
     Composer,
     /// 交付预览模态框：提交信息输入框。
     CommitMessage,
+    /// 主岛「Agent 员工」：员工名称。
+    EmployeeName,
+    /// 「添加文件」选择器：路径过滤输入框。
+    FileFilter,
+    /// 「GitHub Issue」选择器：编号 / URL 输入框。
+    IssueQuery,
 }
 
-/// 结对界面中记录的可点击命中目标（侧栏与模态框共用）。
+/// 结对界面中记录的可点击命中目标（侧栏、主编辑岛与模态框共用）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PairHit {
     /// 聚焦指定输入框。
     Field(PairFieldId),
-    /// 切换 Agent A 预设（Codex / Agy）。
-    ToggleAgentA,
-    /// 切换 Agent B 预设（Codex / Agy）。
-    ToggleAgentB,
+    /// 切换主编辑岛页面（发起结对 / Agent 员工）。
+    OpenMainPage(PairMainPage),
+    /// 从配置页返回当前运行中的结对代码编辑器。
+    ReturnToLivePair,
+    /// 选中侧栏某位员工并在主岛打开详情。
+    SelectEmployee(String),
+    /// 进入主岛「招募 Agent 员工」空白表单（可选指定完成后自动填入的槽位）。
+    StartRecruit(Option<PairPeer>),
+    /// 打开指定结对槽位的员工选择弹窗。
+    OpenEmployeePicker(PairPeer),
+    /// 为指定槽位指派员工 ID。
+    AssignEmployee { peer: PairPeer, id: String },
+    /// 打开「添加文件」弹窗。
+    OpenFilePicker,
+    /// 切换「添加文件」弹窗中的来源分段。
+    SetFilePickerTab(FilePickerTab),
+    /// 关联指定路径的文件到本次需求。
+    AttachFilePath(PathBuf),
+    /// 打开系统原生文件选择器（`Pick::PairAttachment`）。
+    BrowseLocalFile,
+    /// 打开「GitHub Issue」弹窗。
+    OpenIssuePicker,
+    /// 按输入框中的引用拉取 GitHub Issue。
+    FetchIssueFromInput,
+    /// 点击列表中的某条开放 Issue 编号进行拉取关联。
+    FetchIssueNumber(u64),
+    /// 预览某项已添加来源。
+    PreviewSource(SourceKind),
+    /// 移除某项已添加来源。
+    RemoveSource(SourceKind),
     /// 提交创建结对表单。
     SubmitCreate,
+    /// 员工详情页：选择徽章颜色下标。
+    SetEmployeeBadge(usize),
+    /// 员工详情页：切换客户端（`Codex` / `Antigravity`）。
+    ToggleEmployeeClient,
+    /// 员工详情页：打开模型选择弹窗。
+    OpenModelPicker,
+    /// 员工详情页：选中某个模型（`None` 表示客户端默认）。
+    PickModel(Option<String>),
+    /// 员工详情页：循环切换推理强度。
+    CycleEmployeeEffort,
+    /// 手动刷新本机客户端订阅与用量遥测。
+    RefreshTelemetry,
+    /// 员工详情页：在 Winc 原生编辑区打开该员工的 `CO-SOUL.md` 标签页。
+    OpenEmployeeSoul,
+    /// 员工详情页：保存修改或完成招募。
+    SaveEmployee,
+    /// 员工详情页：取消修改。
+    CancelEmployee,
+    /// 员工详情页：点击明确的「移除」按钮，弹出确认框。
+    AskRemoveEmployee,
+    /// 确认移除员工弹窗：执行删除。
+    ConfirmRemoveEmployee,
+    /// 运行态侧栏：点击双轨行筛选/取消筛选时间线。
+    ToggleTimelineFilter(PairTimelineFilter),
     /// 关闭当前结对模态框。
     CloseModal,
     /// 打开「完成开发」验证交付流程。
@@ -102,7 +217,7 @@ pub(crate) enum PairHit {
     Jump(JumpLocation),
     /// 点击同步冲突条目（在编辑器中打开冲突文件以审阅合并）。
     OpenConflict(PathBuf),
-    /// 切换补充指令的目标伙伴（双方 / Agent A / Agent B）。
+    /// 切换补充指令的目标伙伴（双方 / 员工 A / 员工 B）。
     SetTarget(TargetPeer),
     /// 发送底部补充指令（有选区时连同选区上下文一并发送）。
     SendComposer,
@@ -118,23 +233,113 @@ pub(crate) enum PairHit {
     ModalScrim,
 }
 
-/// 第一阶段「创建结对」多来源需求表单状态。
+/// 「Agent 员工」详情/招募编辑草稿。
+#[derive(Debug, Clone)]
+pub(crate) struct EmployeeDraft {
+    /// `Some(id)` 编辑已有员工；`None` 表示招募新员工。
+    pub(crate) editing_id: Option<String>,
+    /// 若从某个结对槽位选择器点击「招募 Agent 员工」进入，招募完成后自动回填该槽位。
+    pub(crate) assign_to_slot: Option<PairPeer>,
+    /// 员工名称输入框。
+    pub(crate) name: TextField,
+    /// 员工角色定位（沿用后端字段保留）。
+    pub(crate) role_title: String,
+    /// 徽章色下标（`0..winc_config::BADGE_COLORS`）。
+    pub(crate) badge_index: usize,
+    /// 绑定的客户端（`Codex` / `Antigravity`）。
+    pub(crate) harness: AgentPreset,
+    /// 固定模型 ID（`None` 表示使用客户端默认）。
+    pub(crate) model: Option<String>,
+    /// 推理强度（`None` 表示默认）。
+    pub(crate) effort: Option<String>,
+    /// 灵魂文档内容缓存。
+    pub(crate) soul_markdown: String,
+    /// 校验失败时的简短错误提示。
+    pub(crate) error: Option<String>,
+}
+
+impl Default for EmployeeDraft {
+    fn default() -> Self {
+        Self::new_recruit(None, 0)
+    }
+}
+
+impl EmployeeDraft {
+    /// 从已有员工档案初始化编辑草稿。
+    #[must_use]
+    pub(crate) fn from_employee(emp: &AgentEmployee) -> Self {
+        let mut name = TextField::default();
+        name.set_text(&emp.name);
+        Self {
+            editing_id: Some(emp.id.clone()),
+            assign_to_slot: None,
+            name,
+            role_title: emp.role_title.clone(),
+            badge_index: emp.badge_index % winc_config::BADGE_COLORS,
+            harness: emp.harness,
+            model: emp.model.clone(),
+            effort: emp.effort.clone(),
+            soul_markdown: emp.soul_markdown.clone(),
+            error: None,
+        }
+    }
+
+    /// 创建空白招募草稿。
+    #[must_use]
+    pub(crate) fn new_recruit(assign_to_slot: Option<PairPeer>, badge_index: usize) -> Self {
+        Self {
+            editing_id: None,
+            assign_to_slot,
+            name: TextField::default(),
+            role_title: String::new(),
+            badge_index: badge_index % winc_config::BADGE_COLORS,
+            harness: AgentPreset::Codex,
+            model: None,
+            effort: Some("high".to_owned()),
+            soul_markdown: concat!(
+                "# 工作约定\n",
+                "\n",
+                "- 先确认验收条件，再提出可验证的方案。\n",
+                "- 仅在方案影响同伴时，发送简短提议或反例。\n",
+                "- 结束前说明改动范围、测试结果与剩余风险。\n",
+            )
+            .to_owned(),
+            error: None,
+        }
+    }
+
+    /// 构造用于预览头像/名称的临时员工对象。
+    #[must_use]
+    pub(crate) fn preview_employee(&self) -> AgentEmployee {
+        let raw_name = self.name.text().trim();
+        AgentEmployee {
+            id: self.editing_id.clone().unwrap_or_default(),
+            name: if raw_name.is_empty() {
+                "Agent".to_owned()
+            } else {
+                raw_name.to_owned()
+            },
+            role_title: self.role_title.clone(),
+            badge_index: self.badge_index % winc_config::BADGE_COLORS,
+            harness: self.harness,
+            model: self.model.clone(),
+            effort: self.effort.clone(),
+            soul_markdown: self.soul_markdown.clone(),
+        }
+    }
+}
+
+/// 第一阶段「发起结对」多来源需求表单状态。
 pub(crate) struct PairCreateForm {
-    /// 当前激活的需求来源标签页（描述 / 文件 / GitHub Issue）。
-    #[allow(
-        dead_code,
-        reason = "供即将接入的新版 Agent 结对多来源工作台切换标签页"
-    )]
-    pub(crate) tab: RequirementTab,
     /// 多行开发需求输入框。
     pub(crate) requirement: PairMultilineField,
     /// 已关联的本地参考文档/代码文件列表。
     pub(crate) attached_files: Vec<AttachedFile>,
+    /// 「添加文件」弹窗当前分段。
+    pub(crate) file_picker_tab: FilePickerTab,
+    /// 「添加文件」弹窗路径过滤框。
+    pub(crate) file_filter: TextField,
     /// GitHub Issue 检索输入框（`#123` / `owner/repo#123` / URL）。
-    #[allow(
-        dead_code,
-        reason = "供即将接入的新版 Agent 结对 GitHub Issue 来源标签页绑定"
-    )]
     pub(crate) issue_query: TextField,
     /// 当前仓库最近开放的 GitHub Issue 列表缓存。
     pub(crate) issues_list: Vec<GitHubIssueSummary>,
@@ -167,9 +372,10 @@ impl Default for PairCreateForm {
         let mut target_branch = TextField::default();
         target_branch.set_text("feature/pair-task");
         Self {
-            tab: RequirementTab::Description,
             requirement: PairMultilineField::new(),
             attached_files: Vec::new(),
+            file_picker_tab: FilePickerTab::OpenTabs,
+            file_filter: TextField::default(),
             issue_query: TextField::default(),
             issues_list: Vec::new(),
             selected_issue: None,
@@ -191,16 +397,22 @@ impl Default for PairCreateForm {
 pub(crate) struct PairState {
     /// 后台结对运行线程句柄（首次需要时按需启动）。
     runtime: Option<PairRuntimeHandle>,
+    /// 主编辑岛当前显示的结对视图页面。
+    pub(crate) main_page: PairMainPage,
     /// 持久化 Agent 员工花名册（首次打开结对视图时按需加载或播种）。
     pub(crate) roster: Vec<AgentEmployee>,
     /// 是否已从磁盘加载过员工花名册。
     pub(crate) roster_loaded: bool,
+    /// 主岛「Agent 员工」页面的当前编辑草稿。
+    pub(crate) employee_draft: EmployeeDraft,
     /// 最近一次后台探测得到的本机 Codex 订阅/配额/模型遥测。
     pub(crate) codex_telemetry: Option<HarnessTelemetry>,
     /// 最近一次后台探测得到的本机 Antigravity 订阅/配额/模型遥测。
     pub(crate) agy_telemetry: Option<HarnessTelemetry>,
-    /// 是否正在后台刷新本机 Harness 遥测。
+    /// 是否正在后台刷新本机客户端遥测。
     pub(crate) telemetry_loading: bool,
+    /// 「添加文件 -> 项目文件」缓存的 `(绝对路径, 相对展示路径)` 列表。
+    pub(crate) project_files: Vec<(PathBuf, String)>,
     /// 当前活跃结对会话的最新只读快照。
     pub(crate) snapshot: Option<PairSnapshot>,
     /// 结对启动前用户的主仓库根目录路径。
@@ -213,6 +425,8 @@ pub(crate) struct PairState {
     pub(crate) busy: Option<PairBusy>,
     /// 第一阶段创建表单。
     pub(crate) form: PairCreateForm,
+    /// 侧栏运行态时间线轨道筛选。
+    pub(crate) timeline_filter: PairTimelineFilter,
     /// 侧栏底部补充指令输入框。
     pub(crate) composer: TextField,
     /// 底部补充指令发送目标。
@@ -223,23 +437,28 @@ pub(crate) struct PairState {
     pub(crate) delivery_error: Option<String>,
     /// 当前处于焦点状态的结对输入框。
     pub(crate) active_field: PairFieldId,
-    /// 统一时间线的竖直滚动偏移（逻辑像素）。
+    /// 主岛纸面竖直滚动偏移与视口记录。
+    pub(crate) main_scroll: f32,
+    pub(crate) main_viewport: Rect,
+    pub(crate) main_content_h: f32,
+    /// 侧栏列表竖直滚动偏移与视口记录（空闲花名册和运行态时间线共用）。
     pub(crate) timeline_scroll: f32,
-    /// 交付预览差异区的竖直滚动偏移（逻辑像素）。
-    pub(crate) delivery_diff_scroll: f32,
-    /// 交付预览测试输出区的竖直滚动偏移（逻辑像素）。
-    pub(crate) delivery_test_scroll: f32,
-    /// 本帧侧栏时间线区域的矩形（用于滚轮命中）。
     pub(crate) timeline_viewport: Rect,
-    /// 本帧时间线内容总高度（用于滚动范围钳制）。
     pub(crate) timeline_content_h: f32,
-    /// 本帧交付模态框差异预览区域与内容高度。
+    /// 通用弹窗内容滚动偏移与视口记录（选择器 / 来源预览）。
+    pub(crate) modal_scroll: f32,
+    pub(crate) modal_viewport: Rect,
+    pub(crate) modal_content_h: f32,
+    /// 需求多行输入框本帧矩形（用于优先响应内部滚轮滚动）。
+    pub(crate) requirement_rect: Rect,
+    /// 交付预览差异区与测试输出区滚动状态。
+    pub(crate) delivery_diff_scroll: f32,
+    pub(crate) delivery_test_scroll: f32,
     pub(crate) delivery_diff_viewport: Rect,
     pub(crate) delivery_diff_content_h: f32,
-    /// 本帧交付模态框测试输出区域与内容高度。
     pub(crate) delivery_test_viewport: Rect,
     pub(crate) delivery_test_content_h: f32,
-    /// 本帧记录的侧栏与模态框可点击区域（靠后者命中优先级更高）。
+    /// 本帧记录的侧栏、主岛与模态框可点击区域（靠后者命中优先级更高）。
     pub(crate) hits: Vec<(Rect, PairHit)>,
     /// 本帧记录的顶栏伙伴在场胶囊区域。
     pub(crate) top_bar_pills: Vec<(Rect, PairPeer)>,
@@ -249,27 +468,38 @@ impl Default for PairState {
     fn default() -> Self {
         Self {
             runtime: None,
+            main_page: PairMainPage::Editor,
             roster: Vec::new(),
             roster_loaded: false,
+            employee_draft: EmployeeDraft::default(),
             codex_telemetry: None,
             agy_telemetry: None,
             telemetry_loading: false,
+            project_files: Vec::new(),
             snapshot: None,
             original_repo_root: None,
             follow: FollowController::default(),
             modal: None,
             busy: None,
             form: PairCreateForm::default(),
+            timeline_filter: PairTimelineFilter::All,
             composer: TextField::default(),
             composer_target: TargetPeer::Both,
             commit_message: TextField::default(),
             delivery_error: None,
             active_field: PairFieldId::Requirement,
+            main_scroll: 0.0,
+            main_viewport: Rect::default(),
+            main_content_h: 0.0,
             timeline_scroll: 0.0,
-            delivery_diff_scroll: 0.0,
-            delivery_test_scroll: 0.0,
             timeline_viewport: Rect::default(),
             timeline_content_h: 0.0,
+            modal_scroll: 0.0,
+            modal_viewport: Rect::default(),
+            modal_content_h: 0.0,
+            requirement_rect: Rect::default(),
+            delivery_diff_scroll: 0.0,
+            delivery_test_scroll: 0.0,
             delivery_diff_viewport: Rect::default(),
             delivery_diff_content_h: 0.0,
             delivery_test_viewport: Rect::default(),
@@ -285,7 +515,10 @@ impl PairState {
     pub(crate) fn clear_hits(&mut self) {
         self.hits.clear();
         self.top_bar_pills.clear();
+        self.main_viewport = Rect::default();
         self.timeline_viewport = Rect::default();
+        self.modal_viewport = Rect::default();
+        self.requirement_rect = Rect::default();
         self.delivery_diff_viewport = Rect::default();
         self.delivery_test_viewport = Rect::default();
     }
@@ -317,6 +550,9 @@ impl PairState {
             PairFieldId::VerifyCommand => &mut self.form.verify_command,
             PairFieldId::Composer => &mut self.composer,
             PairFieldId::CommitMessage => &mut self.commit_message,
+            PairFieldId::EmployeeName => &mut self.employee_draft.name,
+            PairFieldId::FileFilter => &mut self.form.file_filter,
+            PairFieldId::IssueQuery => &mut self.form.issue_query,
         }
     }
 
@@ -334,9 +570,7 @@ impl PairState {
             PairPeer::AgentB => (&self.form.selected_employee_b, self.form.agent_b),
         };
         if let Some(found) = self.employee_by_id(selected_id) {
-            let mut emp = found.clone();
-            emp.harness = fallback_preset;
-            return emp;
+            return found.clone();
         }
         let defaults = default_employees();
         let idx = usize::from(peer == PairPeer::AgentB);
@@ -361,27 +595,257 @@ impl PairState {
         }
     }
 
-    /// 返回指定伙伴的展示名称（例如 `"凌风 · Codex"` 或 `"A · Codex"`）。
+    /// 返回指定伙伴的真实姓名（用于顶栏跟随胶囊、编辑器远端姓名旗标、双轨、时间线与补充指令分段按钮）。
+    #[must_use]
+    pub(crate) fn peer_display_name(&self, peer: PairPeer) -> String {
+        if let Some(snap) = &self.snapshot {
+            let name = match peer {
+                PairPeer::AgentA => snap.agent_a_name.trim(),
+                PairPeer::AgentB => snap.agent_b_name.trim(),
+            };
+            if !name.is_empty() {
+                return name.to_owned();
+            }
+            let preset = match peer {
+                PairPeer::AgentA => snap.agent_a_preset,
+                PairPeer::AgentB => snap.agent_b_preset,
+            };
+            return preset.peer_badge_label(peer);
+        }
+        self.resolve_selected_employee(peer)
+            .display_name()
+            .to_owned()
+    }
+
+    /// 返回指定伙伴用于顶栏胶囊与编辑器旗标的简洁标签（员工真实姓名）。
     #[must_use]
     pub(crate) fn peer_pill_label(&self, peer: PairPeer) -> String {
-        if let Some(snap) = &self.snapshot {
-            let (name, preset) = match peer {
-                PairPeer::AgentA => (snap.agent_a_name.as_str(), snap.agent_a_preset),
-                PairPeer::AgentB => (snap.agent_b_name.as_str(), snap.agent_b_preset),
-            };
-            if name.trim().is_empty() {
-                preset.peer_badge_label(peer)
-            } else {
-                format!("{} · {}", name.trim(), preset.label())
-            }
-        } else {
-            let preset = match peer {
-                PairPeer::AgentA => self.form.agent_a,
-                PairPeer::AgentB => self.form.agent_b,
-            };
-            preset.peer_badge_label(peer)
+        self.peer_display_name(peer)
+    }
+
+    /// 根据当前草稿内容生成一个简洁的标题，用于左侧栏「结对任务」草稿行。
+    #[must_use]
+    pub(crate) fn draft_title(&self) -> String {
+        if let Some(issue) = &self.form.selected_issue {
+            return format!("#{} · {}", issue.number, issue.title);
+        }
+        if let Some(line) = self
+            .form
+            .requirement
+            .text()
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+        {
+            return line.to_owned();
+        }
+        if let Some(file) = self.form.attached_files.first() {
+            return file.rel_display.clone();
+        }
+        t!("pair-draft-untitled").to_owned()
+    }
+
+    /// 返回指定客户端的实时遥测快照。
+    #[must_use]
+    pub(crate) fn telemetry_for(&self, harness: AgentPreset) -> Option<&HarnessTelemetry> {
+        match harness {
+            AgentPreset::Codex => self.codex_telemetry.as_ref(),
+            AgentPreset::Agy => self.agy_telemetry.as_ref(),
         }
     }
+
+    /// 返回指定客户端的可用模型列表（优先使用实时探测结果，离线时提供简洁回退列表）。
+    ///
+    /// 第一项始终为 `(None, 客户端默认)`。
+    #[must_use]
+    pub(crate) fn model_options(&self, harness: AgentPreset) -> Vec<(Option<String>, String)> {
+        let mut out = vec![(None, t!("pair-model-default").to_owned())];
+        if let Some(tele) = self.telemetry_for(harness)
+            && !tele.models.is_empty()
+        {
+            for m in &tele.models {
+                out.push((Some(m.id.clone()), m.display_name.clone()));
+            }
+            return out;
+        }
+        let fallback: &[(&str, &str)] = match harness {
+            AgentPreset::Codex => &[("gpt-5.4", "GPT-5.4"), ("gpt-5.3-codex", "GPT-5.3-Codex")],
+            AgentPreset::Agy => &[
+                ("gemini-3-pro", "Gemini 3 Pro"),
+                ("claude-sonnet", "Claude Sonnet"),
+                ("gpt-5.4", "GPT-5.4"),
+            ],
+        };
+        for (id, label) in fallback {
+            out.push((Some((*id).to_owned()), (*label).to_owned()));
+        }
+        out
+    }
+
+    /// 返回员工当前所选模型的展示名（未固定时显示客户端默认或探测列表首项）。
+    #[must_use]
+    pub(crate) fn model_display_name(&self, harness: AgentPreset, model: Option<&str>) -> String {
+        let Some(model_id) = model.map(str::trim).filter(|s| !s.is_empty()) else {
+            return t!("pair-model-default").to_owned();
+        };
+        if let Some(tele) = self.telemetry_for(harness)
+            && let Some(found) = tele.models.iter().find(|m| m.id == model_id)
+        {
+            return found.display_name.clone();
+        }
+        model_id.to_owned()
+    }
+
+    /// 返回指定客户端支持的推理强度选项列表。
+    #[must_use]
+    pub(crate) fn effort_options(harness: AgentPreset) -> &'static [Option<&'static str>] {
+        match harness {
+            AgentPreset::Codex => &[Some("low"), Some("medium"), Some("high"), Some("xhigh")],
+            AgentPreset::Agy => &[None, Some("low"), Some("high")],
+        }
+    }
+
+    /// 将推理强度值格式化为 Winc 原生短标签。
+    #[must_use]
+    pub(crate) fn effort_label(effort: Option<&str>) -> String {
+        match effort.map(str::trim) {
+            Some("low") => t!("pair-effort-low").to_owned(),
+            Some("medium") => t!("pair-effort-medium").to_owned(),
+            Some("high") => t!("pair-effort-high").to_owned(),
+            Some("xhigh") => t!("pair-effort-xhigh").to_owned(),
+            Some(other) if !other.is_empty() => other.to_owned(),
+            _ => t!("pair-effort-default").to_owned(),
+        }
+    }
+
+    /// 返回某位员工在侧栏或选择行右侧显示的 5 小时短配额文本与是否预警（无进度条）。
+    #[must_use]
+    pub(crate) fn short_quota_summary(&self, emp: &AgentEmployee) -> (String, bool) {
+        let Some(tele) = self.telemetry_for(emp.harness) else {
+            return (String::new(), false);
+        };
+        if !tele.installed || !tele.signed_in {
+            return (t!("pair-quota-signed-out").to_owned(), true);
+        }
+        if let Some(win) = matching_quota_window(tele, emp.model.as_deref(), false) {
+            let pct = win.remaining_percent.round() as u32;
+            let warn = pct <= 10;
+            return (t!("pair-quota-5h-short", pct = pct), warn);
+        }
+        (String::new(), false)
+    }
+
+    /// 返回某位员工的每周短配额文本（若有），用于「发起结对」54px 员工选择行右侧。
+    #[must_use]
+    pub(crate) fn weekly_quota_summary(&self, emp: &AgentEmployee) -> Option<(String, bool)> {
+        let tele = self.telemetry_for(emp.harness)?;
+        if !tele.installed || !tele.signed_in {
+            return None;
+        }
+        let win = matching_quota_window(tele, emp.model.as_deref(), true)?;
+        let pct = win.remaining_percent.round() as u32;
+        Some((t!("pair-quota-week-short", pct = pct), pct <= 10))
+    }
+
+    /// 判断一条时间线事件是否通过当前轨道筛选器。
+    #[must_use]
+    pub(crate) fn matches_timeline_filter(&self, kind: &TimelineEventKind) -> bool {
+        match self.timeline_filter {
+            PairTimelineFilter::All => true,
+            PairTimelineFilter::Thought => !matches!(
+                kind,
+                TimelineEventKind::CodeEdit { .. } | TimelineEventKind::SyncConflict { .. }
+            ),
+            PairTimelineFilter::Edit => matches!(
+                kind,
+                TimelineEventKind::CodeEdit { .. } | TimelineEventKind::SyncConflict { .. }
+            ),
+        }
+    }
+
+    /// 校验当前员工草稿，返回首个阻断错误（无错时返回 `None`）。
+    #[must_use]
+    pub(crate) fn validate_employee_draft(&self) -> Option<String> {
+        let trimmed = self.employee_draft.name.text().trim();
+        let len = trimmed.chars().count();
+        if len == 0 || len > 16 {
+            return Some(t!("pair-err-employee-name-len").to_owned());
+        }
+        let dup = self.roster.iter().any(|e| {
+            self.employee_draft.editing_id.as_deref() != Some(e.id.as_str())
+                && e.name.trim().eq_ignore_ascii_case(trimmed)
+        });
+        if dup {
+            return Some(t!("pair-err-employee-name-dup").to_owned());
+        }
+        None
+    }
+}
+
+/// 在 `HarnessTelemetry::quotas` 中查找对应模型池的 5 小时或每周窗口。
+fn matching_quota_window<'a>(
+    tele: &'a HarnessTelemetry,
+    model: Option<&str>,
+    weekly: bool,
+) -> Option<&'a wincco_agent::QuotaWindow> {
+    let want_3p = model.is_some_and(|m| {
+        let lower = m.to_ascii_lowercase();
+        lower.contains("claude") || lower.contains("gpt")
+    });
+    let is_weekly_label = |label: &str| {
+        let l = label.to_ascii_lowercase();
+        l.contains('周') || l.contains("week")
+    };
+    let is_5h_label = |label: &str| {
+        let l = label.to_ascii_lowercase();
+        l.contains("5h") || l.contains("5 小时") || l.contains("5 hour")
+    };
+
+    let mut fallback = None;
+    for q in &tele.quotas {
+        let kind_match = if weekly {
+            is_weekly_label(&q.label)
+        } else {
+            is_5h_label(&q.label)
+        };
+        if !kind_match {
+            continue;
+        }
+        if fallback.is_none() {
+            fallback = Some(q);
+        }
+        if tele.kind == wincco_agent::AgentKind::Agy {
+            let lower = q.label.to_ascii_lowercase();
+            let pool_match = if want_3p {
+                lower.contains("claude") || lower.contains("gpt")
+            } else {
+                lower.contains("gemini")
+            };
+            if pool_match {
+                return Some(q);
+            }
+        } else {
+            return Some(q);
+        }
+    }
+    fallback
+}
+
+/// 将配额重置时间格式化为本地（北京时间 UTC+8）时钟文本。
+#[must_use]
+pub(crate) fn format_quota_reset_display(window: &wincco_agent::QuotaWindow) -> String {
+    let zh = winc_i18n::t!("pair-sidebar-tab").contains('结');
+    if let Some(ts) = window.reset_epoch_secs {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let clock = format_reset_clock(ts, now, 8 * 3600, zh);
+        return t!("pair-quota-reset-at", time = clock);
+    }
+    window
+        .reset_in
+        .clone()
+        .unwrap_or_else(|| t!("pair-quota-reset-unknown").to_owned())
 }
 
 impl App {
@@ -391,10 +855,17 @@ impl App {
         self.config.module_pair != Some(false)
     }
 
+    /// 当前主编辑岛是否由 Agent 结对页面（`发起结对` / `Agent 员工`）接管绘制。
+    #[must_use]
+    pub(crate) fn pair_shows_main_island(&self) -> bool {
+        self.pair_enabled() && self.pair.main_page != PairMainPage::Editor
+    }
+
     /// 结对编程模块开关变化后的清理与布局刷新：关闭时隐藏结对侧栏并关闭打开的结对对话框。
     pub(in crate::app) fn pair_module_changed(&mut self) {
         if !self.pair_enabled() {
             self.pair.modal = None;
+            self.pair.main_page = PairMainPage::Editor;
             self.pair.follow.detach();
             if self.panels.sidebar.view == SidebarView::Pair {
                 self.set_sidebar_view(SidebarView::Files);
@@ -405,6 +876,30 @@ impl App {
         }
         self.relayout();
         self.request_redraw();
+    }
+
+    /// 侧栏视图切换钩子：进入 `SidebarView::Pair` 时准备花名册与遥测；离开时主编辑岛回到原生编辑器。
+    pub(in crate::app) fn pair_on_sidebar_view_changed(&mut self, view: SidebarView) {
+        if !self.pair_enabled() {
+            return;
+        }
+        if view == SidebarView::Pair {
+            self.pair_ensure_roster();
+            if self.pair.codex_telemetry.is_none() && self.pair.agy_telemetry.is_none() {
+                self.pair_refresh_telemetry();
+            }
+            if !self.pair.is_active() && self.pair.main_page == PairMainPage::Editor {
+                self.pair.main_page = PairMainPage::Create;
+                self.pair.main_scroll = 0.0;
+                self.pair.active_field = PairFieldId::Requirement;
+                self.set_focus(Focus::Pair);
+            }
+        } else {
+            self.pair.main_page = PairMainPage::Editor;
+            if self.focus == Focus::Pair && !self.pair.modal_open() {
+                self.set_focus(Focus::Editor);
+            }
+        }
     }
 
     /// 当前是否处于活跃结对会话中。
@@ -435,7 +930,7 @@ impl App {
     }
 
     /// 懒加载（或首次自动播种）持久化 Agent 员工花名册。
-    pub(in crate::app) fn pair_ensure_roster(&mut self) {
+    pub(crate) fn pair_ensure_roster(&mut self) {
         if self.pair.roster_loaded {
             return;
         }
@@ -444,14 +939,20 @@ impl App {
             Some(dir) => load_or_seed_roster(&dir),
             None => default_employees(),
         };
-        if let Some(first) = self.pair.roster.first()
-            && self
+        if let Some(first) = self.pair.roster.first() {
+            if self
                 .pair
                 .employee_by_id(&self.pair.form.selected_employee_a)
                 .is_none()
-        {
-            self.pair.form.selected_employee_a = first.id.clone();
-            self.pair.form.agent_a = first.harness;
+            {
+                self.pair.form.selected_employee_a = first.id.clone();
+                self.pair.form.agent_a = first.harness;
+            }
+            if self.pair.employee_draft.editing_id.is_none()
+                && self.pair.employee_draft.name.text().is_empty()
+            {
+                self.pair.employee_draft = EmployeeDraft::from_employee(first);
+            }
         }
         if let Some(second) = self.pair.roster.get(1).or_else(|| self.pair.roster.first())
             && self
@@ -475,70 +976,167 @@ impl App {
         self.request_redraw();
     }
 
-    /// 保存（新建或更新）一位 Agent 员工档案及 `CO-SOUL.md` 到磁盘，并同步内存花名册。
-    #[allow(dead_code, reason = "供即将接入的新版 Agent 员工招募/编辑视图调用")]
-    pub(in crate::app) fn pair_save_employee(
-        &mut self,
-        employee: AgentEmployee,
-    ) -> Result<PathBuf, String> {
+    /// 在主编辑岛打开某位员工的配置页。
+    pub(in crate::app) fn pair_open_employee_page(&mut self, id: &str) {
         self.pair_ensure_roster();
-        let root = agents_root_dir().ok_or_else(|| "无法定位 Winc 用户配置目录".to_owned())?;
-        let soul_path =
-            save_employee(&root, &employee).map_err(|e| format!("保存员工档案失败：{e}"))?;
-        if let Some(existing) = self.pair.roster.iter_mut().find(|e| e.id == employee.id) {
-            *existing = employee;
-        } else {
-            self.pair.roster.push(employee);
+        if let Some(emp) = self.pair.employee_by_id(id).cloned() {
+            self.pair.employee_draft = EmployeeDraft::from_employee(&emp);
+            self.pair.main_page = PairMainPage::Employee;
+            self.pair.main_scroll = 0.0;
+            self.pair.active_field = PairFieldId::EmployeeName;
+            self.set_focus(Focus::Pair);
+            self.request_redraw();
         }
-        self.request_redraw();
-        Ok(soul_path)
     }
 
-    /// 删除一位 Agent 员工（至少保留 1 名员工以免花名册为空）。
-    #[allow(dead_code, reason = "供即将接入的新版 Agent 员工管理视图调用")]
-    pub(in crate::app) fn pair_delete_employee(&mut self, id: &str) -> Result<(), String> {
+    /// 在主编辑岛打开「招募 Agent 员工」空白配置页。
+    pub(in crate::app) fn pair_start_recruit(&mut self, assign_to_slot: Option<PairPeer>) {
+        self.pair_ensure_roster();
+        let next_color = self.pair.roster.len() % winc_config::BADGE_COLORS;
+        self.pair.employee_draft = EmployeeDraft::new_recruit(assign_to_slot, next_color);
+        self.pair.modal = None;
+        self.pair.main_page = PairMainPage::Employee;
+        self.pair.main_scroll = 0.0;
+        self.pair.active_field = PairFieldId::EmployeeName;
+        self.set_focus(Focus::Pair);
+        self.request_redraw();
+    }
+
+    /// 保存当前 `employee_draft`（更新已有员工或招募新员工）并同步磁盘与花名册。
+    pub(in crate::app) fn pair_save_employee_draft(&mut self) {
+        self.pair_ensure_roster();
+        if let Some(err) = self.pair.validate_employee_draft() {
+            self.pair.employee_draft.error = Some(err);
+            self.pair.active_field = PairFieldId::EmployeeName;
+            self.set_focus(Focus::Pair);
+            self.request_redraw();
+            return;
+        }
+
+        let name = self.pair.employee_draft.name.text().trim().to_owned();
+        let id = self
+            .pair
+            .employee_draft
+            .editing_id
+            .clone()
+            .unwrap_or_else(|| allocate_employee_id(&name, &self.pair.roster));
+        let assign_slot = self.pair.employee_draft.assign_to_slot;
+        let emp = AgentEmployee {
+            id: id.clone(),
+            name,
+            role_title: self.pair.employee_draft.role_title.clone(),
+            badge_index: self.pair.employee_draft.badge_index % winc_config::BADGE_COLORS,
+            harness: self.pair.employee_draft.harness,
+            model: self.pair.employee_draft.model.clone(),
+            effort: self.pair.employee_draft.effort.clone(),
+            soul_markdown: self.pair.employee_draft.soul_markdown.clone(),
+        };
+
+        if let Some(root) = agents_root_dir()
+            && let Err(err) = save_employee(&root, &emp)
+        {
+            self.pair.employee_draft.error = Some(format!("{err}"));
+            self.request_redraw();
+            return;
+        }
+
+        if let Some(existing) = self.pair.roster.iter_mut().find(|e| e.id == emp.id) {
+            *existing = emp.clone();
+        } else {
+            self.pair.roster.push(emp.clone());
+        }
+        // 同步草稿中已选中该员工的客户端预设。
+        if self.pair.form.selected_employee_a == emp.id {
+            self.pair.form.agent_a = emp.harness;
+        }
+        if self.pair.form.selected_employee_b == emp.id {
+            self.pair.form.agent_b = emp.harness;
+        }
+        self.pair.employee_draft = EmployeeDraft::from_employee(&emp);
+
+        if let Some(peer) = assign_slot {
+            self.pair_select_employee(peer, &emp.id);
+            self.pair.main_page = PairMainPage::Create;
+            self.pair.main_scroll = 0.0;
+        }
+        self.flash(t!("pair-notice-employee-saved", name = emp.display_name()));
+        self.request_redraw();
+    }
+
+    /// 删除指定员工并清理草稿槽位引用（至少保留 1 名员工）。
+    pub(in crate::app) fn pair_delete_employee(&mut self, id: &str) {
         self.pair_ensure_roster();
         if self.pair.roster.len() <= 1 {
-            return Err("至少需要保留一名 Agent 员工".to_owned());
+            self.notify(NoticeKind::Warning, t!("pair-err-keep-one-employee"));
+            return;
         }
-        let root = agents_root_dir().ok_or_else(|| "无法定位 Winc 用户配置目录".to_owned())?;
-        delete_employee(&root, id).map_err(|e| format!("删除员工档案失败：{e}"))?;
+        if let Some(root) = agents_root_dir()
+            && let Err(err) = delete_employee(&root, id)
+        {
+            self.notify(NoticeKind::Error, format!("{err}"));
+            return;
+        }
+        let removed_name = self
+            .pair
+            .employee_by_id(id)
+            .map(|e| e.display_name().to_owned())
+            .unwrap_or_else(|| id.to_owned());
         self.pair.roster.retain(|e| e.id != id);
-        if let Some(first) = self.pair.roster.first() {
+
+        if let Some(first) = self.pair.roster.first().cloned() {
             if self.pair.form.selected_employee_a == id {
                 self.pair.form.selected_employee_a = first.id.clone();
                 self.pair.form.agent_a = first.harness;
             }
             if self.pair.form.selected_employee_b == id {
-                let fallback = self.pair.roster.get(1).unwrap_or(first);
-                self.pair.form.selected_employee_b = fallback.id.clone();
+                let fallback = self
+                    .pair
+                    .roster
+                    .iter()
+                    .find(|e| e.id != self.pair.form.selected_employee_a)
+                    .cloned()
+                    .unwrap_or_else(|| first.clone());
+                self.pair.form.selected_employee_b = fallback.id;
                 self.pair.form.agent_b = fallback.harness;
             }
+            self.pair.employee_draft = EmployeeDraft::from_employee(&first);
         }
+        self.pair.modal = None;
+        self.flash(t!("pair-notice-employee-removed", name = removed_name));
         self.request_redraw();
-        Ok(())
     }
 
-    /// 在 Winc 主编辑器中直接打开指定员工的 `CO-SOUL.md` 文件，保存时将自动热重载到花名册。
-    #[allow(
-        dead_code,
-        reason = "供即将接入的新版 Agent 员工编辑器「在编辑器中打开 CO-SOUL.md」按钮调用"
-    )]
-    pub(in crate::app) fn pair_open_employee_soul(&mut self, id: &str) {
+    /// 在 Winc 主编辑区打开当前草稿员工的真实 `CO-SOUL.md` 标签页（保存时自动热重载）。
+    pub(in crate::app) fn pair_open_current_employee_soul(&mut self) {
         self.pair_ensure_roster();
         let Some(root) = agents_root_dir() else {
             return;
         };
-        if let Some(emp) = self.pair.employee_by_id(id).cloned() {
+        let id = if let Some(existing_id) = self.pair.employee_draft.editing_id.clone() {
+            existing_id
+        } else {
+            // 新招募尚未保存时先落盘以获得真实的 `<config_dir>/agents/<id>/CO-SOUL.md` 文件。
+            if self.pair.validate_employee_draft().is_some() {
+                let fallback_name = format!("Agent {}", self.pair.roster.len() + 1);
+                self.pair.employee_draft.name.set_text(&fallback_name);
+            }
+            self.pair_save_employee_draft();
+            let Some(saved_id) = self.pair.employee_draft.editing_id.clone() else {
+                return;
+            };
+            saved_id
+        };
+        if let Some(emp) = self.pair.employee_by_id(&id).cloned() {
             let _ = save_employee(&root, &emp);
         }
-        let path = employee_soul_path(&root, id);
+        let path = employee_soul_path(&root, &id);
+        self.pair.main_page = PairMainPage::Editor;
         self.open_path(&path);
+        self.set_focus(Focus::Editor);
         self.request_redraw();
     }
 
     /// 为指定结对槽位（Agent A 或 B）选择一名花名册员工。
-    #[allow(dead_code, reason = "供即将接入的新版结对工作台员工选择器调用")]
     pub(in crate::app) fn pair_select_employee(&mut self, peer: PairPeer, employee_id: &str) {
         self.pair_ensure_roster();
         let Some((emp_id, harness)) = self
@@ -558,7 +1156,68 @@ impl App {
                 self.pair.form.agent_b = harness;
             }
         }
+        self.pair.form.error = None;
         self.request_redraw();
+    }
+
+    /// 扫描当前项目目录的最多 200 个候选文本文件，供「添加文件 -> 项目文件」快速筛选。
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "仅枚举当前本地项目工作目录下的候选文件供需求选择器展示"
+    )]
+    pub(in crate::app) fn pair_refresh_project_files(&mut self) {
+        self.pair.project_files.clear();
+        let Some(root) = self
+            .git
+            .root
+            .clone()
+            .or_else(|| self.editor.root().map(Path::to_path_buf))
+        else {
+            return;
+        };
+        let mut out = Vec::new();
+        let mut stack = vec![root.clone()];
+        while let Some(dir) = stack.pop() {
+            if out.len() >= 200 {
+                break;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut items: Vec<PathBuf> =
+                entries.filter_map(Result::ok).map(|e| e.path()).collect();
+            items.sort();
+            for path in items {
+                if out.len() >= 200 {
+                    break;
+                }
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if matches!(
+                    name,
+                    ".git"
+                        | ".wincco"
+                        | "target"
+                        | "node_modules"
+                        | ".venv"
+                        | "dist"
+                        | "build"
+                        | "__pycache__"
+                ) {
+                    continue;
+                }
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.is_file() {
+                    let rel = path
+                        .strip_prefix(&root)
+                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_else(|_| name.to_owned());
+                    out.push((path, rel));
+                }
+            }
+        }
+        out.sort_by(|a, b| a.1.cmp(&b.1));
+        self.pair.project_files = out;
     }
 
     /// 将本地磁盘上的某份文本文件关联到本次结对任务的多来源需求中（自动去重）。
@@ -579,33 +1238,7 @@ impl App {
         self.request_redraw();
     }
 
-    /// 一键关联 Winc 编辑器中当前正打开的活动文件。
-    #[allow(
-        dead_code,
-        reason = "供即将接入的新版多来源工作台「关联当前打开文件」按钮调用"
-    )]
-    pub(in crate::app) fn pair_attach_active_file(&mut self) {
-        let Some(path) = self.editor.active().and_then(|doc| doc.path.clone()) else {
-            self.notify(NoticeKind::Warning, "当前没有可关联的已保存文件");
-            return;
-        };
-        self.pair_attach_file(&path);
-    }
-
-    /// 从本次结对任务中移除指定下标的关联文件。
-    #[allow(dead_code, reason = "供即将接入的新版多来源工作台移除文件芯片调用")]
-    pub(in crate::app) fn pair_remove_attached_file(&mut self, index: usize) {
-        if index < self.pair.form.attached_files.len() {
-            self.pair.form.attached_files.remove(index);
-            self.request_redraw();
-        }
-    }
-
     /// 触发后台列出当前仓库的开放 GitHub Issues（`gh issue list`）。
-    #[allow(
-        dead_code,
-        reason = "供即将接入的新版多来源工作台 GitHub Issue 标签页调用"
-    )]
     pub(in crate::app) fn pair_list_github_issues(&mut self) {
         if self.pair.form.issues_loading {
             return;
@@ -628,10 +1261,6 @@ impl App {
     }
 
     /// 触发后台拉取单条 GitHub Issue 的完整正文与评论（`gh issue view`）。
-    #[allow(
-        dead_code,
-        reason = "供即将接入的新版多来源工作台拉取指定 GitHub Issue 调用"
-    )]
     pub(in crate::app) fn pair_fetch_github_issue(&mut self, reference: &str) {
         let trimmed = reference.trim();
         if trimmed.is_empty() || self.pair.form.issue_loading {
@@ -657,7 +1286,7 @@ impl App {
         self.request_redraw();
     }
 
-    /// 展开侧栏并切换到「结对」视图。
+    /// 展开侧栏并切换到「Agent 结对」视图。
     pub(in crate::app) fn show_pair(&mut self) {
         if !self.pair_enabled() {
             return;
@@ -668,16 +1297,19 @@ impl App {
         }
         self.set_sidebar(true);
         self.set_sidebar_view(SidebarView::Pair);
-        self.pair.active_field = if self.pair.is_active() {
-            PairFieldId::Composer
+        if self.pair.is_active() {
+            self.pair.main_page = PairMainPage::Editor;
+            self.pair.active_field = PairFieldId::Composer;
         } else {
-            PairFieldId::Requirement
-        };
+            self.pair.main_page = PairMainPage::Create;
+            self.pair.main_scroll = 0.0;
+            self.pair.active_field = PairFieldId::Requirement;
+        }
         self.set_focus(Focus::Pair);
         self.request_redraw();
     }
 
-    /// 打开第一阶段「创建结对」居中模态框（命令面板 `Action::CreatePair`）。
+    /// 打开主编辑岛「发起结对」页面（命令面板 `Action::CreatePair`）。
     pub(in crate::app) fn open_pair_create_modal(&mut self) {
         if !self.pair_enabled() {
             return;
@@ -686,8 +1318,12 @@ impl App {
         if self.pair.codex_telemetry.is_none() && self.pair.agy_telemetry.is_none() {
             self.pair_refresh_telemetry();
         }
+        self.set_sidebar(true);
+        self.set_sidebar_view(SidebarView::Pair);
         self.pair.form.error = None;
-        self.pair.modal = Some(PairModal::Create);
+        self.pair.modal = None;
+        self.pair.main_page = PairMainPage::Create;
+        self.pair.main_scroll = 0.0;
         self.pair.active_field = PairFieldId::Requirement;
         self.set_focus(Focus::Pair);
         self.request_redraw();
@@ -703,6 +1339,7 @@ impl App {
             self.notify(NoticeKind::Warning, t!("pair-err-no-selection"));
             return;
         }
+        self.pair.main_page = PairMainPage::Editor;
         self.set_sidebar(true);
         self.set_sidebar_view(SidebarView::Pair);
         self.pair.active_field = PairFieldId::Composer;
@@ -736,7 +1373,7 @@ impl App {
         })
     }
 
-    /// 返回当前主仓库名称与基线分支/提交描述，供第一阶段创建界面的仓库信息行展示。
+    /// 返回当前主仓库名称与基线分支/提交描述，供「发起结对」页面展示。
     #[must_use]
     pub(crate) fn pair_repo_summary(&self) -> Option<(String, String)> {
         let root = self
@@ -782,6 +1419,13 @@ impl App {
             self.request_redraw();
             return;
         };
+        if self.pair.roster.len() >= 2
+            && self.pair.form.selected_employee_a == self.pair.form.selected_employee_b
+        {
+            self.pair.form.error = Some(t!("pair-err-same-employee").to_owned());
+            self.request_redraw();
+            return;
+        }
         let target_branch = self.pair.form.target_branch.text().trim().to_owned();
         if target_branch.is_empty() {
             self.pair.form.error = Some(t!("pair-err-empty-branch").to_owned());
@@ -882,7 +1526,10 @@ impl App {
             && let Some((emp_id, updated_soul)) = match_saved_employee_soul(&root, path)
             && let Some(emp) = self.pair.roster.iter_mut().find(|e| e.id == emp_id)
         {
-            emp.soul_markdown = updated_soul;
+            emp.soul_markdown = updated_soul.clone();
+            if self.pair.employee_draft.editing_id.as_deref() == Some(emp_id.as_str()) {
+                self.pair.employee_draft.soul_markdown = updated_soul;
+            }
             self.request_redraw();
         }
         let Some(snap) = &self.pair.snapshot else {
@@ -938,6 +1585,9 @@ impl App {
                             }
                             self.pair.form.selected_issue = Some(detail);
                             self.pair.form.issue_error = None;
+                            if self.pair.modal == Some(PairModal::IssuePicker) {
+                                self.pair.modal = None;
+                            }
                         }
                         Err(err) => {
                             self.pair.form.issue_error = Some(err);
@@ -948,9 +1598,11 @@ impl App {
                     let dev_worktree = snapshot.dev_worktree.clone();
                     self.pair.busy = None;
                     self.pair.modal = None;
+                    self.pair.main_page = PairMainPage::Editor;
                     self.pair.form.error = None;
                     self.pair.follow.reset();
                     self.pair.timeline_scroll = 0.0;
+                    self.pair.timeline_filter = PairTimelineFilter::All;
                     self.pair.snapshot = Some(*snapshot);
                     self.switch_folder(&dev_worktree);
                     self.set_sidebar(true);
@@ -981,12 +1633,11 @@ impl App {
                 }
                 PairUiMessage::FinishReady { snapshot, preview } => {
                     let branch = preview.target_branch.clone();
-                    let req = self.pair.form.requirement.text().trim().to_owned();
-                    let default_msg = if req.is_empty() {
+                    let draft_title = self.pair.draft_title();
+                    let default_msg = if draft_title == t!("pair-draft-untitled") {
                         format!("feat: complete {branch}")
                     } else {
-                        let first_line = req.lines().next().unwrap_or(&req).trim();
-                        format!("feat: {first_line}")
+                        format!("feat: {draft_title}")
                     };
                     self.pair.commit_message.set_text(&default_msg);
                     self.pair.delivery_error = None;
@@ -1003,61 +1654,62 @@ impl App {
                     self.pair.modal = None;
                     self.pair.delivery_error = None;
                     self.pair.snapshot = Some(*snapshot);
+                    self.pair.main_page = PairMainPage::Editor;
                     self.pair.active_field = PairFieldId::Composer;
                     self.set_focus(Focus::Pair);
                 }
                 PairUiMessage::Delivered(delivered) => {
-                    self.pair.busy = None;
-                    self.pair.modal = None;
-                    self.pair.snapshot = None;
-                    self.pair.follow.reset();
                     let repo_root = self
                         .pair
                         .original_repo_root
                         .take()
-                        .unwrap_or_else(|| delivered.repo_root.clone());
+                        .unwrap_or(delivered.repo_root);
+                    let short_sha: String = delivered.commit_oid.chars().take(7).collect();
+                    let branch = delivered.target_branch;
+                    self.pair.busy = None;
+                    self.pair.modal = None;
+                    self.pair.delivery_error = None;
+                    self.pair.snapshot = None;
+                    self.pair.follow.reset();
+                    self.pair.main_page = PairMainPage::Editor;
                     self.switch_folder(&repo_root);
-                    self.git_refresh();
-                    let sha: String = delivered.commit_oid.chars().take(7).collect();
+                    self.set_focus(Focus::Editor);
                     self.notify(
                         NoticeKind::Info,
-                        t!(
-                            "pair-notice-delivered",
-                            branch = delivered.target_branch,
-                            sha = sha
-                        ),
+                        t!("pair-notice-delivered", branch = branch, sha = short_sha),
                     );
                 }
                 PairUiMessage::Aborted { repo_root } => {
+                    let target_root = self.pair.original_repo_root.take().unwrap_or(repo_root);
                     self.pair.busy = None;
                     self.pair.modal = None;
+                    self.pair.delivery_error = None;
                     self.pair.snapshot = None;
                     self.pair.follow.reset();
-                    let target = self.pair.original_repo_root.take().unwrap_or(repo_root);
-                    self.switch_folder(&target);
-                    self.flash(t!("pair-notice-aborted"));
+                    self.pair.main_page = PairMainPage::Create;
+                    self.switch_folder(&target_root);
+                    self.notify(NoticeKind::Info, t!("pair-notice-aborted"));
                 }
                 PairUiMessage::Error { context, message } => {
                     self.pair.busy = None;
                     match context {
                         "start" => {
-                            self.pair.form.error = Some(message.clone());
+                            self.pair.form.error = Some(message);
                         }
-                        "deliver" | "finish" | "resume" => {
-                            self.pair.delivery_error = Some(message.clone());
+                        "deliver" => {
+                            self.pair.delivery_error = Some(message);
                         }
-                        _ => {}
+                        _ => {
+                            self.notify(NoticeKind::Error, message);
+                        }
                     }
-                    self.notify(NoticeKind::Error, message);
                 }
             }
         }
-        self.relayout();
         self.request_redraw();
     }
 
-    /// 当三向 CRDT 引擎把 Agent A / B 的改动合并写入 `dev-worktree/` 后，刷新文件树并平滑重读
-    /// 已打开的干净文档（不跟随时保留当前视口滚动位置）。
+    /// 当三向同步向 `dev-worktree/` 写回文件后，无缝刷新文件树并重载已打开且未脏的文档缓冲区。
     fn pair_reload_synced_files(&mut self, paths: Vec<PathBuf>) {
         let saved_scroll = self
             .editor
@@ -1076,7 +1728,7 @@ impl App {
         }
     }
 
-    /// 立即按当前被跟随伙伴的在场位置执行一次跳转。
+    /// 根据当前跟随伙伴的最新位置立即跳转编辑器视口。
     fn pair_apply_follow_jump(&mut self) {
         let Some(snap) = &self.pair.snapshot else {
             return;
@@ -1087,7 +1739,7 @@ impl App {
         }
     }
 
-    /// 打开 `dev-worktree/<rel>` 并平滑滚动到 1-based `line`。
+    /// 打开 `dev-worktree/` 中的相对路径并滚动到目标 1-based 行号。
     #[allow(
         clippy::disallowed_methods,
         reason = "结对沙盒 dev-worktree 始终位于本机磁盘"
@@ -1100,6 +1752,7 @@ impl App {
         if !abs.exists() {
             return;
         }
+        self.pair.main_page = PairMainPage::Editor;
         let already_open = self
             .editor
             .active()
@@ -1137,7 +1790,7 @@ impl App {
         self.request_redraw();
     }
 
-    /// 处理顶栏伙伴胶囊、结对侧栏与结对模态框的鼠标点击；命中并消费时返回 `true`。
+    /// 处理顶栏伙伴胶囊、结对侧栏、结对主编辑岛与结对模态框的鼠标点击；命中并消费时返回 `true`。
     pub(in crate::app) fn pair_handle_click(
         &mut self,
         x: f32,
@@ -1158,12 +1811,20 @@ impl App {
                 .find(|(rect, _)| rect.contains(x, y))
                 .map(|(_, h)| h.clone())
             {
-                self.execute_pair_hit(hit);
+                self.execute_pair_hit(hit, x, y);
             }
             return true;
         }
 
-        // 2. 顶栏伙伴在场胶囊：点击切换 Follow Peer 模式。
+        // 2. 窗口控制按钮与侧栏开关按钮始终交由宿主处理。
+        if self.layout.controls.contains(x, y)
+            || self.layout.controls_left.contains(x, y)
+            || self.layout.sidebar_button.contains(x, y)
+        {
+            return false;
+        }
+
+        // 3. 顶栏伙伴在场胶囊：点击切换 Follow Peer 模式。
         if let Some(peer) = self
             .pair
             .top_bar_pills
@@ -1175,7 +1836,27 @@ impl App {
             return true;
         }
 
-        // 3. 侧栏结对视图命中项。
+        // 4. 主编辑岛结对页面（发起结对 / Agent 员工）。
+        if self.pair_shows_main_island() && self.editor_card().contains(x, y) {
+            if let Some(hit) = self
+                .pair
+                .hits
+                .iter()
+                .rev()
+                .find(|(rect, _)| rect.contains(x, y))
+                .map(|(_, h)| h.clone())
+            {
+                self.execute_pair_hit(hit, x, y);
+                return true;
+            }
+            // 顶栏空白区域不消费，保留原生拖拽标题栏移动窗口能力。
+            if self.layout.top_bar.contains(x, y) {
+                return false;
+            }
+            return true;
+        }
+
+        // 5. 侧栏结对视图命中项（不拦截顶部侧栏视图切换分段）。
         if self.panels.sidebar.view == SidebarView::Pair
             && self.layout.sidebar.contains(x, y)
             && let Some(hit) = self
@@ -1186,7 +1867,7 @@ impl App {
                 .find(|(rect, _)| rect.contains(x, y))
                 .map(|(_, h)| h.clone())
         {
-            self.execute_pair_hit(hit);
+            self.execute_pair_hit(hit, x, y);
             return true;
         }
 
@@ -1194,23 +1875,182 @@ impl App {
     }
 
     /// 执行一条命中的 [`PairHit`] 动作。
-    fn execute_pair_hit(&mut self, hit: PairHit) {
+    fn execute_pair_hit(&mut self, hit: PairHit, x: f32, y: f32) {
         match hit {
             PairHit::Field(id) => {
                 self.pair.active_field = id;
+                let field = self.pair.field_mut(id);
+                if !field.view.stops.is_empty() {
+                    let pos = field.view.position_at_point(x, y);
+                    field.set_caret(pos, false);
+                }
                 self.set_focus(Focus::Pair);
             }
-            PairHit::ToggleAgentA => {
-                self.pair.form.agent_a = self.pair.form.agent_a.toggle();
+            PairHit::OpenMainPage(page) => {
+                self.pair_ensure_roster();
+                if page == PairMainPage::Employee
+                    && self.pair.employee_draft.editing_id.is_none()
+                    && let Some(first) = self.pair.roster.first().cloned()
+                {
+                    self.pair.employee_draft = EmployeeDraft::from_employee(&first);
+                }
+                self.pair.main_page = page;
+                self.pair.main_scroll = 0.0;
+                self.pair.modal = None;
+                self.pair.active_field = match page {
+                    PairMainPage::Create => PairFieldId::Requirement,
+                    PairMainPage::Employee => PairFieldId::EmployeeName,
+                    PairMainPage::Editor => PairFieldId::Composer,
+                };
+                if page != PairMainPage::Editor {
+                    self.set_focus(Focus::Pair);
+                }
             }
-            PairHit::ToggleAgentB => {
-                self.pair.form.agent_b = self.pair.form.agent_b.toggle();
+            PairHit::ReturnToLivePair => {
+                self.pair.main_page = PairMainPage::Editor;
+                self.pair.modal = None;
+                self.set_focus(Focus::Editor);
             }
+            PairHit::SelectEmployee(id) => {
+                self.pair_open_employee_page(&id);
+            }
+            PairHit::StartRecruit(slot) => {
+                self.pair_start_recruit(slot);
+            }
+            PairHit::OpenEmployeePicker(peer) => {
+                self.pair_ensure_roster();
+                self.pair.modal_scroll = 0.0;
+                self.pair.modal = Some(PairModal::EmployeePicker(peer));
+            }
+            PairHit::AssignEmployee { peer, id } => {
+                self.pair_select_employee(peer, &id);
+                self.pair.modal = None;
+            }
+            PairHit::OpenFilePicker => {
+                self.pair.form.file_filter.set_text("");
+                self.pair.form.file_picker_tab = FilePickerTab::OpenTabs;
+                self.pair_refresh_project_files();
+                self.pair.modal_scroll = 0.0;
+                self.pair.modal = Some(PairModal::FilePicker);
+                self.pair.active_field = PairFieldId::FileFilter;
+                self.set_focus(Focus::Pair);
+            }
+            PairHit::SetFilePickerTab(tab) => {
+                self.pair.form.file_picker_tab = tab;
+                self.pair.modal_scroll = 0.0;
+                if tab == FilePickerTab::ProjectFiles && self.pair.project_files.is_empty() {
+                    self.pair_refresh_project_files();
+                }
+            }
+            PairHit::AttachFilePath(path) => {
+                self.pair_attach_file(&path);
+            }
+            PairHit::BrowseLocalFile => {
+                self.pair.modal = None;
+                self.pick(Pick::PairAttachment);
+            }
+            PairHit::OpenIssuePicker => {
+                self.pair.form.issue_error = None;
+                self.pair.modal_scroll = 0.0;
+                self.pair.modal = Some(PairModal::IssuePicker);
+                self.pair.active_field = PairFieldId::IssueQuery;
+                self.set_focus(Focus::Pair);
+                if self.pair.form.issues_list.is_empty() && !self.pair.form.issues_loading {
+                    self.pair_list_github_issues();
+                }
+            }
+            PairHit::FetchIssueFromInput => {
+                let query = self.pair.form.issue_query.text().trim().to_owned();
+                if !query.is_empty() {
+                    self.pair_fetch_github_issue(&query);
+                }
+            }
+            PairHit::FetchIssueNumber(num) => {
+                self.pair_fetch_github_issue(&format!("#{num}"));
+            }
+            PairHit::PreviewSource(kind) => {
+                self.pair.modal_scroll = 0.0;
+                self.pair.modal = Some(PairModal::SourcePreview(kind));
+            }
+            PairHit::RemoveSource(kind) => match kind {
+                SourceKind::Issue => {
+                    self.pair.form.selected_issue = None;
+                }
+                SourceKind::File(idx) => {
+                    if idx < self.pair.form.attached_files.len() {
+                        self.pair.form.attached_files.remove(idx);
+                    }
+                }
+            },
             PairHit::SubmitCreate => self.submit_pair_create(),
+            PairHit::SetEmployeeBadge(idx) => {
+                self.pair.employee_draft.badge_index = idx % winc_config::BADGE_COLORS;
+            }
+            PairHit::ToggleEmployeeClient => {
+                let next = self.pair.employee_draft.harness.toggle();
+                self.pair.employee_draft.harness = next;
+                self.pair.employee_draft.model = None;
+                self.pair.employee_draft.effort = match next {
+                    AgentPreset::Codex => Some("high".to_owned()),
+                    AgentPreset::Agy => None,
+                };
+            }
+            PairHit::OpenModelPicker => {
+                self.pair.modal_scroll = 0.0;
+                self.pair.modal = Some(PairModal::ModelPicker);
+            }
+            PairHit::PickModel(model) => {
+                self.pair.employee_draft.model = model;
+                self.pair.modal = None;
+            }
+            PairHit::CycleEmployeeEffort => {
+                let opts = PairState::effort_options(self.pair.employee_draft.harness);
+                let cur = self.pair.employee_draft.effort.as_deref();
+                let pos = opts.iter().position(|&o| o == cur).unwrap_or(0);
+                let next = opts[(pos + 1) % opts.len()];
+                self.pair.employee_draft.effort = next.map(str::to_owned);
+            }
+            PairHit::RefreshTelemetry => self.pair_refresh_telemetry(),
+            PairHit::OpenEmployeeSoul => self.pair_open_current_employee_soul(),
+            PairHit::SaveEmployee => self.pair_save_employee_draft(),
+            PairHit::CancelEmployee => {
+                if let Some(id) = self.pair.employee_draft.editing_id.clone()
+                    && let Some(orig) = self.pair.employee_by_id(&id).cloned()
+                {
+                    self.pair.employee_draft = EmployeeDraft::from_employee(&orig);
+                } else {
+                    self.pair.main_page = PairMainPage::Create;
+                }
+            }
+            PairHit::AskRemoveEmployee => {
+                if let Some(id) = self.pair.employee_draft.editing_id.clone() {
+                    let name = self
+                        .pair
+                        .employee_by_id(&id)
+                        .map(|e| e.display_name().to_owned())
+                        .unwrap_or_else(|| id.clone());
+                    self.pair.modal = Some(PairModal::ConfirmRemoveEmployee { id, name });
+                }
+            }
+            PairHit::ConfirmRemoveEmployee => {
+                if let Some(PairModal::ConfirmRemoveEmployee { id, .. }) = self.pair.modal.clone() {
+                    self.pair_delete_employee(&id);
+                }
+            }
+            PairHit::ToggleTimelineFilter(filter) => {
+                self.pair.timeline_filter = if self.pair.timeline_filter == filter {
+                    PairTimelineFilter::All
+                } else {
+                    filter
+                };
+                self.pair.timeline_scroll = 0.0;
+            }
             PairHit::CloseModal | PairHit::ModalScrim => {
                 if self.pair.busy.is_none() {
                     self.pair.modal = None;
-                    self.set_focus(Focus::Editor);
+                    if self.pair.main_page == PairMainPage::Editor {
+                        self.set_focus(Focus::Editor);
+                    }
                 }
             }
             PairHit::RequestFinish => self.pair_request_finish(),
@@ -1263,14 +2103,26 @@ impl App {
         self.request_redraw();
     }
 
-    /// 处理结对模态框和 `Focus::Pair` 下的特殊按键（`Escape` / `Enter` / `Tab`）；消费时返回 `true`。
+    /// 处理结对模态框、主岛页面和 `Focus::Pair` 下的特殊按键（`Escape` / `Enter` / `Tab` / `Ctrl+S`）；消费时返回 `true`。
     pub(in crate::app) fn pair_handle_key(&mut self, event: &KeyEvent) -> bool {
         if event.state != ElementState::Pressed {
             return false;
         }
-        let modal = self.pair.modal;
-        if modal.is_none() && self.focus != Focus::Pair {
+        let modal = self.pair.modal.clone();
+        if modal.is_none() && self.focus != Focus::Pair && !self.pair_shows_main_island() {
             return false;
+        }
+
+        let ctrl = self.pointer.modifiers.control_key() || self.pointer.modifiers.super_key();
+
+        // Ctrl+S 在员工详情页直接保存员工配置。
+        if ctrl
+            && modal.is_none()
+            && self.pair.main_page == PairMainPage::Employee
+            && matches!(&event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("s"))
+        {
+            self.pair_save_employee_draft();
+            return true;
         }
 
         match &event.logical_key {
@@ -1278,7 +2130,9 @@ impl App {
                 if modal.is_some() {
                     if self.pair.busy.is_none() {
                         self.pair.modal = None;
-                        self.set_focus(Focus::Editor);
+                        if self.pair.main_page == PairMainPage::Editor {
+                            self.set_focus(Focus::Editor);
+                        }
                         self.request_redraw();
                     }
                     return true;
@@ -1290,18 +2144,11 @@ impl App {
                 }
                 false
             }
-            Key::Named(NamedKey::Tab) => {
-                let next = match (modal, self.pair.active_field) {
-                    (Some(PairModal::Create), PairFieldId::Requirement) => {
-                        PairFieldId::TargetBranch
-                    }
-                    (Some(PairModal::Create), PairFieldId::TargetBranch) => {
-                        PairFieldId::VerifyCommand
-                    }
-                    (Some(PairModal::Create), _) => PairFieldId::Requirement,
-                    (None, PairFieldId::Requirement) => PairFieldId::TargetBranch,
-                    (None, PairFieldId::TargetBranch) => PairFieldId::VerifyCommand,
-                    (None, PairFieldId::VerifyCommand) => PairFieldId::Requirement,
+            Key::Named(NamedKey::Tab) if self.focus == Focus::Pair => {
+                let next = match (self.pair.main_page, self.pair.active_field) {
+                    (PairMainPage::Create, PairFieldId::Requirement) => PairFieldId::TargetBranch,
+                    (PairMainPage::Create, PairFieldId::TargetBranch) => PairFieldId::VerifyCommand,
+                    (PairMainPage::Create, _) => PairFieldId::Requirement,
                     _ => self.pair.active_field,
                 };
                 self.pair.active_field = next;
@@ -1310,12 +2157,12 @@ impl App {
                 true
             }
             Key::Named(NamedKey::Enter) => match self.pair.active_field {
-                PairFieldId::Composer => {
+                PairFieldId::Composer if modal.is_none() => {
                     self.pair_dispatch_composer();
                     true
                 }
-                PairFieldId::Requirement => {
-                    if self.pointer.modifiers.control_key() || self.pointer.modifiers.super_key() {
+                PairFieldId::Requirement if modal.is_none() => {
+                    if ctrl {
                         self.submit_pair_create();
                     } else {
                         self.pair.form.requirement.insert_newline();
@@ -1323,12 +2170,23 @@ impl App {
                     }
                     true
                 }
-                PairFieldId::TargetBranch | PairFieldId::VerifyCommand => {
+                PairFieldId::TargetBranch | PairFieldId::VerifyCommand if modal.is_none() => {
                     self.submit_pair_create();
                     true
                 }
+                PairFieldId::EmployeeName if modal.is_none() => {
+                    self.pair_save_employee_draft();
+                    true
+                }
+                PairFieldId::IssueQuery if modal == Some(PairModal::IssuePicker) => {
+                    let query = self.pair.form.issue_query.text().trim().to_owned();
+                    if !query.is_empty() {
+                        self.pair_fetch_github_issue(&query);
+                    }
+                    true
+                }
                 PairFieldId::CommitMessage if modal == Some(PairModal::Delivery) => {
-                    self.execute_pair_hit(PairHit::DeliveryCommit);
+                    self.execute_pair_hit(PairHit::DeliveryCommit, 0.0, 0.0);
                     true
                 }
                 _ => modal.is_some(),
@@ -1337,30 +2195,58 @@ impl App {
         }
     }
 
-    /// 处理结对时间线与交付预览模态框中的滚轮事件；消费时返回 `true`。
+    /// 处理结对侧栏、主编辑岛和模态框中的滚轮事件；消费时返回 `true`。
     pub(in crate::app) fn pair_handle_wheel(&mut self, x: f32, y: f32, dy: f32) -> bool {
-        if self.pair.modal == Some(PairModal::Delivery) {
-            if self.pair.delivery_test_viewport.contains(x, y) {
-                let max = (self.pair.delivery_test_content_h - self.pair.delivery_test_viewport.h)
-                    .max(0.0);
-                self.pair.delivery_test_scroll =
-                    (self.pair.delivery_test_scroll + dy).clamp(0.0, max);
+        if let Some(modal) = &self.pair.modal {
+            match modal {
+                PairModal::Delivery => {
+                    if self.pair.delivery_test_viewport.contains(x, y) {
+                        let max = (self.pair.delivery_test_content_h
+                            - self.pair.delivery_test_viewport.h)
+                            .max(0.0);
+                        self.pair.delivery_test_scroll =
+                            (self.pair.delivery_test_scroll + dy).clamp(0.0, max);
+                        self.request_redraw();
+                        return true;
+                    }
+                    if self.pair.delivery_diff_viewport.contains(x, y) {
+                        let max = (self.pair.delivery_diff_content_h
+                            - self.pair.delivery_diff_viewport.h)
+                            .max(0.0);
+                        self.pair.delivery_diff_scroll =
+                            (self.pair.delivery_diff_scroll + dy).clamp(0.0, max);
+                        self.request_redraw();
+                        return true;
+                    }
+                    return true;
+                }
+                _ => {
+                    if self.pair.modal_viewport.contains(x, y) {
+                        let max = (self.pair.modal_content_h - self.pair.modal_viewport.h).max(0.0);
+                        self.pair.modal_scroll = (self.pair.modal_scroll + dy).clamp(0.0, max);
+                        self.request_redraw();
+                    }
+                    return true;
+                }
+            }
+        }
+
+        if self.pair_shows_main_island() && self.pair.main_viewport.contains(x, y) {
+            // 若指针在多行需求输入框内且文本超出可视高度，先滚动多行框内部。
+            if self.pair.main_page == PairMainPage::Create
+                && self.pair.requirement_rect.contains(x, y)
+                && self.pair.form.requirement.line_count() > 4
+            {
+                self.pair.form.requirement.scroll_vertical(dy);
                 self.request_redraw();
                 return true;
             }
-            if self.pair.delivery_diff_viewport.contains(x, y) {
-                let max = (self.pair.delivery_diff_content_h - self.pair.delivery_diff_viewport.h)
-                    .max(0.0);
-                self.pair.delivery_diff_scroll =
-                    (self.pair.delivery_diff_scroll + dy).clamp(0.0, max);
-                self.request_redraw();
-                return true;
-            }
+            let max = (self.pair.main_content_h - self.pair.main_viewport.h).max(0.0);
+            self.pair.main_scroll = (self.pair.main_scroll + dy).clamp(0.0, max);
+            self.request_redraw();
             return true;
         }
-        if self.pair.modal == Some(PairModal::Create) {
-            return true;
-        }
+
         if self.panels.sidebar.view == SidebarView::Pair
             && self.pair.timeline_viewport.contains(x, y)
         {

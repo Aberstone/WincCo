@@ -34,6 +34,8 @@ pub struct QuotaWindow {
     pub remaining_percent: f32,
     /// 距离下次重置的可读倒计时（如 `"4h 51m 后重置"`、`"5d 15h 后重置"`）。
     pub reset_in: Option<String>,
+    /// 下次重置的 Unix 秒时间戳（UTC），供界面按本地时区（如北京时间）格式化展示。
+    pub reset_epoch_secs: Option<u64>,
 }
 
 /// 从官方 CLI 实时发现的一条可用模型及其支持的推理强度。
@@ -431,6 +433,7 @@ pub fn parse_codex_rate_limits(value: &Json, now_secs: u64) -> (Vec<QuotaWindow>
                     label,
                     remaining_percent: remaining,
                     reset_in,
+                    reset_epoch_secs: resets_at,
                 },
             ));
         }
@@ -581,17 +584,18 @@ pub fn parse_agy_usage(value: &Json, now_secs: u64) -> Vec<QuotaWindow> {
             };
             let label = format!("{prefix} · {win_label}");
             let remaining_percent = (frac as f32 * 100.0).clamp(0.0, 100.0);
-            let reset_in = bucket
+            let reset_epoch_secs = bucket
                 .get("reset_time")
                 .and_then(Json::as_str)
-                .and_then(parse_iso8601_utc_to_epoch)
-                .and_then(|ts| format_reset_countdown(ts, now_secs));
+                .and_then(parse_iso8601_utc_to_epoch);
+            let reset_in = reset_epoch_secs.and_then(|ts| format_reset_countdown(ts, now_secs));
             group_items.push((
                 order,
                 QuotaWindow {
                     label,
                     remaining_percent,
                     reset_in,
+                    reset_epoch_secs,
                 },
             ));
         }
@@ -665,6 +669,60 @@ pub fn format_reset_countdown(target_epoch_secs: u64, now_epoch_secs: u64) -> Op
     } else {
         Some(format!("{}m 后重置", mins.max(1)))
     }
+}
+
+/// 将目标 Unix 秒时间戳按指定 UTC 偏移量（如北京时间 `+8 * 3600`）格式化为本地重置时刻
+/// （例如 `"今天 16:40"`、`"周五 09:00"` 或 `"12-14 12:18"`）。
+#[must_use]
+pub fn format_reset_clock(
+    target_epoch_secs: u64,
+    now_epoch_secs: u64,
+    utc_offset_secs: i64,
+    zh: bool,
+) -> String {
+    let target_local = target_epoch_secs as i64 + utc_offset_secs;
+    let now_local = now_epoch_secs as i64 + utc_offset_secs;
+    let target_day = target_local.div_euclid(86_400);
+    let now_day = now_local.div_euclid(86_400);
+    let sec_of_day = target_local.rem_euclid(86_400);
+    let hour = sec_of_day / 3_600;
+    let min = (sec_of_day % 3_600) / 60;
+    let day_diff = target_day - now_day;
+
+    if day_diff == 0 {
+        if zh {
+            format!("今天 {hour:02}:{min:02}")
+        } else {
+            format!("Today {hour:02}:{min:02}")
+        }
+    } else if (1..=6).contains(&day_diff) {
+        // 1970-01-01 为星期四（下标 4，周日为 0）。
+        let weekday = (target_day + 4).rem_euclid(7) as usize;
+        let wd = if zh {
+            ["周日", "周一", "周二", "周三", "周四", "周五", "周六"][weekday]
+        } else {
+            ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][weekday]
+        };
+        format!("{wd} {hour:02}:{min:02}")
+    } else {
+        let (_, month, day) = civil_from_days(target_day);
+        format!("{month:02}-{day:02} {hour:02}:{min:02}")
+    }
+}
+
+/// Howard Hinnant Unix 纪元天数转公历 `(year, month, day)`。
+const fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    (year, m as u32, d as u32)
 }
 
 /// 解析 ISO-8601 UTC 时间戳（`YYYY-MM-DDTHH:MM:SSZ`，容忍小数秒）为 Unix 秒时间戳。

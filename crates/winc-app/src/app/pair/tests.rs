@@ -230,12 +230,109 @@ fn pair_i18n_keys_resolve_in_both_locales() {
     // 不修改进程级全局语言状态，避免与并行执行的 `winc-app` 测试竞争。
     assert_eq!(winc_i18n::t!("pair-sidebar-tab"), "Agent 结对");
     assert_eq!(winc_i18n::t!("pair-module-name"), "Agent 结对");
-    assert_eq!(winc_i18n::t!("pair-btn-create"), "创建 Agent 结对");
+    assert_eq!(winc_i18n::t!("pair-btn-create"), "创建结对");
+    assert_eq!(winc_i18n::t!("pair-emp-field-client"), "客户端");
+    assert_eq!(winc_i18n::t!("pair-section-prompt"), "提示词");
+    assert_eq!(winc_i18n::t!("pair-btn-remove-employee"), "移除");
 
     let en = include_str!("../../../../winc-i18n/locales/en-US/pair.ftl");
     assert!(en.contains("pair-sidebar-tab = Agent Pair"));
     assert!(en.contains("pair-module-name = Agent Pair Programming"));
-    assert!(en.contains("pair-btn-create = Start Agent Pairing"));
+    assert!(en.contains("pair-btn-create = Start Pairing"));
+    assert!(en.contains("pair-emp-field-client = Client"));
+    assert!(en.contains("pair-section-prompt = Prompt"));
+    assert!(en.contains("pair-btn-remove-employee = Remove"));
+}
+
+#[test]
+fn pair_state_employee_validation_names_colors_and_timeline_filter() {
+    use super::{
+        AgentEmployee, EmployeeDraft, PairMainPage, PairSnapshot, PairState, PairTimelineFilter,
+    };
+    use wincco_pair::{DualTrackState, PairSessionState, TimelineEventKind};
+
+    let mut state = PairState {
+        roster: super::roster::default_employees(),
+        roster_loaded: true,
+        main_page: PairMainPage::Employee,
+        employee_draft: EmployeeDraft::new_recruit(None, 2),
+        ..PairState::default()
+    };
+
+    // 1. 员工名称校验（空名 / 超长 / 重名 / 合法）
+    assert!(state.validate_employee_draft().is_some());
+    state.employee_draft.name.set_text("凌风");
+    assert!(state.validate_employee_draft().is_some());
+    state.employee_draft.name.set_text("林澈");
+    assert!(state.validate_employee_draft().is_none());
+
+    // 2. 活跃快照中的真实员工姓名与自定义徽章颜色索引映射
+    state.snapshot = Some(PairSnapshot {
+        dev_worktree: PathBuf::from("dev"),
+        base_oid: "abc1234".to_owned(),
+        target_branch: "feat/search".to_owned(),
+        agent_a_name: "林澈".to_owned(),
+        agent_a_role: String::new(),
+        agent_a_badge: 4,
+        agent_a_preset: AgentPreset::Codex,
+        agent_a_model: Some("gpt-5.4".to_owned()),
+        agent_b_name: "知夏".to_owned(),
+        agent_b_role: String::new(),
+        agent_b_badge: 7,
+        agent_b_preset: AgentPreset::Agy,
+        agent_b_model: Some("gemini-3-pro".to_owned()),
+        state: PairSessionState::Active,
+        dual_track: DualTrackState::default(),
+        presences: [
+            PeerPresence::idle(PairPeer::AgentA, "林澈"),
+            PeerPresence::idle(PairPeer::AgentB, "知夏"),
+        ],
+        timeline: Vec::new(),
+        preview: None,
+    });
+    assert_eq!(state.peer_display_name(PairPeer::AgentA), "林澈");
+    assert_eq!(state.peer_display_name(PairPeer::AgentB), "知夏");
+    assert_eq!(state.peer_badge_index(PairPeer::AgentA), 4);
+    assert_eq!(state.peer_badge_index(PairPeer::AgentB), 7);
+
+    // 3. 双轨时间线筛选
+    let proposal = TimelineEventKind::ThoughtUpdate {
+        intent: Some(wincco_pair::PeerIntentKind::Proposal),
+    };
+    state.timeline_filter = PairTimelineFilter::Thought;
+    assert!(state.matches_timeline_filter(&proposal));
+    assert!(
+        !state.matches_timeline_filter(&TimelineEventKind::CodeEdit {
+            rel_path: PathBuf::from("src/a.rs"),
+        })
+    );
+    state.timeline_filter = PairTimelineFilter::Edit;
+    assert!(state.matches_timeline_filter(&TimelineEventKind::CodeEdit {
+        rel_path: PathBuf::from("src/a.rs"),
+    }));
+    assert!(!state.matches_timeline_filter(&proposal));
+
+    // 4. 客户端标签对齐 Winc 原生词风
+    assert_eq!(AgentPreset::Codex.client_label(), "Codex");
+    assert_eq!(AgentPreset::Agy.client_label(), "Antigravity");
+
+    // 5. 徽章缩写：中文取首字，拉丁取前 2 字母大写
+    let cn = AgentEmployee {
+        id: "linche".to_owned(),
+        name: "林澈".to_owned(),
+        role_title: String::new(),
+        badge_index: 4,
+        harness: AgentPreset::Codex,
+        model: None,
+        effort: None,
+        soul_markdown: String::new(),
+    };
+    let en_emp = AgentEmployee {
+        name: "Astra".to_owned(),
+        ..cn.clone()
+    };
+    assert_eq!(cn.initial(), "林");
+    assert_eq!(en_emp.initial(), "AS");
 }
 
 #[test]

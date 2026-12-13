@@ -196,6 +196,8 @@ struct RunningPair {
     session: PairSession,
     employee_a: AgentEmployee,
     employee_b: AgentEmployee,
+    /// 本场会话中 Agent B 实际使用的徽章色下标（两人撞色时临时错开 `(a + 3) % BADGE_COLORS`，不修改档案）。
+    effective_badge_b: usize,
     last_timeline_len: usize,
     last_presences: [PeerPresence; 2],
     last_dual_track: DualTrackState,
@@ -211,12 +213,12 @@ impl RunningPair {
             target_branch: self.session.sandbox().target_branch().to_owned(),
             agent_a_name: self.employee_a.display_name().to_owned(),
             agent_a_role: self.employee_a.role_title.clone(),
-            agent_a_badge: self.employee_a.badge_index,
+            agent_a_badge: self.employee_a.badge_index % winc_config::BADGE_COLORS,
             agent_a_preset: self.employee_a.harness,
             agent_a_model: self.employee_a.model.clone(),
             agent_b_name: self.employee_b.display_name().to_owned(),
             agent_b_role: self.employee_b.role_title.clone(),
-            agent_b_badge: self.employee_b.badge_index,
+            agent_b_badge: self.effective_badge_b,
             agent_b_preset: self.employee_b.harness,
             agent_b_model: self.employee_b.model.clone(),
             state: self.session.state(),
@@ -627,6 +629,14 @@ fn start_pair_session(
     let mut session = PairSession::start(sandbox, Box::new(agent_a), Box::new(agent_b), config)?;
     let _ = session.sync_engine_mut().start_watcher();
 
+    let badge_a = employee_a.badge_index % winc_config::BADGE_COLORS;
+    let raw_badge_b = employee_b.badge_index % winc_config::BADGE_COLORS;
+    let effective_badge_b = if raw_badge_b == badge_a {
+        (badge_a + 3) % winc_config::BADGE_COLORS
+    } else {
+        raw_badge_b
+    };
+
     let [pa, pb] = session.all_peer_presences();
     let presences = [pa.clone(), pb.clone()];
     let dual_track = session.dual_track().clone();
@@ -636,6 +646,7 @@ fn start_pair_session(
         session,
         employee_a,
         employee_b,
+        effective_badge_b,
         last_timeline_len: timeline_len,
         last_presences: presences,
         last_dual_track: dual_track,

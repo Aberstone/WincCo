@@ -92,6 +92,10 @@ fn draw_editor(app: &mut App, frame: &mut Frame<'_>) {
 /// 绘制一个窗格：标签栏和编辑区，以及分栏预览、合并的两侧等随标签变化的部分。`front` 为假
 /// 时是前台以外的窗格：合并的冲突只由前台窗格折叠、展开。
 fn draw_pane(app: &mut App, frame: &mut Frame<'_>, front: bool) {
+    if front && app.pair_shows_main_island() {
+        pair::main_island::draw(app, frame);
+        return;
+    }
     draw_top_bar(app, frame);
     if front {
         app.sync_merge_panes();

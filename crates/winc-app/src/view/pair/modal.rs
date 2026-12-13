@@ -1,570 +1,921 @@
-//! 结对编程模态对话框绘制：
-//! 1. 第一阶段「创建结对」居中模态框（由命令面板 `Action::CreatePair` 触发）；
-//! 2. 第三阶段「完成开发 · 交付分支」验证预览模态框（收敛徽章、测试输出、改动文件列表、
-//!    统一差异预览、可编辑提交信息、「继续开发」与「创建本地分支」）。
+//! 结对编程轻量模态对话框与选择器绘制：
+//! - `EmployeePicker` (`460px`)：为槽位 A/B 选择员工或发起招募；
+//! - `ModelPicker` (`460px`)：为员工选择探测到的真实可用模型或客户端默认；
+//! - `FilePicker` (`560px`)：按「打开的标签 / 项目文件 / 本地文件」关联需求文件；
+//! - `IssuePicker` (`560px`)：检索或选择仓库开放的 GitHub Issue；
+//! - `SourcePreview` (`560px`)：只读预览已关联的文件或 Issue 正文；
+//! - `ConfirmRemoveEmployee` (`460px`)：显式确认移除员工；
+//! - `Delivery`：完成开发 · 交付分支预览（无验证命令时无需强制勾选确认即可创建分支）。
 
-use cpui_render::{Color, Frame, Rect};
+use cpui_render::{Color, Font, Frame, Rect};
 use winc_i18n::t;
-use wincco_pair::{ChangedFileKind, PairPeer};
+use wincco_pair::{ChangedFileKind, DeliveryPreview, PairPeer};
 
-use super::{draw_pair_button, draw_pair_input, draw_pill_tag};
+use super::{
+    RADIUS_GROUP, draw_employee_badge, draw_ghost_button, draw_pair_button, draw_pair_input,
+    draw_pill_tag,
+};
 use crate::app::App;
-use crate::app::pair::{PairBusy, PairFieldId, PairHit, PairModal};
-use crate::icons;
-use crate::layout::pair::{layout_create_pair_modal, layout_delivery_modal};
-use crate::theme::{RADIUS_CARD, RADIUS_ROW};
-use crate::view::{center, draw_card_frame, ellipsize, ui_text, ui_text_small};
+use crate::app::pair::{FilePickerTab, PairBusy, PairFieldId, PairHit, PairModal, SourceKind};
+use crate::layout::pair::{PAIR_BUTTON_H, layout_delivery_modal};
+use crate::theme::{RADIUS_ROW, RADIUS_TAB};
+use crate::view::{center, ellipsize, icons, ui_text, ui_text_small};
 
-/// 绘制当前打开的结对模态框（如有）。
-pub(super) fn draw(app: &mut App, frame: &mut Frame<'_>) {
-    let Some(modal) = app.pair.modal else {
+/// 绘制当前打开中的结对模态对话框（若有）。
+pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>) {
+    let Some(modal) = app.pair.modal.clone() else {
         return;
     };
+    let window = app.layout.window;
+    frame.rect(window, app.palette.scrim_strong);
+    app.pair.push_hit(window, PairHit::ModalScrim);
+
     match modal {
-        PairModal::Create => draw_create_modal(app, frame),
-        PairModal::Delivery => draw_delivery_modal(app, frame),
+        PairModal::EmployeePicker(peer) => draw_employee_picker(app, frame, window, peer),
+        PairModal::ModelPicker => draw_model_picker(app, frame, window),
+        PairModal::FilePicker => draw_file_picker(app, frame, window),
+        PairModal::IssuePicker => draw_issue_picker(app, frame, window),
+        PairModal::SourcePreview(kind) => draw_source_preview(app, frame, window, kind),
+        PairModal::ConfirmRemoveEmployee { name, .. } => {
+            draw_confirm_remove_modal(app, frame, window, &name);
+        }
+        PairModal::Delivery => draw_delivery_modal(app, frame, window),
     }
 }
 
-/// 绘制第一阶段「创建结对」居中模态对话框。
-fn draw_create_modal(app: &mut App, frame: &mut Frame<'_>) {
-    let window = app.layout.window;
-    let layout = layout_create_pair_modal(window);
+/// 居中对话框外壳：返回 `(card, content_rect)`，并绘制标题行与右上角关闭按钮。
+fn draw_dialog_shell(
+    app: &mut App,
+    frame: &mut Frame<'_>,
+    window: Rect,
+    max_w: f32,
+    max_h: f32,
+    title: &str,
+) -> (Rect, Rect) {
+    let w = max_w.min((window.w - 32.0).max(280.0));
+    let h = max_h.min((window.h - 48.0).max(200.0));
+    let card = Rect::new(
+        window.x + ((window.w - w) / 2.0).round(),
+        window.y + ((window.h - h) / 2.0).round(),
+        w,
+        h,
+    );
     let p = &*app.palette;
+    frame.rect_clipped(card, RADIUS_GROUP, p.popup_border, window);
+    frame.rect_clipped(
+        card.inset(1.0, 1.0),
+        (RADIUS_GROUP - 1.0).max(0.0),
+        p.editor_bg,
+        window,
+    );
+    app.pair.push_hit(card, PairHit::ModalSurface);
 
-    // 遮罩与卡片外框（复用 Winc 对话框圆角投影样式）。
-    let covered = frame.covered(layout.card, RADIUS_CARD);
-    frame.rect_except(window, 0.0, p.scrim, covered);
-    draw_card_frame(frame, p, layout.card, RADIUS_CARD);
-    frame.rect_clipped(layout.card, RADIUS_CARD, p.popup_bg, window);
-
-    // 记录外层遮罩与卡片本身命中，防止点击穿透到编辑器。
-    app.pair.push_hit(window, PairHit::ModalScrim);
-    app.pair.push_hit(layout.card, PairHit::ModalSurface);
-
-    let clip = layout.card;
-    ui_text(
-        frame,
-        app,
-        layout.title.x,
-        layout.title,
-        t!("pair-title-create"),
+    let title_row = Rect::new(card.x + 20.0, card.y + 12.0, card.w - 68.0, 28.0);
+    let shown = ellipsize(frame, title, app.fonts.ui + 2.0, title_row.w);
+    frame.text(
+        Font::ui(app.fonts.ui + 2.0),
+        (title_row.x, title_row.y + 4.0),
+        &shown,
         p.text,
-        clip,
+        card,
     );
-    icons::close(frame, center(layout.close), 9.0, p.text_muted, clip);
-    app.pair.push_hit(layout.close, PairHit::CloseModal);
 
-    let repo_text = match app.pair_repo_summary() {
-        Some((repo, base)) => t!("pair-repo-info", repo = repo, base = base),
-        None => t!("pair-no-folder").to_owned(),
+    let close_rect = Rect::new(card.right() - 44.0, card.y + 12.0, 28.0, 28.0);
+    let (mx, my) = app.mouse_position();
+    if close_rect.contains(mx, my) {
+        frame.rect_clipped(close_rect, RADIUS_ROW, p.hover, card);
+    }
+    icons::close(frame, center(close_rect), 7.5, p.text_muted, card);
+    app.pair.push_hit(close_rect, PairHit::CloseModal);
+
+    let content = Rect::new(
+        card.x + 20.0,
+        card.y + 50.0,
+        (card.w - 40.0).max(40.0),
+        (card.h - 68.0).max(40.0),
+    );
+    (card, content)
+}
+
+/// `460px` 结对员工选择器。
+fn draw_employee_picker(app: &mut App, frame: &mut Frame<'_>, window: Rect, peer: PairPeer) {
+    let roster = app.pair.roster.clone();
+    let desired_h = (52.0 + roster.len() as f32 * 50.0 + 54.0).clamp(210.0, 460.0);
+    let (_card, content) = draw_dialog_shell(
+        app,
+        frame,
+        window,
+        460.0,
+        desired_h,
+        t!("pair-dialog-select-employee"),
+    );
+    app.pair.modal_viewport = content;
+
+    let current_id = match peer {
+        PairPeer::AgentA => app.pair.form.selected_employee_a.clone(),
+        PairPeer::AgentB => app.pair.form.selected_employee_b.clone(),
     };
-    let repo_shown = ellipsize(frame, &repo_text, app.fonts.ui_small, layout.repo_info.w);
-    ui_text_small(
-        frame,
-        app,
-        layout.repo_info.x,
-        layout.repo_info,
-        &repo_shown,
-        p.text_muted,
-        clip,
-    );
+    let other_id = match peer {
+        PairPeer::AgentA => app.pair.form.selected_employee_b.clone(),
+        PairPeer::AgentB => app.pair.form.selected_employee_a.clone(),
+    };
 
-    let popup_bg = p.popup_bg;
+    let start_y = content.y - app.pair.modal_scroll;
+    let mut y = start_y;
+    let (mx, my) = app.mouse_position();
 
-    // 需求输入框。
-    let req_lbl = Rect::new(
-        layout.requirement.x,
-        layout.requirement.y - 18.0,
-        layout.requirement.w,
-        16.0,
-    );
-    ui_text_small(
-        frame,
-        app,
-        req_lbl.x,
-        req_lbl,
-        t!("pair-field-requirement"),
-        p.text_muted,
-        clip,
-    );
-    draw_pair_input(
-        app,
-        frame,
-        layout.requirement,
-        popup_bg,
-        PairFieldId::Requirement,
-        t!("pair-field-requirement-placeholder"),
-        false,
-        clip,
-    );
+    for emp in &roster {
+        let row = Rect::new(content.x, y, content.w, 46.0);
+        let is_current = emp.id == current_id;
+        let is_other = emp.id == other_id && roster.len() >= 2;
 
-    // Agent A / B 选择按钮。
-    let a_lbl = Rect::new(
-        layout.agent_a.x,
-        layout.agent_a.y - 18.0,
-        layout.agent_a.w,
-        16.0,
-    );
-    let b_lbl = Rect::new(
-        layout.agent_b.x,
-        layout.agent_b.y - 18.0,
-        layout.agent_b.w,
-        16.0,
-    );
-    ui_text_small(
-        frame,
-        app,
-        a_lbl.x,
-        a_lbl,
-        t!("pair-field-agent-a"),
-        app.palette.text_muted,
-        clip,
-    );
-    ui_text_small(
-        frame,
-        app,
-        b_lbl.x,
-        b_lbl,
-        t!("pair-field-agent-b"),
-        app.palette.text_muted,
-        clip,
-    );
-    let a_text = app.pair.form.agent_a.peer_badge_label(PairPeer::AgentA);
-    let b_text = app.pair.form.agent_b.peer_badge_label(PairPeer::AgentB);
-    draw_pair_button(
-        app,
-        frame,
-        layout.agent_a,
-        &a_text,
-        false,
-        false,
-        clip,
-        PairHit::ToggleAgentA,
-    );
-    draw_pair_button(
-        app,
-        frame,
-        layout.agent_b,
-        &b_text,
-        false,
-        false,
-        clip,
-        PairHit::ToggleAgentB,
-    );
+        if !is_other && row.contains(mx, my) {
+            frame.rect_clipped(row, RADIUS_TAB, app.palette.hover, content);
+        }
 
-    // 目标分支名。
-    let br_lbl = Rect::new(
-        layout.target_branch.x,
-        layout.target_branch.y - 18.0,
-        layout.target_branch.w,
-        16.0,
-    );
-    ui_text_small(
-        frame,
-        app,
-        br_lbl.x,
-        br_lbl,
-        t!("pair-field-target-branch"),
-        app.palette.text_muted,
-        clip,
-    );
-    draw_pair_input(
-        app,
-        frame,
-        layout.target_branch,
-        popup_bg,
-        PairFieldId::TargetBranch,
-        t!("pair-field-target-branch-placeholder"),
-        false,
-        clip,
-    );
+        let badge = Rect::new(row.x + 8.0, row.y + 13.0, 20.0, 20.0);
+        draw_employee_badge(app, frame, badge, emp.badge_index, &emp.initial(), content);
 
-    // 验证命令。
-    let vf_lbl = Rect::new(
-        layout.verify_command.x,
-        layout.verify_command.y - 18.0,
-        layout.verify_command.w,
-        16.0,
-    );
-    ui_text_small(
-        frame,
-        app,
-        vf_lbl.x,
-        vf_lbl,
-        t!("pair-field-verify-command"),
-        app.palette.text_muted,
-        clip,
-    );
-    draw_pair_input(
-        app,
-        frame,
-        layout.verify_command,
-        popup_bg,
-        PairFieldId::VerifyCommand,
-        t!("pair-field-verify-placeholder"),
-        false,
-        clip,
-    );
+        let right_edge = if is_other {
+            let txt = t!("pair-emp-other-selected");
+            let tw = frame.measure(Font::ui(app.fonts.ui_small), txt);
+            ui_text_small(
+                frame,
+                app,
+                row.right() - 8.0 - tw,
+                row,
+                txt,
+                app.palette.text_dim,
+                content,
+            );
+            row.right() - 16.0 - tw
+        } else if is_current {
+            icons::check(
+                frame,
+                (row.right() - 16.0, row.y + row.h / 2.0),
+                10.0,
+                app.palette.accent,
+                content,
+            );
+            row.right() - 32.0
+        } else {
+            row.right() - 10.0
+        };
 
-    // 错误提示（若有）绘制在底部按钮左侧。
-    if let Some(err) = app.pair.form.error.clone() {
-        let err_rect = Rect::new(
-            layout.requirement.x,
-            layout.cancel.y,
-            (layout.cancel.x - layout.requirement.x - 8.0).max(0.0),
-            layout.cancel.h,
+        let tx = badge.right() + 10.0;
+        let avail = (right_edge - tx).max(40.0);
+        let model = app
+            .pair
+            .model_display_name(emp.harness, emp.model.as_deref());
+        let line1 = format!("{} · {}", emp.display_name(), model);
+        let (quota, _) = app.pair.short_quota_summary(emp);
+        let line2 = if quota.is_empty() {
+            emp.harness.client_label().to_owned()
+        } else {
+            format!("{} · {quota}", emp.harness.client_label())
+        };
+
+        let l1 = ellipsize(frame, &line1, app.fonts.ui, avail);
+        let l2 = ellipsize(frame, &line2, app.fonts.ui_small, avail);
+        let name_col = if is_other {
+            app.palette.text_dim
+        } else {
+            app.palette.text
+        };
+        ui_text(
+            frame,
+            app,
+            tx,
+            Rect::new(tx, row.y + 5.0, avail, 18.0),
+            &l1,
+            name_col,
+            content,
         );
-        let shown = ellipsize(frame, &err, app.fonts.ui_small, err_rect.w);
         ui_text_small(
             frame,
             app,
-            err_rect.x,
-            err_rect,
-            &shown,
-            app.palette.error,
-            clip,
+            tx,
+            Rect::new(tx, row.y + 24.0, avail, 16.0),
+            &l2,
+            app.palette.text_muted,
+            content,
         );
+
+        if !is_other {
+            app.pair.push_hit(
+                row.intersect(content),
+                PairHit::AssignEmployee {
+                    peer,
+                    id: emp.id.clone(),
+                },
+            );
+        }
+        y += row.h + 2.0;
     }
 
-    let creating = app.pair.busy == Some(PairBusy::Starting);
+    // 分隔线 + 底部「+ 招募 Agent 员工」
+    y += 4.0;
+    frame.rect_clipped(
+        Rect::new(content.x, y, content.w, 1.0),
+        0.0,
+        app.palette.separator,
+        content,
+    );
+    y += 7.0;
+    let recruit_row = Rect::new(content.x, y, content.w, 36.0);
+    if recruit_row.contains(mx, my) {
+        frame.rect_clipped(recruit_row, RADIUS_TAB, app.palette.hover, content);
+    }
+    icons::plus(
+        frame,
+        (recruit_row.x + 18.0, recruit_row.y + recruit_row.h / 2.0),
+        8.0,
+        app.palette.text_muted,
+        content,
+    );
+    ui_text(
+        frame,
+        app,
+        recruit_row.x + 34.0,
+        recruit_row,
+        t!("pair-title-recruit"),
+        app.palette.text,
+        content,
+    );
+    app.pair.push_hit(
+        recruit_row.intersect(content),
+        PairHit::StartRecruit(Some(peer)),
+    );
+    y += recruit_row.h + 8.0;
+
+    app.pair.modal_content_h = (y - start_y).max(0.0);
+}
+
+/// `460px` 模型选择弹窗（展示探测到的真实可用模型 + 客户端默认）。
+fn draw_model_picker(app: &mut App, frame: &mut Frame<'_>, window: Rect) {
+    let options = app.pair.model_options(app.pair.employee_draft.harness);
+    let desired_h = (64.0 + options.len() as f32 * 38.0).clamp(200.0, 460.0);
+    let (_card, content) = draw_dialog_shell(
+        app,
+        frame,
+        window,
+        460.0,
+        desired_h,
+        t!("pair-emp-field-model"),
+    );
+    app.pair.modal_viewport = content;
+
+    let current = app.pair.employee_draft.model.clone();
+    let start_y = content.y - app.pair.modal_scroll;
+    let mut y = start_y;
+    let (mx, my) = app.mouse_position();
+
+    for (model_id, label) in options {
+        let row = Rect::new(content.x, y, content.w, 36.0);
+        let selected = current == model_id;
+        if selected {
+            frame.rect_clipped(row, RADIUS_TAB, app.palette.selected_inactive, content);
+        } else if row.contains(mx, my) {
+            frame.rect_clipped(row, RADIUS_TAB, app.palette.hover, content);
+        }
+        let avail = (row.w - 40.0).max(40.0);
+        let shown = ellipsize(frame, &label, app.fonts.ui, avail);
+        ui_text(
+            frame,
+            app,
+            row.x + 10.0,
+            row,
+            &shown,
+            app.palette.text,
+            content,
+        );
+        if selected {
+            icons::check(
+                frame,
+                (row.right() - 16.0, row.y + row.h / 2.0),
+                10.0,
+                app.palette.accent,
+                content,
+            );
+        }
+        app.pair
+            .push_hit(row.intersect(content), PairHit::PickModel(model_id));
+        y += 38.0;
+    }
+
+    app.pair.modal_content_h = (y - start_y + 8.0).max(0.0);
+}
+
+/// `560px` 「添加需求文件」弹窗（打开的标签 / 项目文件 / 本地文件）。
+fn draw_file_picker(app: &mut App, frame: &mut Frame<'_>, window: Rect) {
+    let (_card, content) =
+        draw_dialog_shell(app, frame, window, 560.0, 460.0, t!("pair-dialog-add-file"));
+
+    // 3 分段：打开的标签 / 项目文件 / 本地文件
+    let seg_rect = Rect::new(content.x, content.y, content.w, 28.0);
+    frame.rect_clipped(seg_rect, RADIUS_TAB, app.palette.hover, content);
+    let inner = seg_rect.inset(2.0, 2.0);
+    let sw = ((inner.w - 4.0) / 3.0).floor();
+    let tabs = [
+        (FilePickerTab::OpenTabs, t!("pair-files-tab-open")),
+        (FilePickerTab::ProjectFiles, t!("pair-files-tab-project")),
+        (FilePickerTab::LocalFile, t!("pair-files-tab-local")),
+    ];
+    let (mx, my) = app.mouse_position();
+    for (idx, (tab, label)) in tabs.into_iter().enumerate() {
+        let r = Rect::new(inner.x + idx as f32 * (sw + 2.0), inner.y, sw, inner.h);
+        let active = app.pair.form.file_picker_tab == tab;
+        if active {
+            frame.rect_clipped(r, RADIUS_ROW, app.palette.selected_inactive, content);
+        } else if r.contains(mx, my) {
+            frame.rect_clipped(r, RADIUS_ROW, app.palette.hover, content);
+        }
+        let tw = frame.measure(Font::ui(app.fonts.ui_small), label);
+        ui_text_small(
+            frame,
+            app,
+            r.x + ((r.w - tw) / 2.0).max(4.0),
+            r,
+            label,
+            if active {
+                app.palette.text
+            } else {
+                app.palette.text_muted
+            },
+            content,
+        );
+        app.pair
+            .push_hit(r.intersect(content), PairHit::SetFilePickerTab(tab));
+    }
+
+    let mut y = seg_rect.bottom() + 12.0;
+
+    if app.pair.form.file_picker_tab == FilePickerTab::LocalFile {
+        let browse_row = Rect::new(content.x, y, content.w, 40.0);
+        if browse_row.contains(mx, my) {
+            frame.rect_clipped(browse_row, RADIUS_TAB, app.palette.hover, content);
+        } else {
+            frame.rect_clipped(browse_row, RADIUS_TAB, app.palette.group_bg, content);
+        }
+        icons::folder(
+            frame,
+            (browse_row.x + 12.0, browse_row.y + 13.0),
+            false,
+            app.palette.text_muted,
+            content,
+        );
+        ui_text(
+            frame,
+            app,
+            browse_row.x + 34.0,
+            browse_row,
+            t!("pair-btn-browse-local-file"),
+            app.palette.text,
+            content,
+        );
+        app.pair
+            .push_hit(browse_row.intersect(content), PairHit::BrowseLocalFile);
+        app.pair.modal_viewport = Rect::default();
+        app.pair.modal_content_h = 0.0;
+        return;
+    }
+
+    // 过滤输入框
+    let filter_rect = Rect::new(content.x, y, content.w, 30.0);
+    let base = app.palette.group_bg;
+    draw_pair_input(
+        app,
+        frame,
+        filter_rect,
+        base,
+        PairFieldId::FileFilter,
+        t!("pair-files-filter-placeholder"),
+        false,
+        content,
+    );
+    y = filter_rect.bottom() + 8.0;
+
+    let list_view = Rect::new(content.x, y, content.w, (content.bottom() - y).max(20.0));
+    app.pair.modal_viewport = list_view;
+
+    let query = app.pair.form.file_filter.text().trim().to_ascii_lowercase();
+    let repo_root = app
+        .git
+        .root
+        .clone()
+        .or_else(|| app.editor.root().map(std::path::Path::to_path_buf));
+
+    let candidates: Vec<(std::path::PathBuf, String)> = match app.pair.form.file_picker_tab {
+        FilePickerTab::OpenTabs => app
+            .editor
+            .documents
+            .iter()
+            .filter_map(|doc| {
+                let path = doc.path.clone()?;
+                let display = repo_root
+                    .as_deref()
+                    .and_then(|r| path.strip_prefix(r).ok())
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|| path.to_string_lossy().replace('\\', "/"));
+                Some((path, display))
+            })
+            .filter(|(_, d)| query.is_empty() || d.to_ascii_lowercase().contains(&query))
+            .collect(),
+        FilePickerTab::ProjectFiles => app
+            .pair
+            .project_files
+            .iter()
+            .filter(|(_, d)| query.is_empty() || d.to_ascii_lowercase().contains(&query))
+            .cloned()
+            .collect(),
+        FilePickerTab::LocalFile => Vec::new(),
+    };
+
+    if candidates.is_empty() {
+        ui_text_small(
+            frame,
+            app,
+            list_view.x + 8.0,
+            Rect::new(
+                list_view.x + 8.0,
+                list_view.y + 12.0,
+                list_view.w - 16.0,
+                20.0,
+            ),
+            t!("pair-files-empty"),
+            app.palette.text_muted,
+            list_view,
+        );
+        app.pair.modal_content_h = 0.0;
+        return;
+    }
+
+    let start_y = list_view.y - app.pair.modal_scroll;
+    let mut ly = start_y;
+    for (path, display) in candidates {
+        let row = Rect::new(list_view.x, ly, list_view.w, 34.0);
+        ly += 36.0;
+        if row.bottom() < list_view.y || row.y > list_view.bottom() {
+            continue;
+        }
+        let already = app.pair.form.attached_files.iter().any(|f| f.path == path);
+        if !already && row.contains(mx, my) {
+            frame.rect_clipped(row, RADIUS_ROW, app.palette.hover, list_view);
+        }
+        icons::document(
+            frame,
+            (row.x + 8.0, row.y + 10.0),
+            (11.0, 13.0),
+            app.palette.text_muted,
+            list_view,
+        );
+        let shown = ellipsize(frame, &display, app.fonts.ui, (row.w - 60.0).max(40.0));
+        ui_text(
+            frame,
+            app,
+            row.x + 28.0,
+            row,
+            &shown,
+            if already {
+                app.palette.text_muted
+            } else {
+                app.palette.text
+            },
+            list_view,
+        );
+        if already {
+            icons::check(
+                frame,
+                (row.right() - 16.0, row.y + row.h / 2.0),
+                10.0,
+                app.palette.accent,
+                list_view,
+            );
+        } else {
+            icons::plus(
+                frame,
+                (row.right() - 16.0, row.y + row.h / 2.0),
+                7.5,
+                app.palette.text_muted,
+                list_view,
+            );
+            app.pair
+                .push_hit(row.intersect(list_view), PairHit::AttachFilePath(path));
+        }
+    }
+    app.pair.modal_content_h = (ly - start_y + 8.0).max(0.0);
+}
+
+/// `560px` 「添加 GitHub Issue」弹窗（编号 / URL 检索 + 当前仓库开放 Issue 列表）。
+fn draw_issue_picker(app: &mut App, frame: &mut Frame<'_>, window: Rect) {
+    let (_card, content) = draw_dialog_shell(
+        app,
+        frame,
+        window,
+        560.0,
+        460.0,
+        t!("pair-dialog-add-issue"),
+    );
+
+    let fetch_label = if app.pair.form.issue_loading {
+        t!("pair-usage-loading")
+    } else {
+        t!("pair-btn-fetch-issue")
+    };
+    let fetch_w = (frame.measure(Font::ui(app.fonts.ui_small), fetch_label) + 22.0).max(68.0);
+    let query_rect = Rect::new(
+        content.x,
+        content.y,
+        (content.w - fetch_w - 8.0).max(120.0),
+        30.0,
+    );
+    let base = app.palette.group_bg;
+    draw_pair_input(
+        app,
+        frame,
+        query_rect,
+        base,
+        PairFieldId::IssueQuery,
+        t!("pair-issue-query-placeholder"),
+        false,
+        content,
+    );
     draw_pair_button(
         app,
         frame,
-        layout.cancel,
-        t!("pair-btn-cancel"),
-        false,
-        creating,
-        clip,
+        Rect::new(query_rect.right() + 8.0, content.y, fetch_w, 30.0),
+        fetch_label,
+        true,
+        app.pair.form.issue_loading || app.pair.form.issue_query.text().trim().is_empty(),
+        content,
+        PairHit::FetchIssueFromInput,
+    );
+
+    let mut y = query_rect.bottom() + 10.0;
+
+    if let Some(err) = app.pair.form.issue_error.clone() {
+        let shown = ellipsize(frame, &err, app.fonts.ui_small, content.w);
+        ui_text_small(
+            frame,
+            app,
+            content.x,
+            Rect::new(content.x, y, content.w, 20.0),
+            &shown,
+            app.palette.warning,
+            content,
+        );
+        y += 24.0;
+    }
+
+    let list_view = Rect::new(content.x, y, content.w, (content.bottom() - y).max(20.0));
+    app.pair.modal_viewport = list_view;
+
+    if app.pair.form.issues_loading {
+        ui_text_small(
+            frame,
+            app,
+            list_view.x + 6.0,
+            Rect::new(
+                list_view.x + 6.0,
+                list_view.y + 8.0,
+                list_view.w - 12.0,
+                20.0,
+            ),
+            t!("pair-usage-loading"),
+            app.palette.text_muted,
+            list_view,
+        );
+        app.pair.modal_content_h = 0.0;
+        return;
+    }
+
+    let query = app.pair.form.issue_query.text().trim().to_ascii_lowercase();
+    let issues: Vec<_> = app
+        .pair
+        .form
+        .issues_list
+        .iter()
+        .filter(|it| {
+            query.is_empty()
+                || it.title.to_ascii_lowercase().contains(&query)
+                || format!("#{}", it.number).contains(&query)
+        })
+        .cloned()
+        .collect();
+
+    if issues.is_empty() {
+        ui_text_small(
+            frame,
+            app,
+            list_view.x + 6.0,
+            Rect::new(
+                list_view.x + 6.0,
+                list_view.y + 8.0,
+                list_view.w - 12.0,
+                20.0,
+            ),
+            t!("pair-issues-empty"),
+            app.palette.text_muted,
+            list_view,
+        );
+        app.pair.modal_content_h = 0.0;
+        return;
+    }
+
+    let selected_num = app.pair.form.selected_issue.as_ref().map(|i| i.number);
+    let start_y = list_view.y - app.pair.modal_scroll;
+    let mut ly = start_y;
+    let (mx, my) = app.mouse_position();
+
+    for it in issues {
+        let row = Rect::new(list_view.x, ly, list_view.w, 42.0);
+        ly += 44.0;
+        if row.bottom() < list_view.y || row.y > list_view.bottom() {
+            continue;
+        }
+        let is_selected = selected_num == Some(it.number);
+        if row.contains(mx, my) {
+            frame.rect_clipped(row, RADIUS_ROW, app.palette.hover, list_view);
+        }
+        let title = format!("#{}  {}", it.number, it.title);
+        let shown = ellipsize(frame, &title, app.fonts.ui, (row.w - 42.0).max(40.0));
+        ui_text(
+            frame,
+            app,
+            row.x + 8.0,
+            Rect::new(row.x + 8.0, row.y + 4.0, row.w - 42.0, 18.0),
+            &shown,
+            app.palette.text,
+            list_view,
+        );
+        let sub = if it.labels.is_empty() {
+            it.url.clone()
+        } else {
+            it.labels.join(" · ")
+        };
+        let sub_shown = ellipsize(frame, &sub, app.fonts.ui_small, (row.w - 42.0).max(40.0));
+        ui_text_small(
+            frame,
+            app,
+            row.x + 8.0,
+            Rect::new(row.x + 8.0, row.y + 22.0, row.w - 42.0, 16.0),
+            &sub_shown,
+            app.palette.text_muted,
+            list_view,
+        );
+        if is_selected {
+            icons::check(
+                frame,
+                (row.right() - 16.0, row.y + row.h / 2.0),
+                10.0,
+                app.palette.accent,
+                list_view,
+            );
+        } else {
+            icons::plus(
+                frame,
+                (row.right() - 16.0, row.y + row.h / 2.0),
+                7.5,
+                app.palette.text_muted,
+                list_view,
+            );
+            app.pair.push_hit(
+                row.intersect(list_view),
+                PairHit::FetchIssueNumber(it.number),
+            );
+        }
+    }
+    app.pair.modal_content_h = (ly - start_y + 8.0).max(0.0);
+}
+
+/// `560px` 只读预览单条已添加来源（文件正文或 GitHub Issue 正文）。
+fn draw_source_preview(app: &mut App, frame: &mut Frame<'_>, window: Rect, kind: SourceKind) {
+    let (title, path_line, body) = match kind {
+        SourceKind::Issue => match &app.pair.form.selected_issue {
+            Some(issue) => (
+                format!("#{} · {}", issue.number, issue.title),
+                issue.url.clone(),
+                issue.body.clone(),
+            ),
+            None => return,
+        },
+        SourceKind::File(idx) => match app.pair.form.attached_files.get(idx) {
+            Some(file) => (
+                file.rel_display.clone(),
+                file.path.display().to_string(),
+                file.content.clone(),
+            ),
+            None => return,
+        },
+    };
+
+    let (_card, content) = draw_dialog_shell(app, frame, window, 560.0, 480.0, &title);
+    let mut y = content.y;
+    if !path_line.is_empty() {
+        let shown = ellipsize(frame, &path_line, app.fonts.ui_small, content.w);
+        ui_text_small(
+            frame,
+            app,
+            content.x,
+            Rect::new(content.x, y, content.w, 18.0),
+            &shown,
+            app.palette.text_muted,
+            content,
+        );
+        y += 22.0;
+        frame.rect_clipped(
+            Rect::new(content.x, y, content.w, 1.0),
+            0.0,
+            app.palette.separator,
+            content,
+        );
+        y += 8.0;
+    }
+
+    let body_view = Rect::new(content.x, y, content.w, (content.bottom() - y).max(24.0));
+    app.pair.modal_viewport = body_view;
+
+    let lh = 18.0;
+    let start_y = body_view.y - app.pair.modal_scroll;
+    let mut ly = start_y;
+    for line in body.lines().take(500) {
+        if ly + lh >= body_view.y && ly <= body_view.bottom() {
+            let shown = ellipsize(frame, line, app.fonts.code.min(12.5), body_view.w);
+            frame.text(
+                Font::mono(app.fonts.code.min(12.5)),
+                (body_view.x, ly),
+                &shown,
+                app.palette.text,
+                body_view,
+            );
+        }
+        ly += lh;
+    }
+    app.pair.modal_content_h = (ly - start_y + 12.0).max(0.0);
+}
+
+/// `460px` 显式确认移除 Agent 员工弹窗（`要移除「{ $name }」吗？`）。
+fn draw_confirm_remove_modal(app: &mut App, frame: &mut Frame<'_>, window: Rect, name: &str) {
+    let (_card, content) = draw_dialog_shell(
+        app,
+        frame,
+        window,
+        460.0,
+        164.0,
+        t!("pair-dialog-remove-title"),
+    );
+
+    let msg = t!("pair-dialog-remove-body", name = name);
+    ui_text(
+        frame,
+        app,
+        content.x,
+        Rect::new(content.x, content.y + 4.0, content.w, 24.0),
+        &msg,
+        app.palette.text,
+        content,
+    );
+
+    let btn_y = content.bottom() - PAIR_BUTTON_H;
+    let remove_label = t!("pair-btn-remove-employee");
+    let remove_w = (frame.measure(Font::ui(app.fonts.ui_small), remove_label) + 28.0).max(76.0);
+    let remove_rect = Rect::new(content.right() - remove_w, btn_y, remove_w, PAIR_BUTTON_H);
+
+    let cancel_label = t!("pair-btn-cancel");
+    let cancel_w = (frame.measure(Font::ui(app.fonts.ui_small), cancel_label) + 24.0).max(68.0);
+    let cancel_rect = Rect::new(
+        remove_rect.x - 10.0 - cancel_w,
+        btn_y,
+        cancel_w,
+        PAIR_BUTTON_H,
+    );
+
+    draw_ghost_button(
+        app,
+        frame,
+        cancel_rect,
+        cancel_label,
+        app.palette.text_muted,
+        content,
         PairHit::CloseModal,
     );
     draw_pair_button(
         app,
         frame,
-        layout.submit,
-        if creating {
-            t!("pair-btn-creating")
-        } else {
-            t!("pair-btn-create")
-        },
+        remove_rect,
+        remove_label,
         true,
-        creating || app.pair_repo_summary().is_none(),
-        clip,
-        PairHit::SubmitCreate,
+        false,
+        content,
+        PairHit::ConfirmRemoveEmployee,
     );
 }
 
-/// 绘制第三阶段「完成开发 · 交付分支」交付预览模态框。
-fn draw_delivery_modal(app: &mut App, frame: &mut Frame<'_>) {
+/// 第三阶段「完成开发 · 交付分支」验证预览对话框（无验证命令时无需强制勾选确认即可直接创建分支）。
+fn draw_delivery_modal(app: &mut App, frame: &mut Frame<'_>, window: Rect) {
     let Some(preview) = app.pair.snapshot.as_ref().and_then(|s| s.preview.clone()) else {
         return;
     };
-
-    let window = app.layout.window;
     let layout = layout_delivery_modal(window);
-    let p = &*app.palette;
 
-    let covered = frame.covered(layout.card, RADIUS_CARD);
-    frame.rect_except(window, 0.0, p.scrim, covered);
-    draw_card_frame(frame, p, layout.card, RADIUS_CARD);
-    frame.rect_clipped(layout.card, RADIUS_CARD, p.popup_bg, window);
-
-    app.pair.push_hit(window, PairHit::ModalScrim);
+    frame.rect_clipped(layout.card, RADIUS_GROUP, app.palette.popup_border, window);
+    frame.rect_clipped(
+        layout.card.inset(1.0, 1.0),
+        (RADIUS_GROUP - 1.0).max(0.0),
+        app.palette.editor_bg,
+        window,
+    );
     app.pair.push_hit(layout.card, PairHit::ModalSurface);
 
-    let clip = layout.card;
+    // 标题行与关闭按钮
     ui_text(
         frame,
         app,
         layout.title.x,
         layout.title,
         t!("pair-delivery-title"),
-        p.text,
-        clip,
+        app.palette.text,
+        layout.card,
     );
-    icons::close(frame, center(layout.close), 9.0, p.text_muted, clip);
+    let (mx, my) = app.mouse_position();
+    if layout.close.contains(mx, my) {
+        frame.rect_clipped(layout.close, RADIUS_ROW, app.palette.hover, layout.card);
+    }
+    icons::close(
+        frame,
+        center(layout.close),
+        7.5,
+        app.palette.text_muted,
+        layout.card,
+    );
     app.pair.push_hit(layout.close, PairHit::CloseModal);
 
-    // 1. 收敛徽章 + 测试命令结果徽章 + 目标分支名。
-    let mut sx = draw_pill_tag(
-        app,
-        frame,
-        layout.status_row.x,
-        layout.status_row.y + 2.0,
-        20.0,
-        t!("pair-delivery-converged"),
-        p.git_added,
-        Color::hex(0x1A1B1F),
-        clip,
-    ) + 8.0;
+    // 摘要徽章条（分支名 + 三目录收敛 + 验证测试结果）
+    draw_delivery_summary_bar(app, frame, layout.status_row, layout.card, &preview);
 
-    let (test_label, test_bg, test_fg) = match &preview.test_result {
-        Some(res) if res.timed_out => (
-            t!("pair-delivery-test-timeout").to_owned(),
-            p.warning,
-            Color::hex(0x1A1B1F),
-        ),
-        Some(res) if res.passed => (
-            t!(
-                "pair-delivery-test-passed",
-                code = res.exit_code.unwrap_or(0)
-            ),
-            p.git_added,
-            Color::hex(0x1A1B1F),
-        ),
-        Some(res) => (
-            t!(
-                "pair-delivery-test-failed",
-                code = res.exit_code.unwrap_or(-1)
-            ),
-            p.error,
-            p.text_on_accent,
-        ),
-        None => (
-            t!("pair-delivery-test-none").to_owned(),
-            p.group_bg,
-            p.text_muted,
-        ),
-    };
-    sx = draw_pill_tag(
-        app,
-        frame,
-        sx,
-        layout.status_row.y + 2.0,
-        20.0,
-        &test_label,
-        test_bg,
-        test_fg,
-        clip,
-    ) + 8.0;
-
-    let branch_text = ellipsize(
-        frame,
-        &preview.target_branch,
-        app.fonts.ui_small,
-        (layout.status_row.right() - sx).max(0.0),
-    );
-    ui_text_small(
-        frame,
-        app,
-        sx,
-        layout.status_row,
-        &branch_text,
-        p.accent,
-        clip,
-    );
-
-    // 2. 验证命令输出滚动区。
-    frame.rect_clipped(layout.test_output, RADIUS_ROW, p.group_bg, clip);
-    app.pair.delivery_test_viewport = layout.test_output;
-    let test_lines: Vec<String> = match &preview.test_result {
-        Some(res) => {
-            let mut lines = vec![format!("$ {}", res.command)];
-            for line in res.stdout.lines().chain(res.stderr.lines()) {
-                lines.push(line.to_owned());
-            }
-            lines
-        }
-        None => vec![t!("pair-delivery-test-none").to_owned()],
-    };
-    let line_h = 16.0;
-    app.pair.delivery_test_content_h = test_lines.len() as f32 * line_h + 8.0;
-    let max_test_scroll = (app.pair.delivery_test_content_h - layout.test_output.h).max(0.0);
-    app.pair.delivery_test_scroll = app.pair.delivery_test_scroll.clamp(0.0, max_test_scroll);
-    for (i, line) in test_lines.iter().enumerate() {
-        let ly = layout.test_output.y + 4.0 + i as f32 * line_h - app.pair.delivery_test_scroll;
-        let row = Rect::new(
-            layout.test_output.x + 8.0,
-            ly,
-            (layout.test_output.w - 16.0).max(0.0),
-            line_h,
-        );
-        if row.bottom() < layout.test_output.y || row.y > layout.test_output.bottom() {
-            continue;
-        }
-        let shown = ellipsize(frame, line, app.fonts.ui_small, row.w);
-        ui_text_small(
-            frame,
-            app,
-            row.x,
-            row,
-            &shown,
-            p.text_muted,
-            layout.test_output,
-        );
-    }
-
-    // 3. 左侧变更文件清单（点击可直达对应文件）。
-    frame.rect_clipped(layout.files, RADIUS_ROW, p.group_bg, clip);
-    let files_header = Rect::new(
-        layout.files.x + 8.0,
-        layout.files.y + 4.0,
-        (layout.files.w - 16.0).max(0.0),
-        18.0,
-    );
-    let count_label = t!(
-        "pair-delivery-changed-files",
-        count = preview.changed_files.len()
-    );
-    ui_text_small(
-        frame,
-        app,
-        files_header.x,
-        files_header,
-        &count_label,
-        p.text_muted,
-        layout.files,
-    );
-
-    let (mx, my) = app.mouse_position();
-    if preview.changed_files.is_empty() {
-        let empty_row = Rect::new(
-            layout.files.x + 8.0,
-            files_header.bottom() + 6.0,
-            files_header.w,
-            18.0,
-        );
-        ui_text_small(
-            frame,
-            app,
-            empty_row.x,
-            empty_row,
-            t!("pair-delivery-no-changes"),
-            p.text_dim,
-            layout.files,
-        );
+    // 可选验证测试输出区
+    if let Some(test_res) = &preview.test_result {
+        draw_delivery_test_output(app, frame, layout.test_output, layout.card, test_res);
     } else {
-        let mut fy = files_header.bottom() + 4.0;
-        for file in &preview.changed_files {
-            if fy + 20.0 > layout.files.bottom() {
-                break;
-            }
-            let row = Rect::new(
-                layout.files.x + 4.0,
-                fy,
-                (layout.files.w - 8.0).max(0.0),
-                20.0,
-            );
-            if row.contains(mx, my) {
-                frame.rect_clipped(row, RADIUS_ROW, app.palette.hover, layout.files);
-            }
-            let (badge, badge_color) = match file.kind {
-                ChangedFileKind::Added => ("A", app.palette.git_added),
-                ChangedFileKind::Modified => ("M", app.palette.git_modified),
-                ChangedFileKind::Deleted => ("D", app.palette.git_deleted),
-                ChangedFileKind::Renamed => ("R", app.palette.accent),
-            };
-            ui_text_small(
-                frame,
-                app,
-                row.x + 4.0,
-                row,
-                badge,
-                badge_color,
-                layout.files,
-            );
-            let rel_str = file.path.display().to_string();
-            let shown = ellipsize(frame, &rel_str, app.fonts.ui_small, (row.w - 22.0).max(0.0));
-            ui_text_small(
-                frame,
-                app,
-                row.x + 18.0,
-                row,
-                &shown,
-                app.palette.text,
-                layout.files,
-            );
-            app.pair.push_hit(
-                row.intersect(layout.files),
-                PairHit::DeliveryOpenFile(file.path.clone()),
-            );
-            fy += 21.0;
-        }
+        frame.rect_clipped(
+            layout.test_output,
+            RADIUS_ROW,
+            app.palette.group_bg,
+            layout.card,
+        );
+        ui_text_small(
+            frame,
+            app,
+            layout.test_output.x + 10.0,
+            layout.test_output,
+            t!("pair-delivery-test-none"),
+            app.palette.text_muted,
+            layout.test_output.intersect(layout.card),
+        );
+        app.pair.delivery_test_viewport = Rect::default();
+        app.pair.delivery_test_content_h = 0.0;
     }
 
-    // 4. 右侧统一差异预览滚动区。
-    frame.rect_clipped(layout.diff, RADIUS_ROW, app.palette.group_bg, clip);
-    app.pair.delivery_diff_viewport = layout.diff;
-    let diff_header = Rect::new(
-        layout.diff.x + 8.0,
-        layout.diff.y + 4.0,
-        (layout.diff.w - 16.0).max(0.0),
-        18.0,
-    );
+    // 左侧：变更文件清单
+    draw_delivery_files_list(app, frame, layout.files, layout.card, &preview);
+
+    // 右侧：统一差异预览
+    draw_delivery_diff_view(app, frame, layout.diff, layout.card, &preview);
+
+    // 提交信息输入框
     ui_text_small(
         frame,
         app,
-        diff_header.x,
-        diff_header,
-        t!("pair-delivery-diff-title"),
-        app.palette.text_muted,
-        layout.diff,
-    );
-
-    let diff_clip = Rect::new(
-        layout.diff.x,
-        diff_header.bottom() + 2.0,
-        layout.diff.w,
-        (layout.diff.bottom() - diff_header.bottom() - 4.0).max(0.0),
-    );
-    let diff_lines: Vec<&str> = preview.unified_diff.lines().collect();
-    app.pair.delivery_diff_content_h = diff_lines.len() as f32 * line_h + 8.0;
-    let max_diff_scroll = (app.pair.delivery_diff_content_h - diff_clip.h).max(0.0);
-    app.pair.delivery_diff_scroll = app.pair.delivery_diff_scroll.clamp(0.0, max_diff_scroll);
-    for (i, line) in diff_lines.iter().enumerate() {
-        let ly = diff_clip.y + i as f32 * line_h - app.pair.delivery_diff_scroll;
-        let row = Rect::new(diff_clip.x + 8.0, ly, (diff_clip.w - 16.0).max(0.0), line_h);
-        if row.bottom() < diff_clip.y || row.y > diff_clip.bottom() {
-            continue;
-        }
-        let color = if line.starts_with('+') && !line.starts_with("+++") {
-            app.palette.git_added
-        } else if line.starts_with('-') && !line.starts_with("---") {
-            app.palette.git_deleted
-        } else if line.starts_with("@@") {
-            app.palette.accent
-        } else {
-            app.palette.text_muted
-        };
-        let shown = ellipsize(frame, line, app.fonts.ui_small, row.w);
-        ui_text_small(frame, app, row.x, row, &shown, color, diff_clip);
-    }
-
-    // 5. 可编辑提交信息输入框。
-    let commit_lbl = Rect::new(
         layout.commit_message.x,
-        layout.commit_message.y - 18.0,
-        layout.commit_message.w,
-        16.0,
-    );
-    ui_text_small(
-        frame,
-        app,
-        commit_lbl.x,
-        commit_lbl,
+        Rect::new(
+            layout.commit_message.x,
+            layout.commit_message.y - 18.0,
+            layout.commit_message.w,
+            16.0,
+        ),
         t!("pair-delivery-commit-label"),
         app.palette.text_muted,
-        clip,
+        layout.card,
     );
-    let popup_bg = app.palette.popup_bg;
+    let base = app.palette.group_bg;
+    let has_err = app.pair.delivery_error.is_some();
     draw_pair_input(
         app,
         frame,
         layout.commit_message,
-        popup_bg,
+        base,
         PairFieldId::CommitMessage,
         t!("pair-delivery-commit-placeholder"),
-        false,
-        clip,
+        has_err,
+        layout.card,
     );
 
-    // 6. 交付错误提示 + 底部「继续开发」「创建本地分支」按钮。
     if let Some(err) = app.pair.delivery_error.clone() {
         let err_rect = Rect::new(
             layout.commit_message.x,
-            layout.resume.y,
+            layout.commit_message.bottom() + 4.0,
             (layout.resume.x - layout.commit_message.x - 8.0).max(0.0),
-            layout.resume.h,
+            18.0,
         );
         let shown = ellipsize(frame, &err, app.fonts.ui_small, err_rect.w);
         ui_text_small(
@@ -574,11 +925,17 @@ fn draw_delivery_modal(app: &mut App, frame: &mut Frame<'_>) {
             err_rect,
             &shown,
             app.palette.error,
-            clip,
+            layout.card,
         );
     }
 
     let delivering = app.pair.busy == Some(PairBusy::Delivering);
+    let deliver_disabled = delivering || preview.changed_files.is_empty();
+    let deliver_label = if delivering {
+        t!("pair-delivery-btn-delivering")
+    } else {
+        t!("pair-delivery-btn-deliver")
+    };
     draw_pair_button(
         app,
         frame,
@@ -586,21 +943,267 @@ fn draw_delivery_modal(app: &mut App, frame: &mut Frame<'_>) {
         t!("pair-delivery-btn-resume"),
         false,
         delivering,
-        clip,
+        layout.card,
         PairHit::DeliveryResume,
     );
     draw_pair_button(
         app,
         frame,
         layout.deliver,
-        if delivering {
-            t!("pair-delivery-btn-delivering")
-        } else {
-            t!("pair-delivery-btn-deliver")
-        },
+        deliver_label,
         true,
-        delivering || preview.changed_files.is_empty(),
-        clip,
+        deliver_disabled,
+        layout.card,
         PairHit::DeliveryCommit,
     );
+}
+
+fn draw_delivery_summary_bar(
+    app: &App,
+    frame: &mut Frame<'_>,
+    rect: Rect,
+    clip: Rect,
+    preview: &DeliveryPreview,
+) {
+    let p = &*app.palette;
+    let mut x = rect.x;
+    let y = rect.y + 3.0;
+    let h = 20.0;
+
+    x = draw_pill_tag(
+        app,
+        frame,
+        x,
+        y,
+        h,
+        &preview.target_branch,
+        p.group_bg,
+        p.text,
+        rect.intersect(clip),
+    ) + 6.0;
+
+    x = draw_pill_tag(
+        app,
+        frame,
+        x,
+        y,
+        h,
+        t!("pair-delivery-converged"),
+        p.git_added.alpha(0.18),
+        p.git_added,
+        rect.intersect(clip),
+    ) + 6.0;
+
+    if let Some(test_res) = &preview.test_result {
+        let (label, bg, fg) = if test_res.timed_out {
+            (
+                t!("pair-delivery-test-timeout").to_owned(),
+                p.warning.alpha(0.18),
+                p.warning,
+            )
+        } else if test_res.passed {
+            let code = test_res.exit_code.unwrap_or(0);
+            (
+                t!("pair-delivery-test-passed", code = code),
+                p.git_added.alpha(0.18),
+                p.git_added,
+            )
+        } else {
+            let code = test_res.exit_code.unwrap_or(-1);
+            (
+                t!("pair-delivery-test-failed", code = code),
+                p.error.alpha(0.18),
+                p.error,
+            )
+        };
+        let _ = draw_pill_tag(app, frame, x, y, h, &label, bg, fg, rect.intersect(clip));
+    }
+}
+
+fn draw_delivery_test_output(
+    app: &mut App,
+    frame: &mut Frame<'_>,
+    rect: Rect,
+    clip: Rect,
+    test_res: &wincco_pair::CommandCheckResult,
+) {
+    let view = rect.intersect(clip);
+    app.pair.delivery_test_viewport = view;
+    frame.rect_clipped(view, RADIUS_ROW, app.palette.group_bg, clip);
+
+    let combined = format!(
+        "$ {}\n{}{}",
+        test_res.command,
+        test_res.stdout,
+        if test_res.stderr.is_empty() {
+            String::new()
+        } else {
+            format!("\n{}", test_res.stderr)
+        }
+    );
+    let lh = 16.0;
+    let start_y = view.y + 6.0 - app.pair.delivery_test_scroll;
+    let mut y = start_y;
+    for line in combined.lines().take(200) {
+        if y + lh >= view.y && y <= view.bottom() {
+            let shown = ellipsize(frame, line, app.fonts.code.min(12.0), view.w - 16.0);
+            frame.text(
+                Font::mono(app.fonts.code.min(12.0)),
+                (view.x + 8.0, y),
+                &shown,
+                if test_res.passed {
+                    app.palette.text_muted
+                } else {
+                    app.palette.error
+                },
+                view,
+            );
+        }
+        y += lh;
+    }
+    app.pair.delivery_test_content_h = (y - start_y + 12.0).max(0.0);
+}
+
+fn draw_delivery_files_list(
+    app: &mut App,
+    frame: &mut Frame<'_>,
+    rect: Rect,
+    clip: Rect,
+    preview: &DeliveryPreview,
+) {
+    let view = rect.intersect(clip);
+    frame.rect_clipped(view, RADIUS_ROW, app.palette.group_bg, clip);
+
+    let header = Rect::new(view.x + 8.0, view.y + 6.0, view.w - 16.0, 18.0);
+    let title = t!(
+        "pair-delivery-changed-files",
+        count = preview.changed_files.len()
+    );
+    ui_text_small(
+        frame,
+        app,
+        header.x,
+        header,
+        &title,
+        app.palette.text_muted,
+        view,
+    );
+
+    if preview.changed_files.is_empty() {
+        ui_text_small(
+            frame,
+            app,
+            view.x + 8.0,
+            Rect::new(view.x + 8.0, header.bottom() + 8.0, view.w - 16.0, 20.0),
+            t!("pair-delivery-no-changes"),
+            app.palette.text_dim,
+            view,
+        );
+        return;
+    }
+
+    let mut y = header.bottom() + 6.0;
+    let (mx, my) = app.mouse_position();
+    for file in &preview.changed_files {
+        let row = Rect::new(view.x + 4.0, y, view.w - 8.0, 22.0);
+        y += 24.0;
+        if row.bottom() > view.bottom() {
+            break;
+        }
+        if row.contains(mx, my) {
+            frame.rect_clipped(row, RADIUS_ROW, app.palette.hover, view);
+        }
+        let (badge, color) = changed_kind_style(&app.palette, file.kind);
+        ui_text_small(frame, app, row.x + 6.0, row, badge, color, view);
+        let rel = file.path.display().to_string();
+        let shown = ellipsize(frame, &rel, app.fonts.ui_small, (row.w - 28.0).max(20.0));
+        ui_text_small(
+            frame,
+            app,
+            row.x + 22.0,
+            row,
+            &shown,
+            app.palette.text,
+            view,
+        );
+        app.pair.push_hit(
+            row.intersect(view),
+            PairHit::DeliveryOpenFile(file.path.clone()),
+        );
+    }
+}
+
+fn changed_kind_style(p: &crate::theme::Palette, kind: ChangedFileKind) -> (&'static str, Color) {
+    match kind {
+        ChangedFileKind::Added => ("A", p.git_added),
+        ChangedFileKind::Modified => ("M", p.git_modified),
+        ChangedFileKind::Deleted => ("D", p.git_deleted),
+        ChangedFileKind::Renamed => ("R", p.accent),
+    }
+}
+
+fn draw_delivery_diff_view(
+    app: &mut App,
+    frame: &mut Frame<'_>,
+    rect: Rect,
+    clip: Rect,
+    preview: &DeliveryPreview,
+) {
+    let view = rect.intersect(clip);
+    app.pair.delivery_diff_viewport = view;
+    frame.rect_clipped(view, RADIUS_ROW, app.palette.group_bg, clip);
+
+    let header = Rect::new(view.x + 8.0, view.y + 6.0, view.w - 16.0, 18.0);
+    ui_text_small(
+        frame,
+        app,
+        header.x,
+        header,
+        t!("pair-delivery-diff-title"),
+        app.palette.text_muted,
+        view,
+    );
+
+    let body = Rect::new(
+        view.x + 6.0,
+        header.bottom() + 4.0,
+        (view.w - 12.0).max(0.0),
+        (view.bottom() - header.bottom() - 8.0).max(0.0),
+    );
+    let lh = 16.0;
+    let start_y = body.y - app.pair.delivery_diff_scroll;
+    let mut y = start_y;
+
+    for line in preview.unified_diff.lines().take(800) {
+        if y + lh >= body.y && y <= body.bottom() {
+            let (bg, fg) = if line.starts_with('+') && !line.starts_with("+++") {
+                (
+                    Some(app.palette.git_added.alpha(0.14)),
+                    app.palette.git_added,
+                )
+            } else if line.starts_with('-') && !line.starts_with("---") {
+                (
+                    Some(app.palette.git_deleted.alpha(0.14)),
+                    app.palette.git_deleted,
+                )
+            } else if line.starts_with("@@") {
+                (None, app.palette.accent)
+            } else {
+                (None, app.palette.text_muted)
+            };
+            if let Some(bg) = bg {
+                frame.rect_clipped(Rect::new(body.x, y, body.w, lh), 2.0, bg, body);
+            }
+            let shown = ellipsize(frame, line, app.fonts.code.min(12.0), body.w - 8.0);
+            frame.text(
+                Font::mono(app.fonts.code.min(12.0)),
+                (body.x + 4.0, y),
+                &shown,
+                fg,
+                body,
+            );
+        }
+        y += lh;
+    }
+    app.pair.delivery_diff_content_h = (y - start_y + 12.0).max(0.0);
 }
