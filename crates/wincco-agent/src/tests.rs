@@ -315,6 +315,17 @@ fn config_validation_binary_override_and_helper_parsers() {
         Err(AgentError::InvalidConfig(_))
     ));
 
+    // service_tier 含换行或控制字符必须拒绝；合法值应通过校验。
+    let dir = TempDir::new("validate-tier");
+    let mut bad_tier_cfg = SessionConfig::new(AgentKind::Codex, dir.path().to_path_buf());
+    bad_tier_cfg.service_tier = Some("priority\ninjected".into());
+    assert!(matches!(
+        bad_tier_cfg.validate(),
+        Err(AgentError::InvalidConfig(_))
+    ));
+    bad_tier_cfg.service_tier = Some("priority".into());
+    assert!(bad_tier_cfg.validate().is_ok());
+
     // 显式 program_override 指向不存在文件必须直接报错，绝不静默回退到 PATH。
     let missing = PathBuf::from("C:/nonexistent-winc-agent-binary-99999.exe");
     assert!(matches!(
@@ -1403,4 +1414,280 @@ while ($true) {{
     assert!(recorded.contains("\"code\":-32602"));
     assert!(recorded.contains("\"exitCode\":0"));
     assert!(recorded.contains("TERM_OK"));
+}
+
+#[cfg(windows)]
+#[test]
+fn codex_service_tier_propagates_to_thread_start_and_turn_start() {
+    let dir = TempDir::new("codex-service-tier");
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("create workspace");
+    let record_file = dir.path().join("tier-records.jsonl");
+
+    let mock_ps1 = dir.path().join("mock_codex_tier.ps1");
+    let mock_cmd = dir.path().join("mock_codex_tier.cmd");
+    let ps_script = format!(
+        r#"
+$ErrorActionPreference = 'Stop'
+if ($args.Count -gt 0 -and $args[0] -eq '--version') {{
+    [Console]::Out.WriteLine('codex-cli 0.177.1')
+    exit 0
+}}
+$recordPath = '{record}'
+function Record($obj) {{
+    [System.IO.File]::AppendAllText($recordPath, ($obj | ConvertTo-Json -Compress -Depth 10) + "`n")
+}}
+function Send($obj) {{
+    [Console]::Out.WriteLine(($obj | ConvertTo-Json -Compress -Depth 10))
+    [Console]::Out.Flush()
+}}
+while ($true) {{
+    $raw = [Console]::In.ReadLine()
+    if ($null -eq $raw) {{ break }}
+    if ([string]::IsNullOrWhiteSpace($raw)) {{ continue }}
+    $msg = $raw | ConvertFrom-Json
+    Record $msg
+    if ($msg.method -eq 'initialize') {{
+        Send @{{ id = $msg.id; result = @{{ userAgent = 'mock-codex' }} }}
+    }} elseif ($msg.method -eq 'thread/start') {{
+        Send @{{ id = $msg.id; result = @{{ thread = @{{ id = 'thr-fast-1' }}; model = 'gpt-6.2-sol'; serviceTier = $msg.params.serviceTier }} }}
+    }} elseif ($msg.method -eq 'turn/start') {{
+        Send @{{ id = $msg.id; result = @{{ turn = @{{ id = 'turn-fast-1' }} }} }}
+        Send @{{ method = 'turn/completed'; params = @{{ threadId = 'thr-fast-1'; turn = @{{ id = 'turn-fast-1'; status = 'completed' }} }} }}
+    }}
+}}
+"#,
+        record = record_file.to_string_lossy().replace('\'', "''")
+    );
+    std::fs::write(&mock_ps1, ps_script).expect("write mock tier ps1");
+    std::fs::write(
+        &mock_cmd,
+        "@echo off\r\npowershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"%~dp0mock_codex_tier.ps1\" %*\r\n",
+    )
+    .expect("write mock tier cmd");
+
+    let mut cfg = SessionConfig::new(AgentKind::Codex, workspace);
+    cfg.program_override = Some(mock_cmd);
+    cfg.model = Some("gpt-6.2-sol".into());
+    cfg.service_tier = Some("priority".into());
+
+    let session = AgentSession::spawn(cfg).expect("spawn codex with service_tier");
+    let mut events = Vec::new();
+    wait_for_event(&session, Duration::from_secs(5), &mut events, |e| {
+        matches!(e, AgentEvent::Ready { .. })
+    });
+    session
+        .prompt("fast check")
+        .expect("prompt with service_tier");
+    wait_for_event(&session, Duration::from_secs(10), &mut events, |e| {
+        matches!(e, AgentEvent::TurnFinished { .. })
+    });
+    session.shutdown();
+
+    let recorded = std::fs::read_to_string(&record_file).expect("read tier records");
+    let mut saw_thread_tier = false;
+    let mut saw_turn_tier = false;
+    for line in recorded.lines() {
+        let Some(frame) = Json::parse(line) else {
+            continue;
+        };
+        let method = frame.get("method").and_then(Json::as_str);
+        let tier = frame
+            .get("params")
+            .and_then(|p| p.get("serviceTier"))
+            .and_then(Json::as_str);
+        if method == Some("thread/start") && tier == Some("priority") {
+            saw_thread_tier = true;
+        }
+        if method == Some("turn/start") && tier == Some("priority") {
+            saw_turn_tier = true;
+        }
+    }
+    assert!(
+        saw_thread_tier,
+        "thread/start 必须携带 serviceTier=priority：{recorded}"
+    );
+    assert!(
+        saw_turn_tier,
+        "turn/start 必须携带 serviceTier=priority：{recorded}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn telemetry_version_cache_parallel_agy_and_usage_only_skip_redundant_calls() {
+    use crate::{
+        query_agy_telemetry, query_agy_usage_only, query_codex_telemetry, query_codex_usage_only,
+    };
+
+    let dir = TempDir::new("telemetry-cache-opt");
+    let agy_log = dir.path().join("agy-calls.log");
+    let agy_ps1 = dir.path().join("mock_agy_tel.ps1");
+    let agy_cmd = dir.path().join("mock_agy_tel.cmd");
+
+    let agy_script = format!(
+        r#"
+$ErrorActionPreference = 'Stop'
+$logPath = '{log}'
+$cmd = if ($args.Count -gt 0) {{ $args[0] }} else {{ '' }}
+[System.IO.File]::AppendAllText($logPath, $cmd + "`n")
+if ($cmd -eq '--version') {{
+    [Console]::Out.WriteLine('1.5.30')
+    exit 0
+}}
+if ($cmd -eq 'usage') {{
+    Start-Sleep -Milliseconds 150
+    [Console]::Out.WriteLine('{{"status":"SUCCESS","command":{{"name":"usage","data":{{"groups":[{{"name":"Gemini Models","buckets":[{{"id":"g5h","window":"5h","remaining_fraction":0.88}}]}}]}}}}}}')
+    exit 0
+}}
+if ($cmd -eq 'models') {{
+    Start-Sleep -Milliseconds 150
+    [Console]::Out.WriteLine("gemini-4-neon-high`tGemini 4 Neon (High)")
+    exit 0
+}}
+"#,
+        log = agy_log.to_string_lossy().replace('\'', "''")
+    );
+    std::fs::write(&agy_ps1, agy_script).expect("write agy tel ps1");
+    std::fs::write(
+        &agy_cmd,
+        "@echo off\r\npowershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"%~dp0mock_agy_tel.ps1\" %*\r\n",
+    )
+    .expect("write agy tel cmd");
+
+    // 1. 首次完整 Agy 遥测：执行一次 --version，并并行执行 usage + models。
+    let agy_full = query_agy_telemetry(Some(&agy_cmd), &[]);
+    assert!(agy_full.installed);
+    assert!(agy_full.signed_in);
+    assert_eq!(agy_full.version.as_deref(), Some("v1.5.30"));
+    assert_eq!(agy_full.quotas.len(), 1);
+    assert_eq!(agy_full.models.len(), 1);
+    assert_eq!(agy_full.models[0].id, "gemini-4-neon");
+    assert!(agy_full.models[0].is_default);
+
+    // 2. 二次按需 usage-only 刷新：命中版本缓存（不跑 --version），跳过 models（仅跑 usage）。
+    let agy_fast = query_agy_usage_only(Some(&agy_cmd), &agy_full.models, &[]);
+    assert!(agy_fast.installed);
+    assert!(agy_fast.signed_in);
+    assert_eq!(agy_fast.version.as_deref(), Some("v1.5.30"));
+    assert_eq!(agy_fast.quotas.len(), 1);
+    assert_eq!(agy_fast.models, agy_full.models);
+
+    let agy_calls: Vec<String> = std::fs::read_to_string(&agy_log)
+        .expect("read agy log")
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        agy_calls
+            .iter()
+            .filter(|c| c.as_str() == "--version")
+            .count(),
+        1,
+        "agy --version 应命中指纹缓存仅执行一次：{agy_calls:?}"
+    );
+    assert_eq!(
+        agy_calls.iter().filter(|c| c.as_str() == "models").count(),
+        1,
+        "query_agy_usage_only 传入缓存模型时不应再次运行 agy models：{agy_calls:?}"
+    );
+    assert_eq!(
+        agy_calls.iter().filter(|c| c.as_str() == "usage").count(),
+        2,
+        "两次刷新均应执行 agy usage：{agy_calls:?}"
+    );
+
+    // 3. Codex 遥测缓存与 usage-only 刷新验证。
+    let codex_log = dir.path().join("codex-calls.log");
+    let codex_ps1 = dir.path().join("mock_codex_tel.ps1");
+    let codex_cmd = dir.path().join("mock_codex_tel.cmd");
+    let codex_script = format!(
+        r#"
+$ErrorActionPreference = 'Stop'
+$logPath = '{log}'
+if ($args.Count -gt 0 -and $args[0] -eq '--version') {{
+    [System.IO.File]::AppendAllText($logPath, "--version`n")
+    [Console]::Out.WriteLine('codex-cli 0.177.1')
+    exit 0
+}}
+function Send($obj) {{
+    [Console]::Out.WriteLine(($obj | ConvertTo-Json -Compress -Depth 10))
+    [Console]::Out.Flush()
+}}
+while ($true) {{
+    $raw = [Console]::In.ReadLine()
+    if ($null -eq $raw) {{ break }}
+    if ([string]::IsNullOrWhiteSpace($raw)) {{ continue }}
+    $msg = $raw | ConvertFrom-Json
+    [System.IO.File]::AppendAllText($logPath, $msg.method + "`n")
+    if ($msg.method -eq 'initialize') {{
+        Send @{{ id = $msg.id; result = @{{ userAgent = 'mock' }} }}
+    }} elseif ($msg.method -eq 'account/read') {{
+        Send @{{ id = $msg.id; result = @{{ account = @{{ type = 'chatgpt'; email = 'dev@example.com'; planType = 'pro' }} }} }}
+    }} elseif ($msg.method -eq 'account/rateLimits/read') {{
+        Send @{{ id = $msg.id; result = @{{ rateLimits = @{{ secondary = @{{ usedPercent = 10; windowDurationMins = 300 }} }} }} }}
+    }} elseif ($msg.method -eq 'model/list') {{
+        Send @{{ id = $msg.id; result = @{{ data = @(@{{ id = 'gpt-6.2-sol'; displayName = 'GPT-6.2-Sol'; isDefault = $true; serviceTiers = @(@{{ id = 'priority'; name = 'Fast'; description = '2x speed' }}) }}) }} }}
+    }}
+}}
+"#,
+        log = codex_log.to_string_lossy().replace('\'', "''")
+    );
+    std::fs::write(&codex_ps1, codex_script).expect("write codex tel ps1");
+    std::fs::write(
+        &codex_cmd,
+        "@echo off\r\npowershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"%~dp0mock_codex_tel.ps1\" %*\r\n",
+    )
+    .expect("write codex tel cmd");
+
+    let codex_full = query_codex_telemetry(Some(&codex_cmd), &[]);
+    assert!(codex_full.installed);
+    assert!(codex_full.signed_in);
+    assert_eq!(codex_full.version.as_deref(), Some("codex-cli 0.177.1"));
+    assert_eq!(codex_full.models.len(), 1);
+    assert_eq!(
+        codex_full.models[0].fast_tier().map(|t| t.id.as_str()),
+        Some("priority")
+    );
+
+    let codex_fast = query_codex_usage_only(Some(&codex_cmd), &codex_full.models, &[]);
+    assert!(codex_fast.installed);
+    assert!(codex_fast.signed_in);
+    assert_eq!(codex_fast.version.as_deref(), Some("codex-cli 0.177.1"));
+    assert_eq!(codex_fast.quotas.len(), 1);
+    assert_eq!(codex_fast.models, codex_full.models);
+
+    let codex_calls: Vec<String> = std::fs::read_to_string(&codex_log)
+        .expect("read codex log")
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        codex_calls
+            .iter()
+            .filter(|c| c.as_str() == "--version")
+            .count(),
+        1,
+        "codex --version 应命中指纹缓存仅执行一次：{codex_calls:?}"
+    );
+    assert_eq!(
+        codex_calls
+            .iter()
+            .filter(|c| c.as_str() == "model/list")
+            .count(),
+        1,
+        "query_codex_usage_only 传入缓存模型时不应再次请求 model/list：{codex_calls:?}"
+    );
+    assert_eq!(
+        codex_calls
+            .iter()
+            .filter(|c| c.as_str() == "account/rateLimits/read")
+            .count(),
+        2,
+        "两次刷新均应拉取最新配额：{codex_calls:?}"
+    );
 }
