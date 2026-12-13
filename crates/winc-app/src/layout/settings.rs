@@ -460,6 +460,8 @@ pub enum Setting {
     Keymap,
     /// 搜索结果中名称或按键与搜索内容相符的命令：点击后在「快捷键」页中查看。
     KeyMatches,
+    /// 「Agent 结对」页的占位项：该页由 `view::settings::pair` 单独绘制，选中此项表示停留在该页。
+    PairSettings,
     /// 「快捷键」页顶部的搜索框。
     ///
     /// 该页没有设置项，选中这一项即表示停留在该页。
@@ -493,8 +495,9 @@ impl Setting {
     pub fn all(listed: &Listed, modules: Modules) -> Vec<Setting> {
         SettingsPage::listed(modules)
             .flat_map(|page| match page {
-                // 「快捷键」页没有设置项，移动到该页即选中该页的搜索框。
+                // 「快捷键」与「Agent 结对」页由独立视图绘制，移动到该页即选中对应占位项。
                 SettingsPage::Keys => vec![Setting::KeySearch],
+                SettingsPage::Pair => vec![Setting::PairSettings],
                 page => page
                     .sections(listed)
                     .into_iter()
@@ -596,6 +599,8 @@ pub struct SettingsView<'a> {
     pub remote: f32,
     /// 分类栏中「语言服务器」一项的显示比例，同 [`Self::terminal`]。
     pub lsp: f32,
+    /// 分类栏中「Agent 结对」一项的显示比例，同 [`Self::terminal`]。
+    pub pair: f32,
     /// 正在输入的设置项：输入格式化命令时换成更宽的输入框。
     pub editing: Option<Setting>,
     /// 分类列表的滚动量（像素）。
@@ -643,6 +648,11 @@ pub fn search_sections(query: &str, listed: &Listed, modules: Modules) -> Vec<Se
             let keymap = (whole || Setting::Keymap.matches(query)).then_some(Setting::Keymap);
             let commands = (crate::keymap::count_matches(query) > 0).then_some(Setting::KeyMatches);
             keymap.into_iter().chain(commands).collect()
+        } else if page == SettingsPage::Pair {
+            (whole || Setting::PairSettings.matches(query))
+                .then_some(Setting::PairSettings)
+                .into_iter()
+                .collect()
         } else {
             let items = page.sections(listed).into_iter().flat_map(|section| {
                 let whole = whole || section.title.is_some_and(named);
@@ -742,6 +752,7 @@ impl SettingsLayout {
             git,
             remote,
             lsp,
+            pair,
             editing,
             nav_scroll,
             scroll,
@@ -765,6 +776,7 @@ impl SettingsLayout {
             SettingsPage::Git => git,
             SettingsPage::Remote => remote,
             SettingsPage::LanguageServices => lsp,
+            SettingsPage::Pair => pair,
             _ => 1.0,
         });
         let body = Rect::new(
@@ -790,6 +802,7 @@ impl SettingsLayout {
                 terminal: terminal > 0.0,
                 remote: remote > 0.0,
                 lsp: lsp > 0.0,
+                pair: pair > 0.0,
             };
             search_sections(query, listed, modules)
         } else {

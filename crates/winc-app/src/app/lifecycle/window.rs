@@ -450,6 +450,7 @@ impl App {
         self.layout.minimap_row_height = (MINIMAP_ROW * scale).floor().max(2.0) / scale;
 
         self.place_git_panel();
+        self.place_pair_panel();
         self.place_terminal();
         self.place_docked_outline();
         self.place_window_controls();

@@ -647,6 +647,11 @@ enum Drag {
         start: f32,
         size: f32,
     },
+    /// 拖动 Agent 结对面板的上沿：按下时的纵坐标、面板当时的高度（逻辑像素）。
+    PairPanelDivider {
+        start: f32,
+        size: f32,
+    },
     /// 按住辅助标签（或文件树下方大纲的标题行）准备拖到另一个辅助栏：按下时的位置；拖出一段
     /// 距离后 `moving` 为真，松开时放进鼠标下的辅助栏（见 [`App::aux_drop_at`]）。
     AuxTab {

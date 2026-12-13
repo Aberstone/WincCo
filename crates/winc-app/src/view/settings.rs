@@ -4,6 +4,7 @@
 //! 几何绘制，并记录当前页中各控件的可点击区域。
 
 mod keys;
+mod pair;
 
 use std::borrow::Cow;
 
@@ -132,6 +133,8 @@ fn draw_dialog(app: &mut App, frame: &mut Frame<'_>, layout: &SettingsLayout) {
     // 卡片之外。「快捷键」页的搜索框在标题行中，由该页自行裁剪。
     let caret = if layout.page == SettingsPage::Keys && !layout.searching {
         keys::draw(app, frame, layout.body)
+    } else if layout.page == SettingsPage::Pair && !layout.searching {
+        pair::draw(app, frame, layout.body)
     } else {
         frame.within(layout.body, |frame| draw_body(app, frame, layout))
     };
@@ -181,6 +184,7 @@ fn draw_nav(app: &App, frame: &mut Frame<'_>, layout: &SettingsLayout) {
             SettingsPage::Git => app.motion.module_fx.git.opacity(app.git_enabled()),
             SettingsPage::Remote => app.motion.module_fx.remote.opacity(app.remote_enabled()),
             SettingsPage::LanguageServices => app.motion.module_fx.lsp.opacity(app.lsp_enabled()),
+            SettingsPage::Pair => app.motion.module_fx.pair.opacity(app.pair_enabled()),
             _ => 1.0,
         };
         let full = Rect::new(row.x, row.y, row.w, SETTINGS_NAV_ROW);
@@ -223,6 +227,7 @@ fn draw_nav_row(
         SettingsPage::Terminal => icons::console(frame, icon, p.text, layout.nav),
         SettingsPage::Remote => icons::remote(frame, icon, p.text, layout.nav),
         SettingsPage::Ai => icons::sparkle(frame, icon, p.text, layout.nav),
+        SettingsPage::Pair => super::pair::draw_pair_tab_icon(frame, icon, 0.9, p.text, layout.nav),
         SettingsPage::Modules => icons::modules(frame, icon, p.text, layout.nav),
         SettingsPage::Keys => icons::keyboard(frame, icon, p.text, layout.nav),
         SettingsPage::About => icons::about(frame, icon, p.text, layout.nav),
@@ -242,9 +247,24 @@ fn draw_nav_row(
 /// 绘制标题「设置 › 外观」和右上角的关闭按钮；标题各段之间用箭头隔开，与状态栏中的路径样式相同。
 ///
 /// 标题下方不画分隔线：内容滚到标题下面时直接被裁去。
-fn draw_header(app: &App, frame: &mut Frame<'_>, layout: &SettingsLayout) {
+fn draw_header(app: &mut App, frame: &mut Frame<'_>, layout: &SettingsLayout) {
     let p = &*app.palette;
     let header = layout.header;
+    if layout.page == SettingsPage::Pair && !layout.searching {
+        let content_header = Rect::new(
+            header.x + SETTINGS_PAD,
+            header.y,
+            (layout.close.x - (header.x + SETTINGS_PAD) - 12.0).max(40.0),
+            header.h,
+        );
+        pair::draw_header(app, frame, content_header);
+        let p = &*app.palette;
+        let close = layout.close;
+        let hovered = app.settings.hover == Some(SettingsPart::Close);
+        draw_button(frame, p, close, layout.card, hovered, false);
+        icons::close(frame, center(close), 7.0, p.text_muted, close);
+        return;
+    }
     let x = ui_text(
         frame,
         app,
@@ -502,6 +522,19 @@ fn draw_row(app: &mut App, frame: &mut Frame<'_>, row: &SettingRow, clip: Rect) 
             let label = t!("settings-key-matches-show", count = count);
             let role = ButtonRole::Normal;
             draw_action_button(app, frame, row.control, &label, role, true, hovered);
+            None
+        }
+        SettingControl::Button if row.setting == Setting::PairSettings => {
+            let label = t!("pair-btn-manage-employees");
+            draw_action_button(
+                app,
+                frame,
+                row.control,
+                label,
+                ButtonRole::Normal,
+                true,
+                hovered,
+            );
             None
         }
         SettingControl::Button

@@ -106,6 +106,7 @@ impl App {
             Drag::Splitter { .. }
                 | Drag::TerminalDivider { .. }
                 | Drag::GitPanelDivider { .. }
+                | Drag::PairPanelDivider { .. }
                 | Drag::SplitDivider { .. }
                 | Drag::PaneDivider { .. }
                 | Drag::TerminalSplit { .. }
@@ -153,7 +154,7 @@ impl App {
         self.overlays.alert.is_some()
             || self.popup().is_some()
             || self.overlays.form_dialog.is_some()
-            || self.pair_modal_open()
+            || self.pair.workspace_modal_open()
             || self.settings.open
             || (self.overlays.picker.open && self.layout.picker.contains(x, y))
     }
@@ -182,10 +183,14 @@ impl App {
                 -(p.y as f32) / scale
             }
         };
-        if self.pair_handle_wheel(x, y, pair_dy) {
+        if self.overlays.alert.is_none()
+            && self.popup().is_none()
+            && self.overlays.form_dialog.is_none()
+            && self.pair_handle_wheel(x, y, pair_dy)
+        {
             return;
         }
-        if self.layout.editor.contains(x, y) {
+        if !self.settings.open && self.layout.editor.contains(x, y) && !self.in_pair_panel(x, y) {
             self.pair_detach_follow();
         }
         // 在文件中查找的对话框（或辅助栏的「搜索」）在鼠标下、上面没有盖着别的东西时才交给它：

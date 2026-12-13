@@ -28,6 +28,8 @@ pub enum SettingsPage {
     Remote,
     /// AI：模型服务的地址、密钥、接口协议、调用的模型和超时时间。
     Ai,
+    /// Agent 结对：Agent 配置、模型、推理强度、Codex 速度档位与订阅用量；模块关闭时不列出。
+    Pair,
     /// 模块：可选模块的开关。
     Modules,
     /// 快捷键：只列出键位，不含设置项，整页由 [`KeysLayout`] 单独布局。
@@ -43,11 +45,12 @@ pub struct Modules {
     pub terminal: bool,
     pub remote: bool,
     pub lsp: bool,
+    pub pair: bool,
 }
 
 impl SettingsPage {
     /// 全部分类，顺序与分类栏从上到下的顺序一致。
-    pub const ALL: [SettingsPage; 14] = [
+    pub const ALL: [SettingsPage; 15] = [
         SettingsPage::General,
         SettingsPage::Appearance,
         SettingsPage::Editor,
@@ -59,6 +62,7 @@ impl SettingsPage {
         SettingsPage::Terminal,
         SettingsPage::Remote,
         SettingsPage::Ai,
+        SettingsPage::Pair,
         SettingsPage::Modules,
         SettingsPage::Keys,
         SettingsPage::About,
@@ -71,6 +75,7 @@ impl SettingsPage {
             SettingsPage::Terminal => modules.terminal,
             SettingsPage::Remote => modules.remote,
             SettingsPage::LanguageServices => modules.lsp,
+            SettingsPage::Pair => modules.pair,
             _ => true,
         })
     }
@@ -89,6 +94,7 @@ impl SettingsPage {
             SettingsPage::Terminal => t!("settings-page-terminal"),
             SettingsPage::Remote => t!("settings-page-remote"),
             SettingsPage::Ai => t!("settings-page-ai"),
+            SettingsPage::Pair => t!("pair-sidebar-tab"),
             SettingsPage::Modules => t!("settings-page-modules"),
             SettingsPage::Keys => t!("settings-page-keys"),
             SettingsPage::About => t!("settings-page-about"),
@@ -517,6 +523,7 @@ impl SettingsPage {
                     group(servers_title, servers.chain([S::AddLspLanguage]).collect()),
                 ]
             }
+            SettingsPage::Pair => Vec::new(),
             SettingsPage::Keys => Vec::new(),
             SettingsPage::About => vec![
                 plain(vec![S::Version]),
@@ -543,6 +550,7 @@ impl SettingsPage {
     pub fn first(self) -> Setting {
         match self {
             SettingsPage::Keys => Setting::KeySearch,
+            SettingsPage::Pair => Setting::PairSettings,
             page => page.sections(&Listed::default())[0].items[0],
         }
     }
@@ -701,6 +709,7 @@ impl Setting {
                 SettingsPage::About
             }
             S::Community | S::Sponsor | S::License => SettingsPage::About,
+            S::PairSettings => SettingsPage::Pair,
             S::Keymap | S::KeyMatches | S::KeySearch => SettingsPage::Keys,
         }
     }

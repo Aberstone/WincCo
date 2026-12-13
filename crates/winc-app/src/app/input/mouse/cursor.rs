@@ -67,6 +67,10 @@ impl App {
             return;
         }
         if self.settings.open {
+            if let Some(icon) = self.pair_settings_cursor_icon(x, y) {
+                self.set_cursor_icon(icon);
+                return;
+            }
             // 设置浮层打开时只判断浮层自身：字体名输入框、搜索框和正在编辑的输入框上显示文本光标，
             // 链接上显示手形，其余位置显示箭头。
             let editing = self.settings.editing.as_ref().map(|(s, _)| *s);
@@ -189,8 +193,11 @@ impl App {
             } else {
                 CursorIcon::ColResize
             }
-        } else if matches!(self.pointer.drag, Drag::GitPanelDivider { .. })
-            || self.pointer.hover == Hover::GitPanel(crate::app::git::panel::PanelHit::Divider)
+        } else if matches!(
+            self.pointer.drag,
+            Drag::GitPanelDivider { .. } | Drag::PairPanelDivider { .. }
+        ) || self.pointer.hover
+            == Hover::GitPanel(crate::app::git::panel::PanelHit::Divider)
         {
             CursorIcon::RowResize
         } else if let (Drag::TerminalDivider { dock, .. }, _) | (_, Hover::TerminalDivider(dock)) =

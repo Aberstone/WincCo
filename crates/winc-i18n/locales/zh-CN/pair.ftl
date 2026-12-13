@@ -2,7 +2,7 @@
 
 pair-sidebar-tab = Agent 结对
 pair-module-name = Agent 结对
-pair-module-desc = 由两位原生编程 Agent 在独立沙盒工作树中实时 CRDT 协同编码，支持双轨时间线、选区补充、远端光标与本地单提交分支交付。
+pair-module-desc = 由两位原生编程 Agent 在独立沙盒工作树中实时 CRDT 协同编码，支持时间线、选区补充、远端光标与本地单提交分支交付。
 pair-cmd-show = 显示 Agent 结对面板
 pair-cmd-create = 发起 Agent 结对…
 pair-cmd-send-selection = 发送选区至结对 Agent…
@@ -11,14 +11,26 @@ pair-cmd-follow-a = 跟随第一位结对 Agent
 pair-cmd-follow-b = 跟随第二位结对 Agent
 pair-menu-send-selection = 发送选区至结对 Agent…
 
-# 主岛顶栏与侧栏导航
-pair-tab-create = 发起结对
-pair-tab-employees = Agent
-pair-sidebar-tasks = 结对任务
-pair-sidebar-draft = 草稿
+# 底部面板开关与标签
+pair-panel-show = 显示 Agent 结对面板
+pair-panel-hide = 隐藏 Agent 结对面板
 pair-draft-untitled = 新建结对
-pair-title-create = 发起结对
 pair-title-recruit = 新建 Agent
+pair-settings-group-agents = Agent
+
+# 三栏标题与筛选
+pair-col-requirement = 需求
+pair-col-branch-verify = 分支与验证
+pair-col-live = 实时结对
+pair-col-timeline = 时间线
+pair-col-composer = 补充要求
+pair-col-changed-files = 更改的文件
+pair-col-verify-output = 验证输出
+pair-col-delivery = 交付
+pair-filter-all = 全部
+pair-filter-edit = 实际编辑活动
+pair-sync-ok = 同步正常
+pair-sync-conflicts = { $count } 处冲突
 
 # 发起结对表单
 pair-field-requirement-placeholder = 输入需求描述…
@@ -26,7 +38,6 @@ pair-tool-add-file = 添加文件
 pair-tool-github-issue = GitHub Issue
 pair-section-employees = 结对 Agent
 pair-btn-manage-employees = 管理
-pair-section-delivery = 验证与交付
 pair-field-base = 基于
 pair-field-target-branch = 分支名称
 pair-field-target-branch-placeholder = feature/…
@@ -34,20 +45,21 @@ pair-field-verify-command = 验证命令
 pair-field-verify-placeholder = 可选
 pair-no-folder = 请先打开一个本地 Git 仓库目录。
 
-# Agent 配置
+# 设置 › Agent 结对
 pair-emp-field-name = 名称
 pair-emp-field-color = 颜色
 pair-emp-field-client = 客户端
 pair-emp-field-model = 模型
 pair-emp-field-effort = 推理强度
+pair-emp-field-speed = 速度
 pair-emp-other-selected = 已选
 pair-model-default = 默认
 pair-section-usage = 订阅与用量
-pair-section-prompt = 提示词
 pair-btn-edit-soul = 编辑
 pair-btn-remove-employee = 移除
+pair-btn-confirm-remove = 确认移除
 pair-btn-save = 保存
-pair-btn-recruit = 创建
+pair-btn-add = 添加
 
 # 订阅与用量读数
 pair-usage-loading = 正在读取…
@@ -64,11 +76,11 @@ pair-window-5h = 5 小时
 pair-window-week = 每周
 
 # 选择器与确认弹窗
-pair-dialog-select-employee = 选择 Agent
 pair-dialog-add-file = 添加需求文件
 pair-dialog-add-issue = 添加 GitHub Issue
-pair-dialog-remove-title = 移除 Agent
-pair-dialog-remove-body = 要移除「{ $name }」吗？
+pair-dialog-close-title = 停止并关闭结对？
+pair-dialog-close-body = 将停止两位 Agent 并清理分支 { $branch } 的临时沙盒。
+pair-btn-confirm-stop = 停止并关闭
 pair-files-tab-open = 打开的标签
 pair-files-tab-project = 项目文件
 pair-files-tab-local = 本地文件
@@ -82,16 +94,15 @@ pair-issues-empty = 暂无开放的 Issue
 # 通用按钮
 pair-btn-create = 创建结对
 pair-btn-creating = 准备中…
-pair-btn-return-live = 返回结对
-pair-btn-return-session = 返回当前结对
 pair-btn-cancel = 取消
 pair-btn-finish = 完成开发
 pair-btn-finishing = 验证中…
-pair-btn-abort = 中止结对
+pair-btn-reverify = 重新验证
+pair-btn-new-pair = 新建结对
+pair-btn-locate-branch = 定位分支
 
-# 运行态侧栏与时间线
+# 实时结对与时间线
 pair-track-thought = 思考主导
-pair-track-edit = 实际编辑
 pair-track-idle = 待命
 pair-timeline-empty = 双 Agent 已就绪，等待协作进展…
 pair-speaker-user = 我
@@ -109,22 +120,15 @@ pair-tag-user = 用户指令
 pair-tag-selection = 选区补充
 pair-tag-error = 错误
 
-pair-status-active = 开发中
-pair-status-finishing = 验证中
-pair-status-ready = 待交付
 pair-following-badge = 正在跟随 { $peer }
 
-# 交付预览
-pair-delivery-title = 完成开发 · 交付分支
-pair-delivery-converged = 三目录已收敛
+# 交付与已交付
+pair-delivered-title = 已交付本地分支
 pair-delivery-test-passed = 验证通过（退出码 { $code }）
 pair-delivery-test-failed = 验证失败（退出码 { $code }）
 pair-delivery-test-timeout = 验证命令超时
 pair-delivery-test-none = 未配置验证命令
-pair-delivery-changed-files = 变更文件（{ $count }）
 pair-delivery-no-changes = 相对基线暂无文件改动
-pair-delivery-diff-title = 差异预览
-pair-delivery-commit-label = 提交信息
 pair-delivery-commit-placeholder = 输入本地分支的提交说明…
 pair-delivery-btn-resume = 继续开发
 pair-delivery-btn-deliver = 创建本地分支

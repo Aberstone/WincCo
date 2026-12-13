@@ -916,6 +916,10 @@ impl App {
             return;
         }
 
+        if self.pair_handle_settings_key(event, base, cmd) {
+            return;
+        }
+
         if cmd && matches!(base, "," | "w") {
             self.close_settings();
             return;

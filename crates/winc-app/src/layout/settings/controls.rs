@@ -248,7 +248,9 @@ impl Setting {
             | Setting::Community
             | Setting::Sponsor
             | Setting::License => SettingControl::Link,
-            Setting::Updates | Setting::KeyMatches => SettingControl::Button,
+            Setting::Updates | Setting::KeyMatches | Setting::PairSettings => {
+                SettingControl::Button
+            }
             Setting::ExportSettings | Setting::ImportSettings => SettingControl::Button,
         }
     }

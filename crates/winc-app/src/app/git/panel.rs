@@ -533,9 +533,12 @@ impl App {
         self.clamp_log_scroll();
     }
 
-    /// 最大化或还原面板。
+    /// 最大化或还原面板（与 Agent 结对面板单拥有者互斥）。
     pub(in crate::app) fn toggle_git_panel_full(&mut self) {
         self.git.panel.full = !self.git.panel.full;
+        if self.git.panel.full && self.pair.panel_full {
+            self.pair.panel_full = false;
+        }
         self.relayout();
         self.request_redraw();
     }
@@ -571,6 +574,13 @@ impl App {
         };
         let full = self.git.panel.full;
         let height = self.git.panel.height.unwrap_or(DEFAULT_HEIGHT);
+        let pair_open = self.pair_enabled()
+            && self.pair_panel_share() > 0.0
+            && !self.pair.tabs.is_empty()
+            && !self.pair.panel_full;
+        let pair_height = self.pair.panel_height;
+        let term_bottom = self.bottom_terminal_visible();
+        let term_height = self.terminal.height;
         let l = &mut self.layout;
         l.git_panel = Rect::default();
         l.git_divider = Rect::default();
@@ -589,7 +599,49 @@ impl App {
         if room < MIN_HEIGHT {
             return;
         }
-        let h = height.clamp(MIN_HEIGHT, room);
+        // 当 Agent 结对面板或底部终端同时打开时，为它们预留最小高度，按超出最小高度的比例公平分配余量。
+        let mut h = height.clamp(MIN_HEIGHT, room);
+        if pair_open || term_bottom {
+            let pair_min = if pair_open {
+                crate::app::pair::panel::PAIR_PANEL_MIN_HEIGHT + ISLAND_GAP
+            } else {
+                0.0
+            };
+            let pair_want = if pair_open {
+                pair_height
+                    .unwrap_or(crate::app::pair::panel::PAIR_PANEL_DEFAULT_HEIGHT)
+                    .max(crate::app::pair::panel::PAIR_PANEL_MIN_HEIGHT)
+                    + ISLAND_GAP
+            } else {
+                0.0
+            };
+            let term_min = if term_bottom {
+                crate::app::terminal::MIN_HEIGHT + ISLAND_GAP
+            } else {
+                0.0
+            };
+            let term_want = if term_bottom {
+                let th = if term_height > 0.0 {
+                    term_height
+                } else {
+                    crate::app::terminal::DEFAULT_HEIGHT
+                };
+                th.max(crate::app::terminal::MIN_HEIGHT) + ISLAND_GAP
+            } else {
+                0.0
+            };
+            let budget = (l.editor.h - EDITOR_MIN).max(0.0);
+            let total_min = (MIN_HEIGHT + ISLAND_GAP) + pair_min + term_min;
+            let total_want = (h + ISLAND_GAP) + pair_want + term_want;
+            if total_want > budget && budget >= total_min {
+                let extra = budget - total_min;
+                let extra_want = (total_want - total_min).max(1.0);
+                let git_extra = (h - MIN_HEIGHT).max(0.0);
+                h = (MIN_HEIGHT + extra * (git_extra / extra_want))
+                    .round()
+                    .clamp(MIN_HEIGHT, room);
+            }
+        }
         let cut = ((h + ISLAND_GAP) * share).round();
         for rect in [
             &mut l.editor,

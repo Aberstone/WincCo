@@ -486,6 +486,7 @@ pub(super) fn draw_status(app: &mut App, frame: &mut Frame<'_>) {
 
     draw_other_terminal_toggle(app, frame, bar, &mut right, &mut status_hits);
     draw_git_panel_toggle(app, frame, bar, &mut right, &mut status_hits);
+    draw_pair_panel_toggle(app, frame, bar, &mut right, &mut status_hits);
 
     // 远程模块开着时终端开关左边是连接远端主机的按钮：点击打开主机面板。打开的目录在远端
     // 主机上时图标亮，否则灰。出现、消失的方式与终端开关相同。
@@ -1054,6 +1055,40 @@ fn draw_git_panel_toggle(
     let lit = app.git_panel_shown() || hovered;
     let color = if lit { p.text } else { p.text_muted };
     icons::history(frame, center, color.alpha(opacity), bar);
+    if enabled {
+        hits.push((pill, item));
+    }
+}
+
+/// 绘制状态栏上 Agent 结对面板的开关：位于 Git 面板开关左侧；面板展开时亮，收起时灰，
+/// 收起且后台仍有未交付的活跃任务时在右上角绘制 4px 强调色小点；模块禁用时收回入口与命中。
+fn draw_pair_panel_toggle(
+    app: &App,
+    frame: &mut Frame<'_>,
+    bar: Rect,
+    right: &mut f32,
+    hits: &mut Vec<(Rect, StatusItem)>,
+) {
+    let p = &*app.palette;
+    let enabled = app.pair_enabled();
+    let share = app.motion.module_fx.pair.share(enabled);
+    if share <= 0.0 {
+        return;
+    }
+    let opacity = app.motion.module_fx.pair.opacity(enabled);
+    let item = StatusItem::PairPanel;
+    let (pill, center) = icon_slot(bar, right, GEAR_INK, share);
+    let hovered = enabled && app.pointer.hover == Hover::Status(item);
+    frame.with_opacity(opacity, |frame| {
+        draw_button(frame, p, pill, bar, hovered, false);
+    });
+    let lit = app.pair_panel_shown() || hovered;
+    let color = if lit { p.text } else { p.text_muted };
+    super::pair::draw_pair_tab_icon(frame, center, 0.85, color.alpha(opacity), bar);
+    if !app.pair_panel_shown() && app.pair.has_active_session() {
+        let dot = Rect::new(pill.right() - 6.0, pill.y + 2.0, 4.0, 4.0);
+        frame.rect_clipped(dot, 2.0, p.accent.alpha(opacity), bar);
+    }
     if enabled {
         hits.push((pill, item));
     }

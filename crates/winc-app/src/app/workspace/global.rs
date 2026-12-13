@@ -459,7 +459,6 @@ impl App {
             self.clamp_tree_scroll();
             self.auto_reveal_active();
         }
-        self.pair_on_sidebar_view_changed(view);
         // 其他位置的状态和增删行数只在提交视图里看得见，看不见的时候没有读。
         if view == SidebarView::Commit {
             self.git_read_summaries();

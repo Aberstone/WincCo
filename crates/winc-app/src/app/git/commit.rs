@@ -1110,9 +1110,6 @@ impl App {
     /// 当前能用的侧栏视图：文件、搜索，Git 模块开着且目录在仓库里时再加提交。
     pub(crate) fn sidebar_views(&self) -> Vec<crate::layout::SidebarView> {
         let mut views = crate::layout::BASE_VIEWS.to_vec();
-        if self.pair_enabled() {
-            views.push(crate::layout::SidebarView::Pair);
-        }
         if self.git.root.is_some() {
             views.push(crate::layout::SidebarView::Commit);
         }

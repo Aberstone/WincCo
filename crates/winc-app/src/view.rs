@@ -92,10 +92,6 @@ fn draw_editor(app: &mut App, frame: &mut Frame<'_>) {
 /// 绘制一个窗格：标签栏和编辑区，以及分栏预览、合并的两侧等随标签变化的部分。`front` 为假
 /// 时是前台以外的窗格：合并的冲突只由前台窗格折叠、展开。
 fn draw_pane(app: &mut App, frame: &mut Frame<'_>, front: bool) {
-    if front && app.pair_shows_main_island() {
-        pair::main_island::draw(app, frame);
-        return;
-    }
     draw_top_bar(app, frame);
     if front {
         app.sync_merge_panes();
@@ -196,20 +192,23 @@ pub fn draw(app: &mut App, frame: &mut Frame<'_>) {
         round_editor_corners(app, frame);
     }
     terminal::draw_terminal(app, frame);
-    // 最大化的 Git 面板盖在侧栏和编辑区上面：两者的圆角先修整好，面板再画在上面。
+    // 最大化的 Git 或 Agent 结对面板盖在侧栏和编辑区上面：两者的圆角先修整好，面板再画在上面。
     let git_full = app.git.panel.full && app.git_panel_shown();
-    if git_full {
+    let pair_full = app.pair.panel_full && app.pair_panel_shown();
+    let bottom_full = git_full || pair_full;
+    if bottom_full {
         round_editor_corners(app, frame);
         if layout.sidebar.right() > 0.0 {
             round_island(app, frame, layout.sidebar);
         }
     }
     git::panel::draw_git_panel(app, frame);
+    pair::panel::draw_pair_panel(app, frame);
     // 侧栏开关和窗口按钮画在终端之上：面板在右边、最大化且侧栏收起时伸到它们下面。
     draw_sidebar_button(app, frame);
     draw_window_controls(app, frame);
     draw_status(app, frame);
-    draw_island_corners(app, frame, !covered && !git_full, !git_full);
+    draw_island_corners(app, frame, !covered && !bottom_full, !bottom_full);
     draw_file_drop(app, frame);
     draw_tree_overflow_closing(app, frame);
     draw_tree_overflow(app, frame);
@@ -270,16 +269,17 @@ pub fn draw(app: &mut App, frame: &mut Frame<'_>) {
         return;
     }
 
-    if app.pair_modal_open() {
-        pair::draw_pair_modals(app, frame);
+    // 工作区级结对模态框与面板下拉菜单仅在设置浮层未打开时绘制。
+    if !app.settings.open && app.pair.workspace_modal_open() {
+        pair::draw_workspace_modals(app, frame);
         draw_modal(app, frame);
         return;
     }
 
-    // 设置浮层遮住整个窗口（侧栏、编辑区、状态栏）；绘制后直接返回，不再绘制主界面的悬停提示。
-    // 关闭后淡出期间仍继续绘制（`SettingsState::motion`）。
+    // 设置浮层遮住整个窗口（侧栏、编辑区、面板、状态栏）；设置内打开的锚定下拉菜单绘制在设置卡片之上。
     if app.settings.open {
         settings::draw(app, frame);
+        pair::draw_settings_dropdowns(app, frame);
         draw_modal(app, frame);
         return;
     }

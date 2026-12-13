@@ -98,9 +98,6 @@ pub(super) fn draw_view_tabs(app: &App, frame: &mut Frame<'_>) {
         match view {
             SidebarView::Files => icons::files(frame, center(rect), scale, color, clip),
             SidebarView::Search => icons::search(frame, center(rect), scale, color, clip),
-            SidebarView::Pair => {
-                super::pair::draw_pair_tab_icon(frame, center(rect), scale, color, clip)
-            }
             SidebarView::Commit => icons::git(frame, center(rect), scale, color, clip),
         }
         if view == SidebarView::Commit && share >= 1.0 && app.commit_count_text().is_some() {
@@ -924,6 +921,15 @@ pub(in crate::view) fn tooltip(app: &App) -> Option<(Rect, String)> {
                 t!("git-panel-show")
             };
             Some((rect, with_key(label, Some(Action::GitShowLog))))
+        }
+        Hover::Status(item @ crate::app::StatusItem::PairPanel) => {
+            let rect = app.hits.status.iter().find(|(_, i)| *i == item)?.0;
+            let label = if app.pair_panel_shown() {
+                t!("pair-panel-hide")
+            } else {
+                t!("pair-panel-show")
+            };
+            Some((rect, with_key(label, Some(Action::ShowPair))))
         }
         Hover::Status(item @ crate::app::StatusItem::Remote) => {
             let rect = app.hits.status.iter().find(|(_, i)| *i == item)?.0;

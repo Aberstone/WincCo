@@ -131,8 +131,6 @@ pub enum SidebarView {
     Files,
     /// 全局搜索面板。
     Search,
-    /// 双智能体实时结对编程视图。
-    Pair,
     /// Git 的提交视图：改动列表、提交信息。
     ///
     /// 只在 Git 模块开着、目录在仓库里时有。
@@ -147,7 +145,6 @@ impl SidebarView {
             SidebarView::Search => {
                 with_key(t!("workspace-sidebar-search"), Some(Action::FindInFiles))
             }
-            SidebarView::Pair => with_key(t!("pair-sidebar-tab"), Some(Action::ShowPair)),
             SidebarView::Commit => {
                 with_key(t!("workspace-sidebar-commit"), Some(Action::ShowCommit))
             }

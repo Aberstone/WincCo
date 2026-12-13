@@ -155,8 +155,25 @@ pub(crate) struct AgentSessionPairAdapter {
     session: AgentSession,
 }
 
+/// 按 Agent 配置构造底层 [`SessionConfig`]（仅 Codex 后端传递 `service_tier`）。
+#[must_use]
+pub(crate) fn build_session_config(
+    employee: &AgentEmployee,
+    cwd: PathBuf,
+    system_prompt: Option<String>,
+) -> SessionConfig {
+    let mut config = SessionConfig::new(employee.harness.to_agent_kind(), cwd);
+    config.model = employee.model.clone();
+    config.effort = employee.effort.clone();
+    config.service_tier = (employee.harness == AgentPreset::Codex)
+        .then(|| employee.service_tier.clone())
+        .flatten();
+    config.system_prompt = system_prompt;
+    config
+}
+
 impl AgentSessionPairAdapter {
-    /// 启动指定员工配置的底层智能体会话，绑定到 `cwd` 目录并挂载唤醒、文件写入与系统指令。
+    /// 启动指定 Agent 配置的底层智能体会话，绑定到 `cwd` 目录并挂载唤醒、文件写入与系统指令。
     pub(crate) fn spawn(
         employee: &AgentEmployee,
         cwd: PathBuf,
@@ -165,10 +182,7 @@ impl AgentSessionPairAdapter {
         on_file_written: Option<FileWrittenCallback>,
     ) -> Result<Self, PairError> {
         let peer_label = employee.full_label();
-        let mut config = SessionConfig::new(employee.harness.to_agent_kind(), cwd);
-        config.model = employee.model.clone();
-        config.effort = employee.effort.clone();
-        config.system_prompt = system_prompt;
+        let mut config = build_session_config(employee, cwd, system_prompt);
         config.on_wake = on_wake;
         config.on_file_written = on_file_written;
         let session = AgentSession::spawn(config).map_err(|e| map_agent_error(&peer_label, e))?;

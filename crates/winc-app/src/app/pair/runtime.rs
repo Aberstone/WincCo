@@ -1,9 +1,10 @@
-//! 结对编程后台运行线程：隔离沙盒构建、智能体子进程启动、CRDT 实时同步、验证命令与分支交付。
+//! 结对编程后台运行线程：多任务隔离沙盒、智能体子进程启动、CRDT 实时同步、验证命令与分支交付。
 //!
 //! 所有阻塞磁盘或子进程的操作均在本线程中完成，界面线程只通过无锁/非阻塞 `mpsc` 通道收发
-//! 轻量命令与状态快照，并由 [`EventLoopProxy`] 发送 [`UserEvent::Pair`] 唤醒重绘，保证编辑器
-//! 始终维持 60–120fps 响应。
+//! 轻量命令与按 `task_id` 路由的状态快照，并由 [`WindowProxy`] 发送 [`UserEvent::Pair`] 唤醒重绘，
+//! 保证编辑器始终维持 60–120fps 响应且不同标签任务互不串扰。
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -19,7 +20,10 @@ use super::sources::{
 };
 use crate::app::UserEvent;
 use crate::winc::WindowProxy;
-use wincco_agent::{HarnessTelemetry, query_all_telemetry};
+use wincco_agent::{
+    DiscoveredModel, HarnessTelemetry, query_agy_telemetry, query_agy_usage_only,
+    query_all_telemetry, query_codex_telemetry, query_codex_usage_only,
+};
 use wincco_pair::{
     DeliveredBranch, DeliveryPreview, DualTrackState, PairSandbox, PairSession, PairSessionConfig,
     PairSessionState, PeerPresence, ReplicaSite, SelectionContext, SyncOutcome, TargetPeer,
@@ -34,17 +38,27 @@ const TELEMETRY_REFRESH_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// 界面线程下发给结对后台线程的指令。
 pub(crate) enum PairCommand {
-    /// 后台刷新本机 Codex 与 Antigravity 的实时订阅、配额与模型遥测。
-    RefreshTelemetry { proxy: Option<WindowProxy> },
-    /// 后台列出当前 GitHub 仓库的开放 Issue 列表。
-    ListGitHubIssues { repo_root: PathBuf },
-    /// 后台拉取指定 GitHub Issue 的完整正文与评论。
+    /// 后台刷新本机 Codex 与/或 Antigravity 的实时订阅、配额与模型遥测。
+    RefreshTelemetry {
+        proxy: Option<WindowProxy>,
+        /// 为 `true` 时走快速用量刷新路径（复用已缓存模型列表）；`false` 时执行完整模型与用量发现。
+        usage_only: bool,
+        /// `Some(preset)` 仅刷新指定客户端；`None` 并行刷新 Codex 与 Antigravity。
+        target: Option<AgentPreset>,
+        cached_codex_models: Vec<DiscoveredModel>,
+        cached_agy_models: Vec<DiscoveredModel>,
+    },
+    /// 后台列出当前 GitHub 仓库的开放 Issue 列表（按 `task_id` 路由回对应任务标签）。
+    ListGitHubIssues { task_id: u64, repo_root: PathBuf },
+    /// 后台拉取指定 GitHub Issue 的完整正文与评论（按 `task_id` 路由回对应任务标签）。
     FetchGitHubIssue {
+        task_id: u64,
         repo_root: PathBuf,
         reference: String,
     },
-    /// 创建三目录沙盒、注入两位员工的 `CO-SOUL.md` 与任务书，启动双智能体并开启结对会话。
+    /// 为指定任务标签创建三目录沙盒、注入两位 Agent 的 `CO-SOUL.md` 与任务书，启动双智能体并开启结对会话。
     Start {
+        task_id: u64,
         repo_root: PathBuf,
         target_branch: String,
         requirement: String,
@@ -52,30 +66,41 @@ pub(crate) enum PairCommand {
         employee_b: Box<AgentEmployee>,
         verify_command: Option<String>,
     },
-    /// 用户在 Winc 编辑器中保存了 `dev-worktree/` 下的文件，立即触发 `ReplicaSite::Dev` 同步。
-    NotifyDevSaved(PathBuf),
-    /// 转发普通用户补充提示词。
+    /// 用户在 Winc 编辑器中保存了某个任务 `dev-worktree/` 下的文件，立即触发 `ReplicaSite::Dev` 同步。
+    NotifyDevSaved { task_id: u64, path: PathBuf },
+    /// 向指定任务转发普通用户补充提示词。
     SendPrompt {
+        task_id: u64,
         instruction: String,
         target: TargetPeer,
     },
-    /// 转发编辑器选区代码补充指令。
+    /// 向指定任务转发编辑器选区代码补充指令。
     SendSelection {
+        task_id: u64,
         selection: SelectionContext,
         instruction: String,
         target: TargetPeer,
     },
-    /// 外部事件唤醒，立即轮询一次会话与文件监视器。
+    /// 外部事件唤醒，立即轮询一次全部活跃会话与文件监视器。
     WakePoll,
-    /// 请求结束结对开发：暂停回合、三向收敛、运行验证命令并生成交付预览。
-    RequestFinish { test_command: Option<String> },
-    /// 从交付预览恢复继续开发。
-    ResumeDevelopment { extra_prompt: Option<String> },
-    /// 创建单提交本地分支并清理沙盒。
-    DeliverBranch { commit_message: String },
-    /// 中止当前结对会话并清理沙盒。
-    Abort,
-    /// 窗口退出时优雅终止后台线程。
+    /// 请求结束指定任务的结对开发：暂停回合、三向收敛、运行验证命令并生成交付预览。
+    RequestFinish {
+        task_id: u64,
+        test_command: Option<String>,
+    },
+    /// 从交付预览恢复指定任务继续开发。
+    ResumeDevelopment {
+        task_id: u64,
+        extra_prompt: Option<String>,
+    },
+    /// 为指定任务创建单提交本地分支并清理沙盒。
+    DeliverBranch {
+        task_id: u64,
+        commit_message: String,
+    },
+    /// 中止指定任务的结对会话并清理其独立沙盒。
+    Abort { task_id: u64 },
+    /// 窗口退出时优雅终止所有后台任务与工作线程。
     Shutdown,
 }
 
@@ -88,21 +113,13 @@ pub(crate) struct PairSnapshot {
     pub(crate) base_oid: String,
     /// 目标本地分支名。
     pub(crate) target_branch: String,
-    /// 两位伙伴的员工档案展示元数据。
+    /// 两位伙伴的展示元数据（启动时冻结，不因后续修改设置档案而改变）。
     pub(crate) agent_a_name: String,
-    #[allow(dead_code, reason = "供即将接入的新版 Agent 结对视图展示员工角色定位")]
-    pub(crate) agent_a_role: String,
     pub(crate) agent_a_badge: usize,
     pub(crate) agent_a_preset: AgentPreset,
-    #[allow(dead_code, reason = "供即将接入的新版 Agent 结对视图展示员工固定模型")]
-    pub(crate) agent_a_model: Option<String>,
     pub(crate) agent_b_name: String,
-    #[allow(dead_code, reason = "供即将接入的新版 Agent 结对视图展示员工角色定位")]
-    pub(crate) agent_b_role: String,
     pub(crate) agent_b_badge: usize,
     pub(crate) agent_b_preset: AgentPreset,
-    #[allow(dead_code, reason = "供即将接入的新版 Agent 结对视图展示员工固定模型")]
-    pub(crate) agent_b_model: Option<String>,
     /// 当前会话生命周期状态。
     pub(crate) state: PairSessionState,
     /// 双轨实时状态（思考主导 + 实际编辑）。
@@ -113,42 +130,62 @@ pub(crate) struct PairSnapshot {
     pub(crate) timeline: Vec<TimelineEntry>,
     /// 最近一次生成的交付验证预览。
     pub(crate) preview: Option<DeliveryPreview>,
+    /// 当前未解决的并发同步冲突路径列表。
+    pub(crate) conflicts: Vec<PathBuf>,
 }
 
 /// 后台线程发回界面线程的通知消息。
 pub(crate) enum PairUiMessage {
-    /// 本机 Codex 与 Antigravity 实时订阅/配额/模型遥测结果已就绪。
+    /// 本机 Codex 与/或 Antigravity 实时订阅/配额/模型遥测结果已就绪。
     TelemetryReady {
-        codex: Box<HarnessTelemetry>,
-        agy: Box<HarnessTelemetry>,
+        codex: Option<Box<HarnessTelemetry>>,
+        agy: Option<Box<HarnessTelemetry>>,
     },
-    /// 后台遥测刷新超过兜底时限或探测线程异常，用于恢复刷新按钮状态。
-    TelemetryRefreshFailed,
+    /// 后台遥测刷新超时或异常，用于立即复位刷新图标动画。
+    TelemetryRefreshFailed { target: Option<AgentPreset> },
     /// 当前仓库开放 GitHub Issue 列表已拉取。
-    GitHubIssuesListed(Result<Vec<GitHubIssueSummary>, String>),
+    GitHubIssuesListed {
+        task_id: u64,
+        result: Result<Vec<GitHubIssueSummary>, String>,
+    },
     /// 单个 GitHub Issue 详情已拉取。
-    GitHubIssueFetched(Result<GitHubIssueDetail, String>),
-    /// 结对会话已成功启动，附带初始快照。
-    Started(Box<PairSnapshot>),
-    /// 会话状态、时间线、双轨或在场状态更新，附带新同步写入 `dev-worktree/` 的绝对路径列表。
+    GitHubIssueFetched {
+        task_id: u64,
+        result: Result<GitHubIssueDetail, String>,
+    },
+    /// 指定任务的结对会话已成功启动，附带初始快照。
+    Started {
+        task_id: u64,
+        snapshot: Box<PairSnapshot>,
+    },
+    /// 指定任务的状态、时间线、双轨或在场状态更新，附带新同步写入 `dev-worktree/` 的绝对路径列表。
     Updated {
+        task_id: u64,
         snapshot: Box<PairSnapshot>,
         dev_paths_changed: Vec<PathBuf>,
         new_conflicts: Vec<PathBuf>,
     },
-    /// 收尾验证完成，交付预览已就绪。
+    /// 指定任务的收尾验证完成，交付预览已就绪。
     FinishReady {
+        task_id: u64,
         snapshot: Box<PairSnapshot>,
         preview: Box<DeliveryPreview>,
     },
-    /// 已恢复继续结对开发。
-    Resumed(Box<PairSnapshot>),
-    /// 本地单提交分支交付完成，沙盒已清理。
-    Delivered(Box<DeliveredBranch>),
-    /// 会话已中止，返回需要切回的主仓库路径。
-    Aborted { repo_root: PathBuf },
-    /// 任意阶段的操作失败说明（附带操作上下文）。
+    /// 指定任务已恢复继续结对开发。
+    Resumed {
+        task_id: u64,
+        snapshot: Box<PairSnapshot>,
+    },
+    /// 指定任务的本地单提交分支交付完成，沙盒已清理。
+    Delivered {
+        task_id: u64,
+        delivered: Box<DeliveredBranch>,
+    },
+    /// 指定任务已中止，返回需要切回的主仓库路径（若当前打开的是该任务的沙盒目录）。
+    Aborted { task_id: u64, repo_root: PathBuf },
+    /// 任意阶段的操作失败说明（附带任务 ID 与操作上下文）。
     Error {
+        task_id: Option<u64>,
         context: &'static str,
         message: String,
     },
@@ -196,7 +233,7 @@ impl Drop for PairRuntimeHandle {
     }
 }
 
-/// 后台运行中的活动会话包装。
+/// 后台运行中的单个活动会话包装。
 struct RunningPair {
     session: PairSession,
     employee_a: AgentEmployee,
@@ -217,20 +254,22 @@ impl RunningPair {
             base_oid: self.session.sandbox().base_oid().to_owned(),
             target_branch: self.session.sandbox().target_branch().to_owned(),
             agent_a_name: self.employee_a.display_name().to_owned(),
-            agent_a_role: self.employee_a.role_title.clone(),
             agent_a_badge: self.employee_a.badge_index % winc_config::BADGE_COLORS,
             agent_a_preset: self.employee_a.harness,
-            agent_a_model: self.employee_a.model.clone(),
             agent_b_name: self.employee_b.display_name().to_owned(),
-            agent_b_role: self.employee_b.role_title.clone(),
             agent_b_badge: self.effective_badge_b,
             agent_b_preset: self.employee_b.harness,
-            agent_b_model: self.employee_b.model.clone(),
             state: self.session.state(),
             dual_track: self.session.dual_track().clone(),
             presences: [pa.clone(), pb.clone()],
             timeline: self.session.timeline().to_vec(),
             preview: self.session.delivery_preview().cloned(),
+            conflicts: self
+                .session
+                .conflicts()
+                .into_iter()
+                .map(|c| c.rel_path)
+                .collect(),
         }
     }
 
@@ -271,10 +310,13 @@ fn run_worker(
     ui_tx: Sender<PairUiMessage>,
     mut proxy: Option<WindowProxy>,
 ) {
-    let mut running: Option<RunningPair> = None;
+    let mut running: HashMap<u64, RunningPair> = HashMap::new();
 
     loop {
-        let cmd = if running.is_some() {
+        let has_active = running
+            .values()
+            .any(|active| active.session.state() == PairSessionState::Active);
+        let cmd = if has_active {
             match cmd_rx.recv_timeout(ACTIVE_POLL_INTERVAL) {
                 Ok(cmd) => Some(cmd),
                 Err(RecvTimeoutError::Timeout) => None,
@@ -290,12 +332,18 @@ fn run_worker(
         if let Some(cmd) = cmd {
             match cmd {
                 PairCommand::Shutdown => {
-                    if let Some(active) = running.take() {
+                    for (_, active) in running.drain() {
                         let _ = active.session.cancel();
                     }
                     break;
                 }
-                PairCommand::RefreshTelemetry { proxy: fresh_proxy } => {
+                PairCommand::RefreshTelemetry {
+                    proxy: fresh_proxy,
+                    usage_only,
+                    target,
+                    cached_codex_models,
+                    cached_agy_models,
+                } => {
                     if proxy.is_none() && fresh_proxy.is_some() {
                         proxy = fresh_proxy.clone();
                     }
@@ -308,11 +356,20 @@ fn run_worker(
                             let spawned = thread::Builder::new()
                                 .name("wincco-telemetry".to_owned())
                                 .spawn(move || {
-                                    let result = query_all_telemetry(&[]);
-                                    let _ = done_tx.send(result);
+                                    let res = run_telemetry_probe(
+                                        usage_only,
+                                        target,
+                                        &cached_codex_models,
+                                        &cached_agy_models,
+                                    );
+                                    let _ = done_tx.send(res);
                                 });
                             if spawned.is_err() {
-                                emit_ui(&ui_tx, &wake_proxy, PairUiMessage::TelemetryRefreshFailed);
+                                emit_ui(
+                                    &ui_tx,
+                                    &wake_proxy,
+                                    PairUiMessage::TelemetryRefreshFailed { target },
+                                );
                                 return;
                             }
                             match done_rx.recv_timeout(TELEMETRY_REFRESH_TIMEOUT) {
@@ -320,29 +377,34 @@ fn run_worker(
                                     &ui_tx,
                                     &wake_proxy,
                                     PairUiMessage::TelemetryReady {
-                                        codex: Box::new(codex),
-                                        agy: Box::new(agy),
+                                        codex: codex.map(Box::new),
+                                        agy: agy.map(Box::new),
                                     },
                                 ),
                                 Err(_) => emit_ui(
                                     &ui_tx,
                                     &wake_proxy,
-                                    PairUiMessage::TelemetryRefreshFailed,
+                                    PairUiMessage::TelemetryRefreshFailed { target },
                                 ),
                             }
                         });
                 }
-                PairCommand::ListGitHubIssues { repo_root } => {
+                PairCommand::ListGitHubIssues { task_id, repo_root } => {
                     let ui_tx = ui_tx.clone();
                     let proxy = proxy.clone();
                     let _ = thread::Builder::new()
                         .name("wincco-gh-list".to_owned())
                         .spawn(move || {
-                            let res = list_github_issues(&repo_root);
-                            emit_ui(&ui_tx, &proxy, PairUiMessage::GitHubIssuesListed(res));
+                            let result = list_github_issues(&repo_root);
+                            emit_ui(
+                                &ui_tx,
+                                &proxy,
+                                PairUiMessage::GitHubIssuesListed { task_id, result },
+                            );
                         });
                 }
                 PairCommand::FetchGitHubIssue {
+                    task_id,
                     repo_root,
                     reference,
                 } => {
@@ -351,11 +413,16 @@ fn run_worker(
                     let _ = thread::Builder::new()
                         .name("wincco-gh-view".to_owned())
                         .spawn(move || {
-                            let res = fetch_github_issue(&repo_root, &reference);
-                            emit_ui(&ui_tx, &proxy, PairUiMessage::GitHubIssueFetched(res));
+                            let result = fetch_github_issue(&repo_root, &reference);
+                            emit_ui(
+                                &ui_tx,
+                                &proxy,
+                                PairUiMessage::GitHubIssueFetched { task_id, result },
+                            );
                         });
                 }
                 PairCommand::Start {
+                    task_id,
                     repo_root,
                     target_branch,
                     requirement,
@@ -363,7 +430,7 @@ fn run_worker(
                     employee_b,
                     verify_command,
                 } => {
-                    if let Some(old) = running.take() {
+                    if let Some(old) = running.remove(&task_id) {
                         let _ = old.session.cancel();
                     }
                     match start_pair_session(
@@ -379,14 +446,22 @@ fn run_worker(
                         Ok(mut active) => {
                             let snap = active.snapshot();
                             active.take_changed();
-                            running = Some(active);
-                            emit_ui(&ui_tx, &proxy, PairUiMessage::Started(Box::new(snap)));
+                            running.insert(task_id, active);
+                            emit_ui(
+                                &ui_tx,
+                                &proxy,
+                                PairUiMessage::Started {
+                                    task_id,
+                                    snapshot: Box::new(snap),
+                                },
+                            );
                         }
                         Err(err) => {
                             emit_ui(
                                 &ui_tx,
                                 &proxy,
                                 PairUiMessage::Error {
+                                    task_id: Some(task_id),
                                     context: "start",
                                     message: err.to_string(),
                                 },
@@ -394,16 +469,17 @@ fn run_worker(
                         }
                     }
                 }
-                PairCommand::NotifyDevSaved(abs_path) => {
-                    if let Some(active) = running.as_mut() {
-                        sync_dev_saved(active, &abs_path, &ui_tx, &proxy);
+                PairCommand::NotifyDevSaved { task_id, path } => {
+                    if let Some(active) = running.get_mut(&task_id) {
+                        sync_dev_saved(task_id, active, &path, &ui_tx, &proxy);
                     }
                 }
                 PairCommand::SendPrompt {
+                    task_id,
                     instruction,
                     target,
                 } => {
-                    if let Some(active) = running.as_mut() {
+                    if let Some(active) = running.get_mut(&task_id) {
                         match active.session.send_user_prompt(&instruction, target) {
                             Ok(()) => {
                                 active.take_changed();
@@ -411,6 +487,7 @@ fn run_worker(
                                     &ui_tx,
                                     &proxy,
                                     PairUiMessage::Updated {
+                                        task_id,
                                         snapshot: Box::new(active.snapshot()),
                                         dev_paths_changed: Vec::new(),
                                         new_conflicts: Vec::new(),
@@ -421,6 +498,7 @@ fn run_worker(
                                 &ui_tx,
                                 &proxy,
                                 PairUiMessage::Error {
+                                    task_id: Some(task_id),
                                     context: "prompt",
                                     message: err.to_string(),
                                 },
@@ -429,11 +507,12 @@ fn run_worker(
                     }
                 }
                 PairCommand::SendSelection {
+                    task_id,
                     selection,
                     instruction,
                     target,
                 } => {
-                    if let Some(active) = running.as_mut() {
+                    if let Some(active) = running.get_mut(&task_id) {
                         match active.session.send_selection_supplement(
                             selection,
                             &instruction,
@@ -445,6 +524,7 @@ fn run_worker(
                                     &ui_tx,
                                     &proxy,
                                     PairUiMessage::Updated {
+                                        task_id,
                                         snapshot: Box::new(active.snapshot()),
                                         dev_paths_changed: Vec::new(),
                                         new_conflicts: Vec::new(),
@@ -455,6 +535,7 @@ fn run_worker(
                                 &ui_tx,
                                 &proxy,
                                 PairUiMessage::Error {
+                                    task_id: Some(task_id),
                                     context: "selection",
                                     message: err.to_string(),
                                 },
@@ -463,8 +544,11 @@ fn run_worker(
                     }
                 }
                 PairCommand::WakePoll => {}
-                PairCommand::RequestFinish { test_command } => {
-                    if let Some(active) = running.as_mut() {
+                PairCommand::RequestFinish {
+                    task_id,
+                    test_command,
+                } => {
+                    if let Some(active) = running.get_mut(&task_id) {
                         match active.session.request_finish(test_command.as_deref()) {
                             Ok(preview) => {
                                 active.take_changed();
@@ -473,6 +557,7 @@ fn run_worker(
                                     &ui_tx,
                                     &proxy,
                                     PairUiMessage::FinishReady {
+                                        task_id,
                                         snapshot: Box::new(snap),
                                         preview: Box::new(preview),
                                     },
@@ -484,6 +569,7 @@ fn run_worker(
                                     &ui_tx,
                                     &proxy,
                                     PairUiMessage::Error {
+                                        task_id: Some(task_id),
                                         context: "finish",
                                         message: err.to_string(),
                                     },
@@ -492,21 +578,28 @@ fn run_worker(
                         }
                     }
                 }
-                PairCommand::ResumeDevelopment { extra_prompt } => {
-                    if let Some(active) = running.as_mut() {
+                PairCommand::ResumeDevelopment {
+                    task_id,
+                    extra_prompt,
+                } => {
+                    if let Some(active) = running.get_mut(&task_id) {
                         match active.session.resume_development(extra_prompt.as_deref()) {
                             Ok(()) => {
                                 active.take_changed();
                                 emit_ui(
                                     &ui_tx,
                                     &proxy,
-                                    PairUiMessage::Resumed(Box::new(active.snapshot())),
+                                    PairUiMessage::Resumed {
+                                        task_id,
+                                        snapshot: Box::new(active.snapshot()),
+                                    },
                                 );
                             }
                             Err(err) => emit_ui(
                                 &ui_tx,
                                 &proxy,
                                 PairUiMessage::Error {
+                                    task_id: Some(task_id),
                                     context: "resume",
                                     message: err.to_string(),
                                 },
@@ -514,18 +607,24 @@ fn run_worker(
                         }
                     }
                 }
-                PairCommand::DeliverBranch { commit_message } => {
+                PairCommand::DeliverBranch {
+                    task_id,
+                    commit_message,
+                } => {
                     let outcome = running
-                        .as_mut()
+                        .get_mut(&task_id)
                         .map(|active| active.session.try_deliver_branch(&commit_message));
                     if let Some(result) = outcome {
                         match result {
                             Ok(delivered) => {
-                                let _ = running.take();
+                                let _ = running.remove(&task_id);
                                 emit_ui(
                                     &ui_tx,
                                     &proxy,
-                                    PairUiMessage::Delivered(Box::new(delivered)),
+                                    PairUiMessage::Delivered {
+                                        task_id,
+                                        delivered: Box::new(delivered),
+                                    },
                                 );
                             }
                             Err(err) => {
@@ -533,6 +632,7 @@ fn run_worker(
                                     &ui_tx,
                                     &proxy,
                                     PairUiMessage::Error {
+                                        task_id: Some(task_id),
                                         context: "deliver",
                                         message: err.to_string(),
                                     },
@@ -541,25 +641,64 @@ fn run_worker(
                         }
                     }
                 }
-                PairCommand::Abort => {
-                    if let Some(active) = running.take() {
+                PairCommand::Abort { task_id } => {
+                    if let Some(active) = running.remove(&task_id) {
                         let repo_root = active.session.sandbox().repo_root().to_path_buf();
                         let _ = active.session.cancel();
-                        emit_ui(&ui_tx, &proxy, PairUiMessage::Aborted { repo_root });
+                        emit_ui(
+                            &ui_tx,
+                            &proxy,
+                            PairUiMessage::Aborted { task_id, repo_root },
+                        );
                     }
                 }
             }
         }
 
-        if let Some(active) = running.as_mut()
-            && active.session.state() == PairSessionState::Active
-        {
-            poll_active_session(active, &ui_tx, &proxy);
+        let active_ids: Vec<u64> = running
+            .iter()
+            .filter(|(_, a)| a.session.state() == PairSessionState::Active)
+            .map(|(id, _)| *id)
+            .collect();
+        for task_id in active_ids {
+            if let Some(active) = running.get_mut(&task_id) {
+                poll_active_session(task_id, active, &ui_tx, &proxy);
+            }
         }
     }
 }
 
-/// 创建沙盒、物理注入两位员工的 `CO-SOUL.md` 与任务书、启动双智能体并开启三向实时监视。
+/// 按请求模式执行完整发现或快速用量刷新（并行执行以避免串联等待）。
+fn run_telemetry_probe(
+    usage_only: bool,
+    target: Option<AgentPreset>,
+    cached_codex_models: &[DiscoveredModel],
+    cached_agy_models: &[DiscoveredModel],
+) -> (Option<HarnessTelemetry>, Option<HarnessTelemetry>) {
+    match (target, usage_only) {
+        (Some(AgentPreset::Codex), true) => (
+            Some(query_codex_usage_only(None, cached_codex_models, &[])),
+            None,
+        ),
+        (Some(AgentPreset::Codex), false) => (Some(query_codex_telemetry(None, &[])), None),
+        (Some(AgentPreset::Agy), true) => (
+            None,
+            Some(query_agy_usage_only(None, cached_agy_models, &[])),
+        ),
+        (Some(AgentPreset::Agy), false) => (None, Some(query_agy_telemetry(None, &[]))),
+        (None, false) => {
+            let (codex, agy) = query_all_telemetry(&[]);
+            (Some(codex), Some(agy))
+        }
+        (None, true) => thread::scope(|scope| {
+            let h_codex = scope.spawn(|| query_codex_usage_only(None, cached_codex_models, &[]));
+            let h_agy = scope.spawn(|| query_agy_usage_only(None, cached_agy_models, &[]));
+            (h_codex.join().ok(), h_agy.join().ok())
+        }),
+    }
+}
+
+/// 创建沙盒、物理注入两位 Agent 的 `CO-SOUL.md` 与任务书、启动双智能体并开启三向实时监视。
 #[allow(
     clippy::too_many_arguments,
     clippy::disallowed_methods,
@@ -681,6 +820,7 @@ fn start_pair_session(
 
 /// 用户在 `dev-worktree/` 保存文件后立即通过 `ReplicaSite::Dev` 同步到 `agent-a/` 与 `agent-b/`。
 fn sync_dev_saved(
+    task_id: u64,
     active: &mut RunningPair,
     abs_path: &Path,
     ui_tx: &Sender<PairUiMessage>,
@@ -701,6 +841,7 @@ fn sync_dev_saved(
                 ui_tx,
                 proxy,
                 PairUiMessage::Updated {
+                    task_id,
                     snapshot: Box::new(active.snapshot()),
                     dev_paths_changed: Vec::new(),
                     new_conflicts: vec![conflict.rel_path],
@@ -718,6 +859,7 @@ fn sync_dev_saved(
                     ui_tx,
                     proxy,
                     PairUiMessage::Updated {
+                        task_id,
                         snapshot: Box::new(active.snapshot()),
                         dev_paths_changed,
                         new_conflicts: Vec::new(),
@@ -730,6 +872,7 @@ fn sync_dev_saved(
             ui_tx,
             proxy,
             PairUiMessage::Error {
+                task_id: Some(task_id),
                 context: "sync",
                 message: err.to_string(),
             },
@@ -737,8 +880,9 @@ fn sync_dev_saved(
     }
 }
 
-/// 轮询活跃会话：消费智能体事件与文件监视器，收集需要编辑器刷新的 `dev-worktree/` 路径。
+/// 轮询单个活跃会话：消费智能体事件与文件监视器，收集需要编辑器刷新的 `dev-worktree/` 路径。
 fn poll_active_session(
+    task_id: u64,
     active: &mut RunningPair,
     ui_tx: &Sender<PairUiMessage>,
     proxy: &Option<WindowProxy>,
@@ -758,6 +902,7 @@ fn poll_active_session(
                 ui_tx,
                 proxy,
                 PairUiMessage::Error {
+                    task_id: Some(task_id),
                     context: "poll",
                     message: err.to_string(),
                 },
@@ -797,6 +942,7 @@ fn poll_active_session(
             ui_tx,
             proxy,
             PairUiMessage::Updated {
+                task_id,
                 snapshot: Box::new(active.snapshot()),
                 dev_paths_changed,
                 new_conflicts,

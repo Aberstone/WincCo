@@ -2,52 +2,64 @@
 
 pair-sidebar-tab = Agent Pair
 pair-module-name = Agent Pair Programming
-pair-module-desc = Two native coding agents collaborating in real time via CRDT inside an isolated worktree sandbox, with dual-track timeline, peer carets, and local branch delivery.
+pair-module-desc = Two native coding agents collaborate in real time via CRDT sync inside an isolated worktree sandbox, with a unified timeline, selection steering, remote cursors, and single-commit local branch delivery.
 pair-cmd-show = Show Agent Pair Panel
-pair-cmd-create = New Agent Pair Session...
-pair-cmd-send-selection = Send Selection to Pair Agents...
+pair-cmd-create = Start Agent Pair…
+pair-cmd-send-selection = Send Selection to Pair Agents…
 pair-cmd-finish = Finish Agent Pair Development
 pair-cmd-follow-a = Follow First Pair Agent
 pair-cmd-follow-b = Follow Second Pair Agent
 pair-menu-send-selection = Send Selection to Pair Agents…
 
-# Main island top bar and sidebar navigation
-pair-tab-create = New Pair
-pair-tab-employees = Agents
-pair-sidebar-tasks = Pair Tasks
-pair-sidebar-draft = Draft
-pair-draft-untitled = Untitled Pair
-pair-title-create = New Pair
+# Bottom panel toggle & tabs
+pair-panel-show = Show Agent Pair Panel
+pair-panel-hide = Hide Agent Pair Panel
+pair-draft-untitled = New Pair
 pair-title-recruit = New Agent
+pair-settings-group-agents = Agents
 
-# Create pair form
-pair-field-requirement-placeholder = Describe what to build…
+# Three-column headers & filters
+pair-col-requirement = Requirement
+pair-col-branch-verify = Branch & Verify
+pair-col-live = Live Pair
+pair-col-timeline = Timeline
+pair-col-composer = Follow-up
+pair-col-changed-files = Changed Files
+pair-col-verify-output = Verification Output
+pair-col-delivery = Delivery
+pair-filter-all = All
+pair-filter-edit = Edits
+pair-sync-ok = In sync
+pair-sync-conflicts = { $count } conflicts
+
+# Create form
+pair-field-requirement-placeholder = Describe the task…
 pair-tool-add-file = Add File
 pair-tool-github-issue = GitHub Issue
 pair-section-employees = Pair Agents
 pair-btn-manage-employees = Manage
-pair-section-delivery = Verification & Delivery
 pair-field-base = Base
-pair-field-target-branch = Branch Name
+pair-field-target-branch = Branch
 pair-field-target-branch-placeholder = feature/…
 pair-field-verify-command = Verify Command
 pair-field-verify-placeholder = Optional
 pair-no-folder = Open a local Git repository folder first.
 
-# Agent settings
+# Settings › Agent Pair
 pair-emp-field-name = Name
 pair-emp-field-color = Color
 pair-emp-field-client = Client
 pair-emp-field-model = Model
 pair-emp-field-effort = Reasoning Effort
+pair-emp-field-speed = Speed
 pair-emp-other-selected = Selected
 pair-model-default = Default
 pair-section-usage = Subscription & Usage
-pair-section-prompt = Prompt
 pair-btn-edit-soul = Edit
 pair-btn-remove-employee = Remove
+pair-btn-confirm-remove = Confirm Remove
 pair-btn-save = Save
-pair-btn-recruit = Create
+pair-btn-add = Add
 
 # Subscription & usage readouts
 pair-usage-loading = Loading…
@@ -64,84 +76,76 @@ pair-window-5h = 5 Hour
 pair-window-week = Weekly
 
 # Pickers & confirmation dialogs
-pair-dialog-select-employee = Select Agent
 pair-dialog-add-file = Add Requirement File
 pair-dialog-add-issue = Add GitHub Issue
-pair-dialog-remove-title = Remove Agent
-pair-dialog-remove-body = Remove "{ $name }"?
+pair-dialog-close-title = Stop and close pair session?
+pair-dialog-close-body = This stops both agents and cleans up the temporary sandbox for { $branch }.
+pair-btn-confirm-stop = Stop & Close
 pair-files-tab-open = Open Tabs
 pair-files-tab-project = Project Files
 pair-files-tab-local = Local File
 pair-files-filter-placeholder = Filter path…
 pair-files-empty = No matching files
-pair-btn-browse-local-file = Choose Local File…
+pair-btn-browse-local-file = Browse Local File…
 pair-issue-query-placeholder = #123, owner/repo#123, or GitHub Issue URL…
 pair-btn-fetch-issue = Fetch
-pair-issues-empty = No open issues found
+pair-issues-empty = No open issues
 
-# General buttons
-pair-btn-create = Start Pairing
-pair-btn-creating = Preparing…
-pair-btn-return-live = Return to Pair
-pair-btn-return-session = Return to Active Pair
+# Common actions
+pair-btn-create = Start Pair
+pair-btn-creating = Starting…
 pair-btn-cancel = Cancel
 pair-btn-finish = Finish
 pair-btn-finishing = Verifying…
-pair-btn-abort = Abort Pair
+pair-btn-reverify = Re-verify
+pair-btn-new-pair = New Pair
+pair-btn-locate-branch = Locate Branch
 
-# Active sidebar & timeline
-pair-track-thought = Thinking
-pair-track-edit = Editing
+# Live pair & timeline
+pair-track-thought = Reasoning
 pair-track-idle = Idle
 pair-timeline-empty = Both agents are ready, waiting for activity…
 pair-speaker-user = Me
-pair-composer-placeholder = Send guidance, or select code in the editor…
+pair-composer-placeholder = Add follow-up guidance, or select code in the editor first…
 pair-composer-send = Send
 pair-target-both = Both
 
 pair-tag-proposal = Proposal
 pair-tag-counterexample = Counterexample
 pair-tag-contract = Contract
-pair-tag-relay = Steer Relay
+pair-tag-relay = Relay
 pair-tag-edit = Code Edit
-pair-tag-conflict = Sync Conflict
-pair-tag-user = Prompt
+pair-tag-conflict = Conflict
+pair-tag-user = User
 pair-tag-selection = Selection
 pair-tag-error = Error
 
-pair-status-active = Running
-pair-status-finishing = Verifying
-pair-status-ready = Ready
 pair-following-badge = Following { $peer }
 
-# Delivery preview
-pair-delivery-title = Finish Development · Deliver Branch
-pair-delivery-converged = 3-Way Converged
+# Delivery & delivered
+pair-delivered-title = Local Branch Delivered
 pair-delivery-test-passed = Verification passed (exit { $code })
 pair-delivery-test-failed = Verification failed (exit { $code })
 pair-delivery-test-timeout = Verification timed out
 pair-delivery-test-none = No verification command configured
-pair-delivery-changed-files = Changed Files ({ $count })
 pair-delivery-no-changes = No file changes relative to baseline
-pair-delivery-diff-title = Diff Preview
-pair-delivery-commit-label = Commit Message
-pair-delivery-commit-placeholder = Enter commit message for the local branch…
-pair-delivery-btn-resume = Continue Developing
+pair-delivery-commit-placeholder = Commit message for the local branch…
+pair-delivery-btn-resume = Resume
 pair-delivery-btn-deliver = Create Local Branch
 pair-delivery-btn-delivering = Delivering…
 
 # Notices & validation errors
 pair-notice-delivered = Local branch { $branch } (@ { $sha }) is ready; switched back to main repository.
-pair-notice-aborted = Agent Pair session aborted and temporary sandbox cleaned up.
-pair-notice-conflict = Sync conflict detected in { $path }; both sides preserved. Click timeline to inspect.
+pair-notice-aborted = Agent pair session aborted and temporary sandbox cleaned up.
+pair-notice-conflict = Sync conflict detected in { $path }; both sides preserved. Click timeline to review.
 pair-notice-employee-saved = Saved "{ $name }"
 pair-notice-employee-removed = Removed "{ $name }"
 
-pair-err-empty-requirement = Add a file, issue, or requirement description
-pair-err-empty-branch = Enter a branch name
-pair-err-same-employee = Select two different Agents
+pair-err-empty-requirement = Add a file, issue, or task description
+pair-err-empty-branch = Enter a target branch name
+pair-err-same-employee = Choose two different agents
 pair-err-employee-name-len = Name must be 1 to 16 characters
 pair-err-employee-name-dup = That name is already in use
-pair-err-keep-one-employee = At least one Agent is required
-pair-err-no-session = No active Agent Pair session
+pair-err-keep-one-employee = At least one agent must remain
+pair-err-no-session = No active agent pair session
 pair-err-no-selection = Select code in the editor first

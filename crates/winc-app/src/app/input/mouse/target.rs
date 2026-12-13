@@ -110,19 +110,9 @@ impl App {
         if self.window.controls {
             client.extend(self.window_control_areas().map(|(r, _)| r));
         }
-        if self.pair_shows_main_island() {
-            client.extend(
-                self.pair
-                    .hits
-                    .iter()
-                    .map(|(r, _)| *r)
-                    .filter(|r| r.y < TOP_BAR_END),
-            );
-        } else {
-            client.extend(self.tab_bar_controls());
-            if self.pair_active() {
-                client.extend(self.pair.top_bar_pills.iter().map(|(r, _)| *r));
-            }
+        client.extend(self.tab_bar_controls());
+        if self.pair_active() && !self.pair.panel_full {
+            client.extend(self.pair.top_bar_pills.iter().map(|(r, _)| *r));
         }
         client.extend(self.background_tab_controls());
         client.extend(self.pane_divider_grips());
@@ -443,7 +433,8 @@ impl App {
         }
         // 最大化的 Git 面板盖住了编辑区：编辑区里的补全、选区工具、改动卡片和冲突按钮在面板下面，
         // 不响应；提示条、快速打开面板和查找对话框仍在面板上面。
-        let under_panel = self.git.panel.full && self.in_git_panel(x, y);
+        let under_panel = (self.git.panel.full && self.in_git_panel(x, y))
+            || (self.pair.panel_full && self.in_pair_panel(x, y));
         // 链接地址的补全列表浮在文字上。
         if let Some(card) = self.hits.suggest_card
             && card.contains(x, y)

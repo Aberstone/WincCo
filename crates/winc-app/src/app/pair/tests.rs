@@ -1,19 +1,173 @@
-//! `app::pair` 单元测试：
-//! 1. `wincco-agent` -> `wincco-pair` 事件归一化与 `steer` 模式映射；
+//! `app::pair` 单元测试（V3 统一交互体系）：
+//! 1. `wincco-agent` -> `wincco-pair` 事件归一化、`steer` 模式映射与 Codex `service_tier` 透传；
 //! 2. Zed 风格「Follow Peer」自动跳转与手动滚动/点击/按键自动解除；
-//! 3. 编辑器远端光标名牌胶囊防重叠布局（同处一行时自动水平错开）与空闲淡出；
-//! 4. `winc-i18n` `zh-CN` / `en-US` 结对文案键位覆盖验证。
+//! 3. 编辑器远端光标名牌胶囊防重叠布局与顶栏伙伴胶囊排布；
+//! 4. 底部停靠多标签 `PairPanel` 几何排布（`GitPanel` + `PairPanel` 共存、拖动调高、双击复位、单拥有者全屏）；
+//! 5. 多标签切换、`×` 仅关闭当前任务（运行中弹确认框）、`⤓` 隐藏保留会话与状态栏重新唤起；
+//! 6. `设置 › Agent 结对` 可见性、严格 Z 序输入优先级（即使面板最大化时也不吞 Settings 点击/滚轮）；
+//! 7. 统一自定义下拉菜单（客户端 / 模型 / 推理强度 / 速度）与 Codex `Fast` 持久化及模型/客户端自动收敛；
+//! 8. 订阅与用量刷新动画状态管理（启动旋转、成功/失败即时归零）与零拟人化中英文文案验证。
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use cpui_render::Rect;
-use wincco_agent::{AgentEvent, SteerMode, ToolLocation, ToolStatus};
-use wincco_pair::{PairAgentEvent, PairPeer, PeerActivityKind, PeerPresence};
+use wincco_agent::{
+    AgentEvent, AgentKind, DiscoveredModel, HarnessTelemetry, QuotaWindow, ServiceTierOption,
+    SteerMode, ToolLocation, ToolStatus,
+};
+use wincco_pair::{
+    DeliveredBranch, DualTrackState, PairAgentEvent, PairPeer, PairSessionState, PeerActivityKind,
+    PeerPresence, TimelineEventKind,
+};
+use winit::event::MouseButton;
+use winit::window::CursorIcon;
 
-use super::adapter::{AgentPreset, map_agent_event, steer_mode_for_interrupt};
+use super::adapter::{
+    AgentPreset, build_session_config, map_agent_event, steer_mode_for_interrupt,
+};
 use super::follow::FollowController;
+use super::panel::{PAIR_PANEL_DEFAULT_HEIGHT, PAIR_PANEL_MIN_HEIGHT, PairTaskStage};
+use super::roster::{AgentEmployee, load_roster_existing, save_employee};
+use super::{
+    EmployeeDraft, PairFieldId, PairHit, PairModal, PairSnapshot, PairState, PairTimelineFilter,
+    PairUiMessage, SettingsAgentView,
+};
+use crate::app::App;
 use crate::layout::pair::{PEER_FLAG_GAP, PeerCaretAnchor, layout_peer_flags};
+use crate::layout::{Layout, Modules, Setting, SettingsPage};
+
+fn layout_for_test(app: &mut App, w: f32, h: f32) {
+    app.layout = Layout::compute(w, h, 240.0, 0.0, (0.0, 0.0), 0, 48.0, 28.0, 0.0);
+    app.place_git_panel();
+    app.place_pair_panel();
+}
+
+fn make_snapshot(branch: &str, state: PairSessionState) -> PairSnapshot {
+    PairSnapshot {
+        dev_worktree: PathBuf::from("dev"),
+        base_oid: "abc1234".to_owned(),
+        target_branch: branch.to_owned(),
+        agent_a_name: "凌风".to_owned(),
+        agent_a_badge: 5,
+        agent_a_preset: AgentPreset::Codex,
+        agent_b_name: "织雾".to_owned(),
+        agent_b_badge: 4,
+        agent_b_preset: AgentPreset::Agy,
+        state,
+        dual_track: DualTrackState::default(),
+        presences: [
+            PeerPresence::idle(PairPeer::AgentA, "凌风"),
+            PeerPresence::idle(PairPeer::AgentB, "织雾"),
+        ],
+        timeline: Vec::new(),
+        preview: None,
+        conflicts: Vec::new(),
+    }
+}
+
+fn fast_tier() -> ServiceTierOption {
+    ServiceTierOption {
+        id: "priority".to_owned(),
+        name: "Fast".to_owned(),
+        description: Some("2x speed".to_owned()),
+    }
+}
+
+fn sample_codex_telemetry() -> HarnessTelemetry {
+    HarnessTelemetry {
+        kind: AgentKind::Codex,
+        installed: true,
+        signed_in: true,
+        version: Some("0.1.0".to_owned()),
+        plan_label: Some("ChatGPT Pro".to_owned()),
+        account_email: None,
+        credits_label: None,
+        quotas: vec![QuotaWindow {
+            label: "周配额".to_owned(),
+            remaining_percent: 99.0,
+            reset_in: Some("6d 2h 后重置".to_owned()),
+            reset_epoch_secs: None,
+        }],
+        models: vec![
+            DiscoveredModel {
+                id: "gpt-6.3-astra".to_owned(),
+                display_name: "GPT-6.3-Astra".to_owned(),
+                is_default: true,
+                default_effort: Some("medium".to_owned()),
+                supported_efforts: vec![
+                    "low".into(),
+                    "medium".into(),
+                    "high".into(),
+                    "xhigh".into(),
+                    "max".into(),
+                    "ultra".into(),
+                    "persistent".into(),
+                ],
+                service_tiers: vec![fast_tier()],
+                default_service_tier: None,
+            },
+            DiscoveredModel {
+                id: "gpt-5.4-mini".to_owned(),
+                display_name: "GPT-5.4 Mini".to_owned(),
+                is_default: false,
+                default_effort: Some("medium".to_owned()),
+                supported_efforts: vec!["low".into(), "medium".into(), "high".into()],
+                service_tiers: Vec::new(),
+                default_service_tier: None,
+            },
+        ],
+        error: None,
+    }
+}
+
+fn sample_agy_telemetry() -> HarnessTelemetry {
+    HarnessTelemetry {
+        kind: AgentKind::Agy,
+        installed: true,
+        signed_in: true,
+        version: Some("v1.5.4".to_owned()),
+        plan_label: Some("Google Antigravity".to_owned()),
+        account_email: None,
+        credits_label: None,
+        quotas: Vec::new(),
+        models: vec![
+            DiscoveredModel {
+                id: "gemini-4-neon".to_owned(),
+                display_name: "Gemini 4 Neon".to_owned(),
+                is_default: true,
+                default_effort: Some("high".to_owned()),
+                supported_efforts: vec![
+                    "low".into(),
+                    "medium".into(),
+                    "high".into(),
+                    "xhigh".into(),
+                ],
+                service_tiers: Vec::new(),
+                default_service_tier: None,
+            },
+            DiscoveredModel {
+                id: "gemini-4-carbon".to_owned(),
+                display_name: "Gemini 4 Carbon".to_owned(),
+                is_default: false,
+                default_effort: Some("medium".to_owned()),
+                supported_efforts: vec!["low".into(), "medium".into(), "high".into()],
+                service_tiers: Vec::new(),
+                default_service_tier: None,
+            },
+            DiscoveredModel {
+                id: "gemini-pro-orchestrator-neon".to_owned(),
+                display_name: "Orchestrator (Neon)".to_owned(),
+                is_default: false,
+                default_effort: None,
+                supported_efforts: Vec::new(),
+                service_tiers: Vec::new(),
+                default_service_tier: None,
+            },
+        ],
+        error: None,
+    }
+}
 
 #[test]
 fn adapter_maps_all_agent_events_and_steer_modes() {
@@ -151,10 +305,7 @@ fn follow_controller_navigates_and_detaches_on_manual_input() {
     pb.caret = Some((5, 1));
     pb.activity_kind = PeerActivityKind::Reading;
 
-    // 未开启跟随时不产出跳转目标。
     assert_eq!(follow.update_presence(&[pa.clone(), pb.clone()], t0), None);
-
-    // 开启跟随 Agent A：立刻产出第一次跳转；同一位置不重复触发。
     assert_eq!(follow.toggle(PairPeer::AgentA), Some(PairPeer::AgentA));
     assert_eq!(
         follow.update_presence(&[pa.clone(), pb.clone()], t0),
@@ -162,21 +313,18 @@ fn follow_controller_navigates_and_detaches_on_manual_input() {
     );
     assert_eq!(follow.update_presence(&[pa.clone(), pb.clone()], t0), None);
 
-    // Agent A 跳转到新行时自动产出新目标。
     pa.caret = Some((42, 10));
     assert_eq!(
         follow.update_presence(&[pa.clone(), pb.clone()], t0 + Duration::from_secs(1)),
         Some((PathBuf::from("src/lib.rs"), 42))
     );
 
-    // 切换到跟随 Agent B：立即跳转至 Agent B 的文件与行。
     assert_eq!(follow.toggle(PairPeer::AgentB), Some(PairPeer::AgentB));
     assert_eq!(
         follow.update_presence(&[pa.clone(), pb.clone()], t0 + Duration::from_secs(2)),
         Some((PathBuf::from("src/main.rs"), 5))
     );
 
-    // 用户手动滚动/点击/按键调用 detach 后，立即脱离跟随且不再自动跳转。
     assert!(follow.detach());
     assert_eq!(follow.following(), None);
     assert!(!follow.detach());
@@ -186,7 +334,6 @@ fn follow_controller_navigates_and_detaches_on_manual_input() {
         None
     );
 
-    // 空闲淡出：活跃时为 1.0，空闲超过宽限期后平滑降低但保持可见下限。
     pa.activity_kind = PeerActivityKind::Idle;
     let idle_start = t0 + Duration::from_secs(4);
     let _ = follow.update_presence(&[pa.clone(), pb.clone()], idle_start);
@@ -220,43 +367,29 @@ fn peer_flags_never_overlap_on_same_line() {
     let a = placed[0].rect;
     let b = placed[1].rect;
 
-    // 同一行两枚名牌不能水平重叠，且间距至少为 PEER_FLAG_GAP。
     assert!(b.x >= a.right() + PEER_FLAG_GAP - 0.01);
     assert!(a.x >= text_rect.x && b.right() <= text_rect.right());
 }
 
 #[test]
-fn pair_i18n_keys_resolve_in_both_locales() {
-    // 不修改进程级全局语言状态，避免与并行执行的 `winc-app` 测试竞争。
+fn pair_i18n_keys_resolve_and_have_zero_anthropomorphic_terms() {
     assert_eq!(winc_i18n::t!("pair-sidebar-tab"), "Agent 结对");
     assert_eq!(winc_i18n::t!("pair-module-name"), "Agent 结对");
     assert_eq!(winc_i18n::t!("pair-btn-create"), "创建结对");
-    assert_eq!(winc_i18n::t!("pair-tab-employees"), "Agent");
-    assert_eq!(winc_i18n::t!("pair-title-recruit"), "新建 Agent");
-    assert_eq!(winc_i18n::t!("pair-btn-recruit"), "创建");
     assert_eq!(winc_i18n::t!("pair-section-employees"), "结对 Agent");
-    assert_eq!(winc_i18n::t!("pair-dialog-select-employee"), "选择 Agent");
-    assert_eq!(winc_i18n::t!("pair-btn-manage-employees"), "管理");
+    assert_eq!(winc_i18n::t!("pair-title-recruit"), "新建 Agent");
+    assert_eq!(winc_i18n::t!("pair-btn-save"), "保存");
     assert_eq!(winc_i18n::t!("pair-emp-field-client"), "客户端");
-    assert_eq!(winc_i18n::t!("pair-section-prompt"), "提示词");
+    assert_eq!(winc_i18n::t!("pair-emp-field-speed"), "速度");
     assert_eq!(winc_i18n::t!("pair-btn-remove-employee"), "移除");
 
     let zh = include_str!("../../../../winc-i18n/locales/zh-CN/pair.ftl");
     let en = include_str!("../../../../winc-i18n/locales/en-US/pair.ftl");
     assert!(en.contains("pair-sidebar-tab = Agent Pair"));
     assert!(en.contains("pair-module-name = Agent Pair Programming"));
-    assert!(en.contains("pair-btn-create = Start Pairing"));
-    assert!(en.contains("pair-tab-employees = Agents"));
-    assert!(en.contains("pair-title-recruit = New Agent"));
-    assert!(en.contains("pair-btn-recruit = Create"));
-    assert!(en.contains("pair-section-employees = Pair Agents"));
-    assert!(en.contains("pair-dialog-select-employee = Select Agent"));
-    assert!(en.contains("pair-btn-manage-employees = Manage"));
-    assert!(en.contains("pair-emp-field-client = Client"));
-    assert!(en.contains("pair-section-prompt = Prompt"));
-    assert!(en.contains("pair-btn-remove-employee = Remove"));
+    assert!(en.contains("pair-btn-create = Start Pair"));
+    assert!(en.contains("pair-emp-field-speed = Speed"));
 
-    // 确保所有面向用户的中英文文案值中彻底不含「员工 / 招募 / Employee / Recruit」。
     for line in zh.lines().chain(en.lines()) {
         if let Some((_, val)) = line.split_once('=') {
             assert!(
@@ -271,78 +404,65 @@ fn pair_i18n_keys_resolve_in_both_locales() {
 }
 
 #[test]
-fn pair_state_employee_validation_names_colors_and_timeline_filter() {
-    use super::{
-        AgentEmployee, EmployeeDraft, PairMainPage, PairSnapshot, PairState, PairTimelineFilter,
-    };
-    use wincco_pair::{DualTrackState, PairSessionState, TimelineEventKind};
-
+fn pair_state_validation_names_colors_and_timeline_filter() {
     let mut state = PairState {
         roster: super::roster::default_employees(),
         roster_loaded: true,
-        main_page: PairMainPage::Employee,
-        employee_draft: EmployeeDraft::new_recruit(None, 2),
+        employee_draft: EmployeeDraft::new_agent(2),
         ..PairState::default()
     };
 
-    // 1. 员工名称校验（空名 / 超长 / 重名 / 合法）
     assert!(state.validate_employee_draft().is_some());
     state.employee_draft.name.set_text("凌风");
     assert!(state.validate_employee_draft().is_some());
     state.employee_draft.name.set_text("林澈");
     assert!(state.validate_employee_draft().is_none());
 
-    // 2. 活跃快照中的真实员工姓名与自定义徽章颜色索引映射
-    state.snapshot = Some(PairSnapshot {
-        dev_worktree: PathBuf::from("dev"),
-        base_oid: "abc1234".to_owned(),
-        target_branch: "feat/search".to_owned(),
-        agent_a_name: "林澈".to_owned(),
-        agent_a_role: String::new(),
-        agent_a_badge: 4,
-        agent_a_preset: AgentPreset::Codex,
-        agent_a_model: Some("gpt-5.4".to_owned()),
-        agent_b_name: "知夏".to_owned(),
-        agent_b_role: String::new(),
-        agent_b_badge: 7,
-        agent_b_preset: AgentPreset::Agy,
-        agent_b_model: Some("gemini-3-pro".to_owned()),
-        state: PairSessionState::Active,
-        dual_track: DualTrackState::default(),
-        presences: [
-            PeerPresence::idle(PairPeer::AgentA, "林澈"),
-            PeerPresence::idle(PairPeer::AgentB, "知夏"),
-        ],
-        timeline: Vec::new(),
-        preview: None,
-    });
+    let mut snap = make_snapshot("feat/search", PairSessionState::Active);
+    snap.agent_a_name = "林澈".to_owned();
+    snap.agent_a_badge = 4;
+    snap.agent_b_name = "知夏".to_owned();
+    snap.agent_b_badge = 7;
+    state.tabs.push(super::panel::PairTaskTab::new_draft(
+        1,
+        1,
+        ("a".into(), AgentPreset::Codex),
+        ("b".into(), AgentPreset::Agy),
+    ));
+    state.active_tab_id = 1;
+    state.tabs[0].snapshot = Some(snap);
+
     assert_eq!(state.peer_display_name(PairPeer::AgentA), "林澈");
     assert_eq!(state.peer_display_name(PairPeer::AgentB), "知夏");
     assert_eq!(state.peer_badge_index(PairPeer::AgentA), 4);
     assert_eq!(state.peer_badge_index(PairPeer::AgentB), 7);
 
-    // 3. 双轨时间线筛选
     let proposal = TimelineEventKind::ThoughtUpdate {
         intent: Some(wincco_pair::PeerIntentKind::Proposal),
     };
-    state.timeline_filter = PairTimelineFilter::Thought;
-    assert!(state.matches_timeline_filter(&proposal));
-    assert!(
-        !state.matches_timeline_filter(&TimelineEventKind::CodeEdit {
-            rel_path: PathBuf::from("src/a.rs"),
-        })
-    );
-    state.timeline_filter = PairTimelineFilter::Edit;
-    assert!(state.matches_timeline_filter(&TimelineEventKind::CodeEdit {
+    let edit = TimelineEventKind::CodeEdit {
         rel_path: PathBuf::from("src/a.rs"),
-    }));
-    assert!(!state.matches_timeline_filter(&proposal));
+    };
+    assert!(PairState::matches_timeline_filter(
+        PairTimelineFilter::Thought,
+        &proposal
+    ));
+    assert!(!PairState::matches_timeline_filter(
+        PairTimelineFilter::Thought,
+        &edit
+    ));
+    assert!(PairState::matches_timeline_filter(
+        PairTimelineFilter::Edit,
+        &edit
+    ));
+    assert!(!PairState::matches_timeline_filter(
+        PairTimelineFilter::Edit,
+        &proposal
+    ));
 
-    // 4. 客户端标签对齐 Winc 原生词风
     assert_eq!(AgentPreset::Codex.client_label(), "Codex");
     assert_eq!(AgentPreset::Agy.client_label(), "Antigravity");
 
-    // 5. 徽章缩写：中文取首字，拉丁取前 2 字母大写
     let cn = AgentEmployee {
         id: "linche".to_owned(),
         name: "林澈".to_owned(),
@@ -351,6 +471,7 @@ fn pair_state_employee_validation_names_colors_and_timeline_filter() {
         harness: AgentPreset::Codex,
         model: None,
         effort: None,
+        service_tier: None,
         soul_markdown: String::new(),
     };
     let en_emp = AgentEmployee {
@@ -362,11 +483,419 @@ fn pair_state_employee_validation_names_colors_and_timeline_filter() {
 }
 
 #[test]
-fn settings_modules_includes_pair_module_with_config_key() {
-    use crate::layout::{Setting, SettingsPage};
-
+fn settings_page_pair_visibility_and_module_key() {
     assert_eq!(Setting::PairModule.page(), SettingsPage::Modules);
     assert_eq!(Setting::PairModule.key(), Some("pair.enabled"));
+    assert_eq!(Setting::PairSettings.page(), SettingsPage::Pair);
+
+    let all_on: Vec<_> = SettingsPage::listed(Modules {
+        git: true,
+        terminal: true,
+        remote: true,
+        lsp: true,
+        pair: true,
+    })
+    .collect();
+    let ai_idx = all_on.iter().position(|p| *p == SettingsPage::Ai).unwrap();
+    let pair_idx = all_on
+        .iter()
+        .position(|p| *p == SettingsPage::Pair)
+        .unwrap();
+    let mod_idx = all_on
+        .iter()
+        .position(|p| *p == SettingsPage::Modules)
+        .unwrap();
+    assert!(ai_idx < pair_idx && pair_idx < mod_idx);
+
+    let pair_off: Vec<_> = SettingsPage::listed(Modules {
+        git: true,
+        terminal: true,
+        remote: true,
+        lsp: true,
+        pair: false,
+    })
+    .collect();
+    assert!(!pair_off.contains(&SettingsPage::Pair));
+}
+
+#[test]
+fn multi_tab_lifecycle_close_vs_hide_and_status_bar_reopen() {
+    let mut app = App::for_test(
+        winc_editor::Editor::default(),
+        winc_config::Config::default(),
+    );
+    app.layout.window = Rect::new(0.0, 0.0, 1280.0, 800.0);
+
+    // 1. 首次点击状态栏按钮打开面板并自动创建第 1 张「新建结对」草稿标签。
+    app.click_pair_panel_button();
+    assert!(app.pair.panel_open);
+    assert_eq!(app.pair.tabs.len(), 1);
+    let tab1 = app.pair.tabs[0].id;
+    assert_eq!(app.pair.active_tab_id, tab1);
+    assert_eq!(app.pair.tabs[0].stage(), PairTaskStage::Create);
+
+    // 2. 点击 `+` 新增第二张草稿标签，切换标签各自保留独立内容。
+    let tab2 = app.pair_new_tab();
+    assert_eq!(app.pair.tabs.len(), 2);
+    assert_eq!(app.pair.active_tab_id, tab2);
+    app.pair.tab_by_id_mut(tab1).unwrap().snapshot =
+        Some(make_snapshot("feat/auth", PairSessionState::Active));
+    app.pair
+        .tab_by_id_mut(tab2)
+        .unwrap()
+        .form
+        .requirement
+        .set_text("修复搜索高亮");
+
+    app.pair_select_tab(tab1);
+    assert_eq!(app.pair.active_tab_id, tab1);
+    assert_eq!(app.pair.active_tab().unwrap().tab_title(), "feat/auth");
+    assert!(app.pair.has_active_session());
+
+    // 3. 面板 `⤓` 隐藏：完整保留全部标签与活跃会话，不中止后台运行。
+    app.hide_pair_panel();
+    assert!(!app.pair.panel_open);
+    assert_eq!(app.pair.tabs.len(), 2);
+    assert!(app.pair.has_active_session());
+
+    // 再次点击状态栏按钮：恢复面板且仍停留在先前标签与草稿。
+    app.click_pair_panel_button();
+    assert!(app.pair.panel_open);
+    assert_eq!(app.pair.tabs.len(), 2);
+    assert_eq!(
+        app.pair.tab_by_id(tab2).unwrap().form.requirement.text(),
+        "修复搜索高亮"
+    );
+
+    // 4. 标签 `×` 关闭草稿标签：直接关闭，不影响运行中的 tab1。
+    app.pair_request_close_tab(tab2);
+    assert_eq!(app.pair.modal, None);
+    assert_eq!(app.pair.tabs.len(), 1);
+    assert_eq!(app.pair.active_tab_id, tab1);
+
+    // 5. 标签 `×` 关闭运行中标签：弹出 `ConfirmCloseTab` 确认框，未确认前保留会话。
+    app.pair_request_close_tab(tab1);
+    assert_eq!(
+        app.pair.modal,
+        Some(PairModal::ConfirmCloseTab {
+            task_id: tab1,
+            branch: "feat/auth".to_owned(),
+        })
+    );
+    assert_eq!(app.pair.tabs.len(), 1);
+
+    // 确认关闭最后一张标签：移除标签并收起面板。
+    app.pair_confirm_close_tab(tab1);
+    assert_eq!(app.pair.modal, None);
+    assert!(app.pair.tabs.is_empty());
+    assert!(!app.pair.panel_open);
+
+    // 关闭完最后一张标签后再次点击状态栏按钮：自动新建一份空白草稿并打开面板。
+    app.click_pair_panel_button();
+    assert!(app.pair.panel_open);
+    assert_eq!(app.pair.tabs.len(), 1);
+    assert_eq!(app.pair.tabs[0].stage(), PairTaskStage::Create);
+
+    // 已交付标签点击 `×` 也应直接关闭，不弹确认框。
+    let tab3 = app.pair.tabs[0].id;
+    app.pair.tab_by_id_mut(tab3).unwrap().delivered = Some(DeliveredBranch {
+        repo_root: PathBuf::from("repo"),
+        target_branch: "feat/done".to_owned(),
+        base_oid: "1111111".to_owned(),
+        commit_oid: "2222222".to_owned(),
+        commit_message: "feat: done".to_owned(),
+    });
+    app.pair_request_close_tab(tab3);
+    assert_eq!(app.pair.modal, None);
+    assert!(app.pair.tabs.is_empty());
+    assert!(!app.pair.panel_open);
+}
+
+#[test]
+fn pair_panel_placement_coexistence_drag_reset_and_exclusive_maximize() {
+    let mut app = App::for_test(
+        winc_editor::Editor::default(),
+        winc_config::Config::default(),
+    );
+    app.layout.window = Rect::new(0.0, 0.0, 1280.0, 820.0);
+    app.click_pair_panel_button();
+    // 跳过展开过渡动画直接测试稳态几何。
+    app.pair.panel_motion = None;
+    layout_for_test(&mut app, 1280.0, 820.0);
+
+    assert!((app.layout.pair_panel.h - PAIR_PANEL_DEFAULT_HEIGHT).abs() < 1.0);
+    assert!(app.layout.editor.h >= crate::app::terminal::EDITOR_MIN);
+    assert!(app.layout.pair_divider.h > 0.0);
+
+    // 拖动调高 & 双击复位。
+    app.drag_pair_panel(220.0);
+    layout_for_test(&mut app, 1280.0, 820.0);
+    assert!(app.pair.panel_height.unwrap() >= PAIR_PANEL_MIN_HEIGHT);
+    assert!(app.layout.editor.h >= crate::app::terminal::EDITOR_MIN);
+
+    app.reset_pair_panel_height();
+    assert_eq!(app.pair.panel_height, None);
+    layout_for_test(&mut app, 1280.0, 820.0);
+    assert!((app.layout.pair_panel.h - PAIR_PANEL_DEFAULT_HEIGHT).abs() < 1.0);
+
+    // 与 Git 面板共存：两者均可见且编辑区始终保留 >= 120px。
+    app.git.panel.open = true;
+    app.git.panel.docked = true;
+    app.git
+        .panel
+        .docs
+        .push(winc_editor::Document::empty(winc_editor::DocumentId(999)));
+    app.git.panel.motion = None;
+    layout_for_test(&mut app, 1280.0, 820.0);
+    assert!(app.layout.git_panel.h >= 120.0);
+    assert!(app.layout.pair_panel.h >= PAIR_PANEL_MIN_HEIGHT);
+    assert!(app.layout.editor.h >= crate::app::terminal::EDITOR_MIN);
+    assert!(app.layout.pair_panel.y >= app.layout.editor.bottom());
+    assert!(app.layout.git_panel.y >= app.layout.pair_panel.bottom());
+
+    // 单拥有者最大化互斥：`toggle_pair_panel_full` 与 `toggle_git_panel_full` 互斥。
+    app.toggle_pair_panel_full();
+    assert!(app.pair.panel_full);
+    assert!(!app.git.panel.full);
+
+    app.toggle_git_panel_full();
+    assert!(app.git.panel.full);
+    assert!(!app.pair.panel_full);
+}
+
+#[test]
+fn settings_z_order_beats_maximized_pair_panel_on_click_and_wheel() {
+    let mut app = App::for_test(
+        winc_editor::Editor::default(),
+        winc_config::Config::default(),
+    );
+    app.layout.window = Rect::new(0.0, 0.0, 1280.0, 800.0);
+    app.click_pair_panel_button();
+    app.pair.panel_motion = None;
+    app.toggle_pair_panel_full();
+    layout_for_test(&mut app, 1280.0, 800.0);
+
+    // 在底栏面板层记录一个覆盖窗口中心的热区，同时打开设置面板（设置卡位于窗口正中）。
+    let center_rect = Rect::new(400.0, 200.0, 200.0, 40.0);
+    app.pair.push_panel_hit(center_rect, PairHit::NewTab);
+    let initial_tabs = app.pair.tabs.len();
+
+    app.settings.open = true;
+    app.settings.selected = Setting::PairSettings;
+    layout_for_test(&mut app, 1280.0, 800.0);
+
+    // 1. 设置开启时，在设置卡内滚动滚轮不得被 PairPanel 截获（无设置下拉打开时返回 false，交由设置滚轮处理）。
+    assert!(!app.pair_handle_wheel(500.0, 220.0, -30.0));
+
+    // 2. 设置开启时点击设置卡覆盖区域：绝不能触发背后最大化 PairPanel 的 `NewTab`！
+    app.pointer.mouse = (500.0, 220.0);
+    app.on_mouse_down(MouseButton::Left);
+    assert_eq!(app.pair.tabs.len(), initial_tabs);
+
+    // 3. 设置页自有下拉菜单在设置层之上：点击设置下拉项时能正常命中并关闭下拉。
+    app.pair.settings_detail = Some(SettingsAgentView::New);
+    app.pair.modal = Some(PairModal::ClientPicker);
+    let opt_rect = Rect::new(460.0, 260.0, 180.0, 28.0);
+    app.pair
+        .push_dropdown_hit(opt_rect, PairHit::PickClient(AgentPreset::Agy));
+    assert!(app.pair_handle_settings_dropdown_click(500.0, 270.0, MouseButton::Left));
+    assert_eq!(app.pair.employee_draft.harness, AgentPreset::Agy);
+    assert_eq!(app.pair.modal, None);
+}
+
+#[test]
+fn codex_fast_service_tier_persists_clamps_formats_and_forwards() {
+    let mut app = App::for_test(
+        winc_editor::Editor::default(),
+        winc_config::Config::default(),
+    );
+    app.pair.codex_telemetry = Some(sample_codex_telemetry());
+    app.pair.agy_telemetry = Some(sample_agy_telemetry());
+    app.pair.settings_detail = Some(SettingsAgentView::New);
+    app.pair.employee_draft.harness = AgentPreset::Codex;
+    app.pair.employee_draft.model = Some("gpt-6.3-astra".to_owned());
+    app.pair.employee_draft.effort = Some("max".to_owned());
+
+    // 1. 支持 Fast 的 Codex 模型返回非空 service_tiers；点击速度下拉并选择 Fast (`priority`)。
+    assert_eq!(
+        app.pair
+            .service_tier_options_for(AgentPreset::Codex, Some("gpt-6.3-astra"))
+            .len(),
+        1
+    );
+    assert!(
+        app.pair
+            .service_tier_options_for(AgentPreset::Codex, Some("gpt-5.4-mini"))
+            .is_empty()
+    );
+    assert!(
+        app.pair
+            .service_tier_options_for(AgentPreset::Agy, Some("gemini-4-neon"))
+            .is_empty()
+    );
+
+    app.execute_pair_hit(PairHit::OpenServiceTierPicker, 0.0, 0.0);
+    assert_eq!(app.pair.modal, Some(PairModal::ServiceTierPicker));
+    app.execute_pair_hit(
+        PairHit::PickServiceTier(Some("priority".to_owned())),
+        0.0,
+        0.0,
+    );
+    assert_eq!(app.pair.modal, None);
+    assert_eq!(
+        app.pair.employee_draft.service_tier.as_deref(),
+        Some("priority")
+    );
+
+    // 2. 摘要文案正确拼接 `Codex · GPT-6.3-Astra · max · Fast`。
+    let emp = AgentEmployee {
+        id: "fast-codex".to_owned(),
+        name: "凌风".to_owned(),
+        role_title: String::new(),
+        badge_index: 5,
+        harness: AgentPreset::Codex,
+        model: Some("gpt-6.3-astra".to_owned()),
+        effort: Some("max".to_owned()),
+        service_tier: Some("priority".to_owned()),
+        soul_markdown: "# 凌风\n".to_owned(),
+    };
+    assert_eq!(
+        app.pair.agent_summary(&emp),
+        "Codex · GPT-6.3-Astra · max · Fast"
+    );
+
+    // 3. `build_session_config` 将 Codex 的 `service_tier` 透传给 `wincco_agent::SessionConfig`，而 Agy 始终为 `None`。
+    let codex_cfg = build_session_config(&emp, PathBuf::from("a"), None);
+    assert_eq!(codex_cfg.service_tier.as_deref(), Some("priority"));
+    let agy_emp = AgentEmployee {
+        harness: AgentPreset::Agy,
+        ..emp.clone()
+    };
+    let agy_cfg = build_session_config(&agy_emp, PathBuf::from("b"), None);
+    assert_eq!(agy_cfg.service_tier, None);
+
+    // 4. `profile.json` 持久化往返保留 `service_tier`。
+    let tmp = std::env::temp_dir().join(format!("winc-pair-fast-tier-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    save_employee(&tmp, &emp).unwrap();
+    let loaded = load_roster_existing(&tmp);
+    assert_eq!(loaded[0].service_tier.as_deref(), Some("priority"));
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // 5. 切到不支持 Fast 的 Codex 模型或切到 Antigravity 时，`service_tier` 自动清零。
+    app.execute_pair_hit(
+        PairHit::PickModel(Some("gpt-5.4-mini".to_owned())),
+        0.0,
+        0.0,
+    );
+    assert_eq!(app.pair.employee_draft.service_tier, None);
+
+    app.execute_pair_hit(
+        PairHit::PickModel(Some("gpt-6.3-astra".to_owned())),
+        0.0,
+        0.0,
+    );
+    app.execute_pair_hit(
+        PairHit::PickServiceTier(Some("priority".to_owned())),
+        0.0,
+        0.0,
+    );
+    assert_eq!(
+        app.pair.employee_draft.service_tier.as_deref(),
+        Some("priority")
+    );
+    app.execute_pair_hit(PairHit::PickClient(AgentPreset::Agy), 0.0, 0.0);
+    assert_eq!(app.pair.employee_draft.service_tier, None);
+    assert_eq!(
+        app.pair.employee_draft.model.as_deref(),
+        Some("gemini-4-neon")
+    );
+    assert_eq!(app.pair.employee_draft.effort.as_deref(), Some("high"));
+}
+
+#[test]
+fn telemetry_refresh_spins_at_60fps_and_snaps_back_on_completion_or_failure() {
+    let mut app = App::for_test(
+        winc_editor::Editor::default(),
+        winc_config::Config::default(),
+    );
+    assert!(!app.pair.is_telemetry_loading(Some(AgentPreset::Codex)));
+    assert_eq!(app.pair.refresh_turn(Some(AgentPreset::Codex)), None);
+    assert!(!app.pair_animating());
+
+    // 设置页未打开时，后台刷新不应触发 60fps 空转重绘；打开「设置 › Agent 结对」后立即进入旋转动画。
+    app.pair.codex_refresh_started = Some(Instant::now() - Duration::from_millis(200));
+    assert!(app.pair.is_telemetry_loading(Some(AgentPreset::Codex)));
+    assert!(app.pair.refresh_turn(Some(AgentPreset::Codex)).unwrap() > 0.0);
+    assert!(!app.pair_animating());
+
+    app.settings.open = true;
+    app.settings.selected = Setting::PairSettings;
+    assert!(app.pair_animating());
+
+    // 收到 TelemetryReady 回执：同帧清零加载态并停止动画。
+    app.pair_apply_ui_message(PairUiMessage::TelemetryReady {
+        codex: Some(Box::new(sample_codex_telemetry())),
+        agy: None,
+    });
+    assert!(!app.pair.is_telemetry_loading(Some(AgentPreset::Codex)));
+    assert_eq!(app.pair.refresh_turn(Some(AgentPreset::Codex)), None);
+    assert!(!app.pair_animating());
+
+    // 启动 Agy 刷新后模拟超时/失败回执：同样立刻归零，绝不卡死旋转。
+    app.pair.agy_refresh_started = Some(Instant::now() - Duration::from_millis(100));
+    assert!(app.pair.is_telemetry_loading(Some(AgentPreset::Agy)));
+    assert!(app.pair_animating());
+
+    app.pair_apply_ui_message(PairUiMessage::TelemetryRefreshFailed {
+        target: Some(AgentPreset::Agy),
+    });
+    assert!(!app.pair.is_telemetry_loading(Some(AgentPreset::Agy)));
+    assert_eq!(app.pair.refresh_turn(Some(AgentPreset::Agy)), None);
+    assert!(!app.pair_animating());
+}
+
+#[test]
+fn pair_cursor_icon_and_hover_redraw_work_on_panel_and_dropdowns() {
+    let mut app = App::for_test(
+        winc_editor::Editor::default(),
+        winc_config::Config::default(),
+    );
+    app.layout.window = Rect::new(0.0, 0.0, 1280.0, 800.0);
+    app.click_pair_panel_button();
+    app.pair.panel_motion = None;
+    layout_for_test(&mut app, 1280.0, 800.0);
+    app.pointer.cursor_inside = true;
+
+    let panel = app.layout.pair_panel;
+    let field_rect = Rect::new(panel.x + 20.0, panel.y + 60.0, 300.0, 80.0);
+    let btn_rect = Rect::new(panel.right() - 120.0, panel.bottom() - 36.0, 100.0, 28.0);
+    app.pair
+        .push_panel_hit(field_rect, PairHit::Field(PairFieldId::Requirement));
+    app.pair.push_panel_hit(btn_rect, PairHit::SubmitCreate);
+
+    assert_eq!(
+        app.pair_cursor_icon(field_rect.x + 10.0, field_rect.y + 10.0),
+        Some(CursorIcon::Text)
+    );
+    assert_eq!(
+        app.pair_cursor_icon(btn_rect.x + 10.0, btn_rect.y + 10.0),
+        Some(CursorIcon::Default)
+    );
+    assert_eq!(
+        app.pair_cursor_icon(panel.x + 500.0, panel.y + 100.0),
+        Some(CursorIcon::Default)
+    );
+
+    app.frame.dirty = false;
+    app.pair_on_mouse_move(
+        panel.x + 500.0,
+        panel.y + 100.0,
+        btn_rect.x + 10.0,
+        btn_rect.y + 10.0,
+    );
+    assert!(app.frame.dirty);
 }
 
 #[test]
@@ -393,195 +922,13 @@ fn config_pair_enabled_defaults_true_and_parses_toggle() {
 }
 
 #[test]
-fn pair_caption_controls_include_main_island_tabs_and_running_peer_pills() {
-    use super::{PairHit, PairMainPage, PairSnapshot};
-    use crate::app::App;
-    use wincco_pair::{DualTrackState, PairSessionState};
-
-    let mut app = App::for_test(
-        winc_editor::Editor::default(),
-        winc_config::Config::default(),
-    );
-    app.layout.window = Rect::new(0.0, 0.0, 1280.0, 800.0);
-    app.relayout();
-
-    // 1. 主编辑岛「发起结对」顶栏标签应列入 caption_controls，防止被 Win32 HTCAPTION 吞掉点击。
-    app.pair.main_page = PairMainPage::Create;
-    let tab_create = Rect::new(320.0, 13.0, 100.0, 26.0);
-    let tab_agents = Rect::new(424.0, 13.0, 92.0, 26.0);
-    app.pair
-        .push_hit(tab_create, PairHit::OpenMainPage(PairMainPage::Create));
-    app.pair
-        .push_hit(tab_agents, PairHit::OpenMainPage(PairMainPage::Employee));
-    let controls = app.caption_controls();
-    assert!(controls.contains(&tab_create));
-    assert!(controls.contains(&tab_agents));
-    // 顶栏右侧空白仍可用于双击最大化与拖拽窗口。
-    assert!(app.title_bar_double_click_zooms(900.0));
-
-    // 2. 运行态下顶栏伙伴跟随胶囊也必须列入 caption_controls。
-    app.pair.main_page = PairMainPage::Editor;
-    app.pair.snapshot = Some(PairSnapshot {
-        dev_worktree: PathBuf::from("dev"),
-        base_oid: "abc1234".to_owned(),
-        target_branch: "feat/test".to_owned(),
-        agent_a_name: "凌风".to_owned(),
-        agent_a_role: String::new(),
-        agent_a_badge: 5,
-        agent_a_preset: AgentPreset::Codex,
-        agent_a_model: None,
-        agent_b_name: "织雾".to_owned(),
-        agent_b_role: String::new(),
-        agent_b_badge: 4,
-        agent_b_preset: AgentPreset::Agy,
-        agent_b_model: None,
-        state: PairSessionState::Active,
-        dual_track: DualTrackState::default(),
-        presences: [
-            PeerPresence::idle(PairPeer::AgentA, "凌风"),
-            PeerPresence::idle(PairPeer::AgentB, "织雾"),
-        ],
-        timeline: Vec::new(),
-        preview: None,
-    });
-    let pill_a = Rect::new(980.0, 14.0, 72.0, 22.0);
-    let pill_b = Rect::new(1058.0, 14.0, 72.0, 22.0);
-    app.pair.top_bar_pills = vec![(pill_a, PairPeer::AgentA), (pill_b, PairPeer::AgentB)];
-    let live_controls = app.caption_controls();
-    assert!(live_controls.contains(&pill_a));
-    assert!(live_controls.contains(&pill_b));
-}
-
-#[test]
-fn pair_cursor_icon_and_hover_redraw_work_on_main_island_and_modals() {
-    use super::{PairFieldId, PairHit, PairMainPage, PairModal};
-    use crate::app::App;
-    use winit::window::CursorIcon;
-
-    let mut app = App::for_test(
-        winc_editor::Editor::default(),
-        winc_config::Config::default(),
-    );
-    app.layout.window = Rect::new(0.0, 0.0, 1280.0, 800.0);
-    app.layout.top_bar = Rect::new(303.0, 6.0, 971.0, 40.0);
-    app.layout.editor = Rect::new(303.0, 46.0, 971.0, 728.0);
-    app.pair.main_page = PairMainPage::Create;
-    app.pointer.cursor_inside = true;
-
-    let field_rect = Rect::new(360.0, 120.0, 400.0, 110.0);
-    let btn_rect = Rect::new(660.0, 520.0, 100.0, 30.0);
-    app.pair
-        .push_hit(field_rect, PairHit::Field(PairFieldId::Requirement));
-    app.pair.push_hit(btn_rect, PairHit::SubmitCreate);
-
-    // 输入框显示 Text，按钮与主岛空白区域显示 Default（绝不能错误显示 I-beam）。
-    assert_eq!(app.pair_cursor_icon(400.0, 150.0), Some(CursorIcon::Text));
-    assert_eq!(
-        app.pair_cursor_icon(700.0, 535.0),
-        Some(CursorIcon::Default)
-    );
-    assert_eq!(
-        app.pair_cursor_icon(500.0, 350.0),
-        Some(CursorIcon::Default)
-    );
-
-    // 鼠标移入按钮时立即触发重绘，移出按钮时也立即触发重绘。
-    app.frame.dirty = false;
-    app.pair_on_mouse_move(500.0, 350.0, 700.0, 535.0);
-    assert!(app.frame.dirty);
-
-    app.frame.dirty = false;
-    app.pair_on_mouse_move(700.0, 535.0, 500.0, 350.0);
-    assert!(app.frame.dirty);
-
-    // 模态框打开时非输入框区域返回 Default。
-    app.pair.modal = Some(PairModal::ModelPicker);
-    assert_eq!(
-        app.pair_cursor_icon(500.0, 350.0),
-        Some(CursorIcon::Default)
-    );
-}
-
-#[test]
-fn pair_cancel_employee_restores_draft_and_closes_agent_page() {
-    use super::{EmployeeDraft, PairHit, PairMainPage, PairSnapshot};
-    use crate::app::App;
-    use wincco_pair::{DualTrackState, PairSessionState};
-
-    let mut app = App::for_test(
-        winc_editor::Editor::default(),
-        winc_config::Config::default(),
-    );
-    app.pair.roster = super::roster::default_employees();
-    app.pair.roster_loaded = true;
-    let first = app.pair.roster[0].clone();
-    app.pair.employee_draft = EmployeeDraft::from_employee(&first);
-    app.pair.employee_draft.name.set_text("临时改名");
-    app.pair.main_page = PairMainPage::Employee;
-
-    // 空闲态点击取消：恢复原名称并关闭 Agent 配置页回到「发起结对」。
-    app.execute_pair_hit(PairHit::CancelEmployee, 0.0, 0.0);
-    assert_eq!(app.pair.main_page, PairMainPage::Create);
-    assert_eq!(app.pair.employee_draft.name.text(), first.name);
-
-    // 存在活跃结对会话时点击取消：关闭 Agent 配置页返回实时代码编辑器。
-    app.pair.snapshot = Some(PairSnapshot {
-        dev_worktree: PathBuf::from("dev"),
-        base_oid: "abc1234".to_owned(),
-        target_branch: "feat/test".to_owned(),
-        agent_a_name: "凌风".to_owned(),
-        agent_a_role: String::new(),
-        agent_a_badge: 5,
-        agent_a_preset: AgentPreset::Codex,
-        agent_a_model: None,
-        agent_b_name: "织雾".to_owned(),
-        agent_b_role: String::new(),
-        agent_b_badge: 4,
-        agent_b_preset: AgentPreset::Agy,
-        agent_b_model: None,
-        state: PairSessionState::Active,
-        dual_track: DualTrackState::default(),
-        presences: [
-            PeerPresence::idle(PairPeer::AgentA, "凌风"),
-            PeerPresence::idle(PairPeer::AgentB, "织雾"),
-        ],
-        timeline: Vec::new(),
-        preview: None,
-    });
-    app.pair.main_page = PairMainPage::Employee;
-    app.execute_pair_hit(PairHit::CancelEmployee, 0.0, 0.0);
-    assert_eq!(app.pair.main_page, PairMainPage::Editor);
-}
-
-#[test]
 fn short_quota_summary_falls_back_to_weekly_window_without_duplication() {
-    use super::PairState;
-    use wincco_agent::{AgentKind, HarnessTelemetry, QuotaWindow};
-
     let mut state = PairState::default();
     let codex_emp = super::roster::default_employees()
         .into_iter()
         .find(|e| e.harness == AgentPreset::Codex)
         .unwrap();
-
-    // 仅含周窗口（无 5h 窗口）的 Codex 订阅：侧栏应回退显示「周余 99%」，且标记为回退防止双份重复。
-    state.codex_telemetry = Some(HarnessTelemetry {
-        kind: AgentKind::Codex,
-        installed: true,
-        signed_in: true,
-        version: Some("0.1.0".to_owned()),
-        plan_label: Some("ChatGPT Pro".to_owned()),
-        account_email: None,
-        credits_label: None,
-        quotas: vec![QuotaWindow {
-            label: "周配额".to_owned(),
-            remaining_percent: 99.0,
-            reset_in: Some("6d 2h 后重置".to_owned()),
-            reset_epoch_secs: None,
-        }],
-        models: Vec::new(),
-        error: None,
-    });
+    state.codex_telemetry = Some(sample_codex_telemetry());
 
     let (text, warn, is_weekly_fallback) = state.short_quota_summary_with_kind(&codex_emp);
     assert_eq!(text, "周余 99%");
@@ -590,155 +937,11 @@ fn short_quota_summary_falls_back_to_weekly_window_without_duplication() {
 }
 
 #[test]
-fn client_model_effort_pickers_open_dropdowns_and_align_native_efforts() {
-    use super::{PairHit, PairMainPage, PairModal, PairState};
-    use crate::app::App;
-    use wincco_agent::{AgentKind, DiscoveredModel, HarnessTelemetry};
-
-    let mut app = App::for_test(
-        winc_editor::Editor::default(),
-        winc_config::Config::default(),
-    );
-    app.pair.main_page = PairMainPage::Employee;
-    app.pair.employee_draft.harness = AgentPreset::Codex;
-    app.pair.employee_draft.model = Some("gpt-6.3-astra".to_owned());
-    app.pair.employee_draft.effort = Some("ultra".to_owned());
-
-    app.pair.codex_telemetry = Some(HarnessTelemetry {
-        kind: AgentKind::Codex,
-        installed: true,
-        signed_in: true,
-        version: Some("0.1.0".to_owned()),
-        plan_label: Some("ChatGPT Pro".to_owned()),
-        account_email: None,
-        credits_label: None,
-        quotas: Vec::new(),
-        models: vec![DiscoveredModel {
-            id: "gpt-6.3-astra".to_owned(),
-            display_name: "GPT-6.3-Astra".to_owned(),
-            default_effort: Some("medium".to_owned()),
-            supported_efforts: vec![
-                "low".into(),
-                "medium".into(),
-                "high".into(),
-                "xhigh".into(),
-                "max".into(),
-                "ultra".into(),
-                "persistent".into(),
-            ],
-        }],
-        error: None,
-    });
-    app.pair.agy_telemetry = Some(HarnessTelemetry {
-        kind: AgentKind::Agy,
-        installed: true,
-        signed_in: true,
-        version: Some("v1.5.4".to_owned()),
-        plan_label: Some("Google Antigravity".to_owned()),
-        account_email: None,
-        credits_label: None,
-        quotas: Vec::new(),
-        models: vec![
-            DiscoveredModel {
-                id: "gemini-4-neon".to_owned(),
-                display_name: "Gemini 4 Neon".to_owned(),
-                default_effort: Some("high".to_owned()),
-                supported_efforts: vec![
-                    "low".into(),
-                    "medium".into(),
-                    "high".into(),
-                    "xhigh".into(),
-                ],
-            },
-            DiscoveredModel {
-                id: "gemini-4-carbon".to_owned(),
-                display_name: "Gemini 4 Carbon".to_owned(),
-                default_effort: Some("medium".to_owned()),
-                supported_efforts: vec!["low".into(), "medium".into(), "high".into()],
-            },
-            DiscoveredModel {
-                id: "gemini-pro-orchestrator-neon".to_owned(),
-                display_name: "Orchestrator (Neon)".to_owned(),
-                default_effort: None,
-                supported_efforts: Vec::new(),
-            },
-        ],
-        error: None,
-    });
-
-    // 1. 点击「客户端」「模型」「推理强度」三行均打开下拉菜单，绝不直接盲切草稿值。
-    app.execute_pair_hit(PairHit::OpenClientPicker, 0.0, 0.0);
-    assert_eq!(app.pair.modal, Some(PairModal::ClientPicker));
-    assert_eq!(app.pair.employee_draft.harness, AgentPreset::Codex);
-
-    app.execute_pair_hit(PairHit::OpenModelPicker, 0.0, 0.0);
-    assert_eq!(app.pair.modal, Some(PairModal::ModelPicker));
-    assert_eq!(
-        app.pair.employee_draft.model.as_deref(),
-        Some("gpt-6.3-astra")
-    );
-
-    app.execute_pair_hit(PairHit::OpenEffortPicker, 0.0, 0.0);
-    assert_eq!(app.pair.modal, Some(PairModal::EffortPicker));
-    assert_eq!(app.pair.employee_draft.effort.as_deref(), Some("ultra"));
-
-    // 2. 推理强度标签严格保持客户端原生英文原词，绝不翻译为中文。
-    assert_eq!(PairState::effort_label(Some("low")), "low");
-    assert_eq!(PairState::effort_label(Some("medium")), "medium");
-    assert_eq!(PairState::effort_label(Some("high")), "high");
-    assert_eq!(PairState::effort_label(Some("xhigh")), "xhigh");
-    assert_eq!(PairState::effort_label(Some("ultra")), "ultra");
-    assert_eq!(PairState::effort_label(Some("persistent")), "persistent");
-    assert_eq!(PairState::effort_label(None), "default");
-
-    // 3. 切换客户端为 Antigravity：自动切到默认基础模型（Gemini 4 Neon）并对齐其默认强度（high）。
-    app.execute_pair_hit(PairHit::PickClient(AgentPreset::Agy), 0.0, 0.0);
-    assert_eq!(app.pair.modal, None);
-    assert_eq!(app.pair.employee_draft.harness, AgentPreset::Agy);
-    assert_eq!(
-        app.pair.employee_draft.model.as_deref(),
-        Some("gemini-4-neon")
-    );
-    assert_eq!(app.pair.employee_draft.effort.as_deref(), Some("high"));
-
-    // 选中 xhigh 后切换到不支持 xhigh 的 Gemini 4 Carbon：自动回落到 Carbon 的默认强度 medium。
-    app.execute_pair_hit(PairHit::PickEffort(Some("xhigh".to_owned())), 0.0, 0.0);
-    assert_eq!(app.pair.employee_draft.effort.as_deref(), Some("xhigh"));
-    app.execute_pair_hit(
-        PairHit::PickModel(Some("gemini-4-carbon".to_owned())),
-        0.0,
-        0.0,
-    );
-    assert_eq!(
-        app.pair.employee_draft.model.as_deref(),
-        Some("gemini-4-carbon")
-    );
-    assert_eq!(app.pair.employee_draft.effort.as_deref(), Some("medium"));
-
-    // 切换到无独立思考强度变体的 Orchestrator (Neon)：effort 自动归为 None（仅显示 default）。
-    app.execute_pair_hit(
-        PairHit::PickModel(Some("gemini-pro-orchestrator-neon".to_owned())),
-        0.0,
-        0.0,
-    );
-    assert_eq!(app.pair.employee_draft.effort, None);
-    assert_eq!(
-        app.pair
-            .effort_options_for(AgentPreset::Agy, Some("gemini-pro-orchestrator-neon")),
-        vec![None]
-    );
-}
-
-#[test]
 fn legacy_agy_variant_profile_normalizes_to_base_model_and_effort() {
-    use super::EmployeeDraft;
-    use super::roster::{AgentEmployee, load_roster_existing, save_employee};
-
     let tmp = std::env::temp_dir().join(format!("winc-pair-legacy-agy-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
 
-    // 模拟旧版持久化档案：Agy 模型字段带有 `-medium` 后缀且 `effort` 为空。
     let legacy = AgentEmployee {
         id: "legacy-agy".to_owned(),
         name: "织雾".to_owned(),
@@ -747,6 +950,7 @@ fn legacy_agy_variant_profile_normalizes_to_base_model_and_effort() {
         harness: AgentPreset::Agy,
         model: Some("gemini-4-carbon-medium".to_owned()),
         effort: None,
+        service_tier: None,
         soul_markdown: "# 织雾\n".to_owned(),
     };
     save_employee(&tmp, &legacy).unwrap();
@@ -756,7 +960,6 @@ fn legacy_agy_variant_profile_normalizes_to_base_model_and_effort() {
     assert_eq!(loaded[0].model.as_deref(), Some("gemini-4-carbon"));
     assert_eq!(loaded[0].effort.as_deref(), Some("medium"));
 
-    // 打开编辑草稿时同样自动归一化。
     let draft = EmployeeDraft::from_employee(&legacy);
     assert_eq!(draft.model.as_deref(), Some("gemini-4-carbon"));
     assert_eq!(draft.effort.as_deref(), Some("medium"));

@@ -1,12 +1,11 @@
-//! 结对编程 CPUI 绘制模块：主编辑岛页面、左侧栏视图、Zed 风格编辑器远端协同叠加层、顶栏伙伴胶囊及弹窗。
+//! Agent 结对 CPUI 绘制模块：底部多标签面板、锚定下拉与弹窗、Zed 风格编辑器远端协同叠加层与顶栏伙伴胶囊。
 //!
 //! 全部视觉元素严格复用 Winc 的 [`Palette`] 语义色、`badges` 主题自适应色板、[`ViewFonts`]、
-//! [`RADIUS_ISLAND`] / [`RADIUS_CARD`] / [`RADIUS_ROW`] 与 `cpui-icons`。
+//! [`RADIUS_ISLAND`] / [`RADIUS_POPUP`] / [`RADIUS_ROW`] 与 `cpui-icons`。
 
 pub(in crate::view) mod editor_overlay;
-pub(in crate::view) mod main_island;
 pub(in crate::view) mod modal;
-pub(in crate::view) mod sidebar;
+pub(in crate::view) mod panel;
 pub(crate) mod top_bar;
 
 use cpui_render::{Color, Font, Frame, Rect, Stroke};
@@ -15,10 +14,27 @@ use wincco_pair::PairPeer;
 use super::*;
 use crate::app::pair::{PairFieldId, PairHit};
 
-/// Winc 设置组与主岛卡片圆角半径（与 `winc-agent-pair-clean.html` `--group-radius: 12px` 一致）。
+/// 设置组卡片圆角半径（12px，与 Winc 原生设置一致）。
 pub(in crate::view) const RADIUS_GROUP: f32 = 12.0;
 
-/// 返回指定伙伴在当前主题 [`Palette`] 下的 `(胶囊底色/强调色, 胶囊文字色)`（优先采用员工自定义徽章色）。
+/// 命中区域归属层，确保「设置」「浮层/下拉」与「底部面板」的热区严格分层、绝不串扰。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::view) enum HitLayer {
+    Panel,
+    Settings,
+    Dropdown,
+}
+
+/// 将命中区域写入对应的图层集合。
+pub(in crate::view) fn record_hit(app: &mut App, layer: HitLayer, rect: Rect, hit: PairHit) {
+    match layer {
+        HitLayer::Panel => app.pair.push_panel_hit(rect, hit),
+        HitLayer::Settings => app.pair.push_settings_hit(rect, hit),
+        HitLayer::Dropdown => app.pair.push_dropdown_hit(rect, hit),
+    }
+}
+
+/// 返回指定伙伴在当前主题 [`Palette`] 下的 `(胶囊底色/强调色, 胶囊文字色)`。
 #[must_use]
 pub(in crate::view) fn peer_colors(app: &App, peer: PairPeer) -> (Color, Color) {
     let p = &*app.palette;
@@ -42,7 +58,7 @@ pub(in crate::view) fn draw_employee_badge(
     clip: Rect,
 ) {
     let (bg, fg) = badge_colors(&app.palette, badge_index);
-    let radius = (rect.h * 0.25).clamp(6.0, 7.0);
+    let radius = (rect.h * 0.25).clamp(5.0, 7.0);
     frame.rect_clipped(rect, radius, bg, clip);
     let size = (rect.h * 0.52).round().clamp(10.0, 14.0);
     let font = Font::ui(size);
@@ -71,8 +87,7 @@ pub(in crate::view) fn draw_inset_separator(
     frame.rect_clipped(line, 0.0, p.separator, clip);
 }
 
-/// 绘制「Agent 结对」16px 线性图标（双 Agent 协同轮廓，笔宽与 `icons::git`/`terminal`/`server` 一致），
-/// 同时用于侧栏顶部视图切换器与「首次设置」模块行。
+/// 绘制「Agent 结对」16px 线性图标（双 Agent 协同轮廓，用于状态栏开关、设置分类栏与首次引导）。
 pub(in crate::view) fn draw_pair_tab_icon(
     frame: &mut Frame<'_>,
     center: (f32, f32),
@@ -84,14 +99,11 @@ pub(in crate::view) fn draw_pair_tab_icon(
     let s = scale;
     let stroke = 1.25 * s;
     let shapes = [
-        // 两位协同 Agent 的圆形轮廓
         Stroke::Circle(cx - 2.9 * s, cy - 2.4 * s, 2.0 * s),
         Stroke::Circle(cx + 2.9 * s, cy - 2.4 * s, 2.0 * s),
-        // 左侧 Agent 肩线
         Stroke::Line(cx - 5.6 * s, cy + 4.4 * s, cx - 4.6 * s, cy + 1.4 * s),
         Stroke::Line(cx - 4.6 * s, cy + 1.4 * s, cx - 1.2 * s, cy + 1.4 * s),
         Stroke::Line(cx - 1.2 * s, cy + 1.4 * s, cx - 0.3 * s, cy + 4.4 * s),
-        // 右侧 Agent 肩线
         Stroke::Line(cx + 0.3 * s, cy + 4.4 * s, cx + 1.2 * s, cy + 1.4 * s),
         Stroke::Line(cx + 1.2 * s, cy + 1.4 * s, cx + 4.6 * s, cy + 1.4 * s),
         Stroke::Line(cx + 4.6 * s, cy + 1.4 * s, cx + 5.6 * s, cy + 4.4 * s),
@@ -109,6 +121,7 @@ pub(in crate::view) fn draw_pair_button(
     primary: bool,
     disabled: bool,
     clip: Rect,
+    layer: HitLayer,
     hit: PairHit,
 ) {
     let (x, y) = app.pair_mouse_position();
@@ -143,11 +156,11 @@ pub(in crate::view) fn draw_pair_button(
     ui_text_small(frame, app, tx, rect, &shown, fg, rect.intersect(clip));
 
     if !disabled {
-        app.pair.push_hit(rect.intersect(clip), hit);
+        record_hit(app, layer, rect.intersect(clip), hit);
     }
 }
 
-/// 绘制无边框轻量文字按钮（悬停铺 `hover`，用于 `取消`、`移除`、`添加文件`、`管理员工 ›` 等）。
+/// 绘制无边框轻量文字按钮（悬停铺 `hover`）。
 #[allow(clippy::too_many_arguments)]
 pub(in crate::view) fn draw_ghost_button(
     app: &mut App,
@@ -156,6 +169,7 @@ pub(in crate::view) fn draw_ghost_button(
     text: &str,
     fg_normal: Color,
     clip: Rect,
+    layer: HitLayer,
     hit: PairHit,
 ) {
     let (mx, my) = app.pair_mouse_position();
@@ -170,10 +184,10 @@ pub(in crate::view) fn draw_ghost_button(
     let tw = frame.measure(font, &shown);
     let tx = rect.x + ((rect.w - tw) / 2.0).max(5.0);
     ui_text_small(frame, app, tx, rect, &shown, fg, rect.intersect(clip));
-    app.pair.push_hit(rect.intersect(clip), hit);
+    record_hit(app, layer, rect.intersect(clip), hit);
 }
 
-/// 绘制带 Winc 原生焦点圈与单行/多行 [`TextField`] 编辑能力的输入框，并记录点击命中。
+/// 绘制带 Winc 原生焦点圈与单行/多行 [`TextField`] 编辑能力的输入框，返回 IME 光标矩形并记录点击命中。
 #[allow(clippy::too_many_arguments)]
 pub(in crate::view) fn draw_pair_input(
     app: &mut App,
@@ -184,25 +198,29 @@ pub(in crate::view) fn draw_pair_input(
     placeholder: &str,
     error: bool,
     clip: Rect,
-) {
+    layer: HitLayer,
+) -> Option<Rect> {
     let focused = app.focus == crate::app::Focus::Pair && app.pair.active_field == field_id;
     field_box(app, frame, rect, base, focused, error);
 
-    let inner = rect.inset(8.0, 2.0).intersect(clip);
-    let mut field = std::mem::take(app.pair.field_mut(field_id));
+    let slot = app.pair.field_mut(field_id)?;
+    let mut field = std::mem::take(slot);
     let caret = if field.is_multiline() {
         let area = rect.inset(8.0, 6.0).intersect(clip);
         let wrap = wrap_area_field(app, frame, area.w.max(16.0), &mut field, focused);
         draw_area_field(app, frame, area, &mut field, wrap, placeholder, focused)
     } else {
+        let inner = rect.inset(8.0, 2.0).intersect(clip);
         draw_bar_field(app, frame, inner, &mut field, placeholder, focused)
     };
-    *app.pair.field_mut(field_id) = field;
+    if let Some(slot) = app.pair.field_mut(field_id) {
+        *slot = field;
+    }
     if let Some(caret) = caret {
         app.ime.cursor = Some(caret);
     }
-    app.pair
-        .push_hit(rect.intersect(clip), PairHit::Field(field_id));
+    record_hit(app, layer, rect.intersect(clip), PairHit::Field(field_id));
+    caret
 }
 
 /// 绘制设置行内嵌输入框（未聚焦时贴合 `group_bg`，悬停或聚焦时切换为 `editor_bg` + `accent` 焦点圈）。
@@ -214,7 +232,8 @@ pub(in crate::view) fn draw_inline_setting_input(
     field_id: PairFieldId,
     placeholder: &str,
     clip: Rect,
-) {
+    layer: HitLayer,
+) -> Option<Rect> {
     let focused = app.focus == crate::app::Focus::Pair && app.pair.active_field == field_id;
     let (mx, my) = app.pair_mouse_position();
     let hovered = rect.contains(mx, my);
@@ -225,35 +244,17 @@ pub(in crate::view) fn draw_inline_setting_input(
         frame.rect_clipped(rect, RADIUS_ROW, p.editor_bg, clip);
     }
     let inner = rect.inset(8.0, 2.0).intersect(clip);
-    let mut field = std::mem::take(app.pair.field_mut(field_id));
+    let slot = app.pair.field_mut(field_id)?;
+    let mut field = std::mem::take(slot);
     let caret = draw_bar_field(app, frame, inner, &mut field, placeholder, focused);
-    *app.pair.field_mut(field_id) = field;
+    if let Some(slot) = app.pair.field_mut(field_id) {
+        *slot = field;
+    }
     if let Some(caret) = caret {
         app.ime.cursor = Some(caret);
     }
-    app.pair
-        .push_hit(rect.intersect(clip), PairHit::Field(field_id));
-}
-
-/// 绘制无独立外框的多行输入区（嵌入在组合需求卡片顶部，卡片本身持有焦点圈）。
-pub(in crate::view) fn draw_frameless_multiline(
-    app: &mut App,
-    frame: &mut Frame<'_>,
-    area: Rect,
-    field_id: PairFieldId,
-    placeholder: &str,
-    clip: Rect,
-) {
-    let focused = app.focus == crate::app::Focus::Pair && app.pair.active_field == field_id;
-    let visible = area.intersect(clip);
-    let mut field = std::mem::take(app.pair.field_mut(field_id));
-    let wrap = wrap_area_field(app, frame, area.w.max(16.0), &mut field, focused);
-    let caret = draw_area_field(app, frame, visible, &mut field, wrap, placeholder, focused);
-    *app.pair.field_mut(field_id) = field;
-    if let Some(caret) = caret {
-        app.ime.cursor = Some(caret);
-    }
-    app.pair.push_hit(visible, PairHit::Field(field_id));
+    record_hit(app, layer, rect.intersect(clip), PairHit::Field(field_id));
+    caret
 }
 
 /// 绘制带圆角外框的小标签胶囊，返回胶囊右端横坐标。
@@ -284,7 +285,12 @@ pub(in crate::view) fn draw_pill_tag(
     rect.right()
 }
 
-/// 绘制打开中的结对模态对话框（在 `view::draw` 浮层阶段调用）。
-pub(in crate::view) fn draw_pair_modals(app: &mut App, frame: &mut Frame<'_>) {
-    modal::draw(app, frame);
+/// 绘制当前打开中的工作区结对模态框或面板下拉菜单（仅当设置浮层未打开时调用）。
+pub(in crate::view) fn draw_workspace_modals(app: &mut App, frame: &mut Frame<'_>) {
+    modal::draw_workspace(app, frame);
+}
+
+/// 绘制打开在「设置 › Agent 结对」卡片之上的锚定下拉菜单。
+pub(in crate::view) fn draw_settings_dropdowns(app: &mut App, frame: &mut Frame<'_>) {
+    modal::draw_settings(app, frame);
 }

@@ -397,7 +397,6 @@ impl App {
         let focus = match (self.panels.sidebar.visible, self.panels.sidebar.view) {
             (true, SidebarView::Files) => Focus::Tree,
             (true, SidebarView::Search) => Focus::GlobalQuery,
-            (true, SidebarView::Pair) => Focus::Pair,
             (true, SidebarView::Commit) => self.commit_view_focus(),
             (false, _) => Focus::Editor,
         };

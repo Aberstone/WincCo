@@ -53,7 +53,21 @@ pub(crate) fn normalize_model_and_effort(
     (clean_model, clean_effort)
 }
 
-/// 一名持久化的 Agent 员工档案。
+/// 归一化持久化或编辑中的 Codex 服务加速档位：仅 Codex 后端保留非空值，其他后端自动清空。
+#[must_use]
+pub(crate) fn normalize_service_tier(
+    harness: AgentPreset,
+    service_tier: Option<String>,
+) -> Option<String> {
+    if harness != AgentPreset::Codex {
+        return None;
+    }
+    service_tier
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+/// 一名持久化的 Agent 档案。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AgentEmployee {
     /// 唯一稳定目录名标识（仅含 ASCII 小写字母、数字、`-` 与 `_`）。
@@ -68,8 +82,10 @@ pub(crate) struct AgentEmployee {
     pub(crate) harness: AgentPreset,
     /// 可选固定模型 ID（`None` 表示使用 CLI 默认模型）。
     pub(crate) model: Option<String>,
-    /// 可选推理强度（如 `"low"` / `"medium"` / `"high"` / `"xhigh"`）。
+    /// 可选推理强度（如 `"low"` / `"medium"` / `"high"` / `"xhigh"` / `"max"` / `"ultra"`）。
     pub(crate) effort: Option<String>,
+    /// 可选 Codex 服务加速档位 ID（如 `"priority"` 对应 `Fast`，`None` 表示默认档位）。
+    pub(crate) service_tier: Option<String>,
     /// `CO-SOUL.md` 完整 Markdown 正文。
     pub(crate) soul_markdown: String,
 }
@@ -152,6 +168,7 @@ pub(crate) fn default_employees() -> Vec<AgentEmployee> {
             harness: AgentPreset::Codex,
             model: None,
             effort: Some("high".to_owned()),
+            service_tier: None,
             soul_markdown: concat!(
                 "# 凌风\n",
                 "\n",
@@ -173,6 +190,7 @@ pub(crate) fn default_employees() -> Vec<AgentEmployee> {
             harness: AgentPreset::Agy,
             model: None,
             effort: Some("high".to_owned()),
+            service_tier: None,
             soul_markdown: concat!(
                 "# 织雾\n",
                 "\n",
@@ -327,7 +345,14 @@ fn load_employee_from_dir(dir: &Path) -> Option<AgentEmployee> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let raw_service_tier = json
+        .get("service_tier")
+        .and_then(Json::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let (model, effort) = normalize_model_and_effort(harness, raw_model, raw_effort);
+    let service_tier = normalize_service_tier(harness, raw_service_tier);
     let soul_markdown = fs::read_to_string(dir.join(CO_SOUL_FILE_NAME)).unwrap_or_default();
 
     Some(AgentEmployee {
@@ -338,6 +363,7 @@ fn load_employee_from_dir(dir: &Path) -> Option<AgentEmployee> {
         harness,
         model,
         effort,
+        service_tier,
         soul_markdown,
     })
 }
@@ -382,6 +408,9 @@ pub(crate) fn save_employee(root: &Path, employee: &AgentEmployee) -> io::Result
         .filter(|s| !s.is_empty())
     {
         obj.insert("effort".to_owned(), Json::String(effort.to_owned()));
+    }
+    if let Some(tier) = normalize_service_tier(employee.harness, employee.service_tier.clone()) {
+        obj.insert("service_tier".to_owned(), Json::String(tier));
     }
 
     let profile_path = dir.join(PROFILE_FILE_NAME);
@@ -534,6 +563,7 @@ mod tests {
             harness: AgentPreset::Codex,
             model: Some("gpt-5.4".to_owned()),
             effort: Some("xhigh".to_owned()),
+            service_tier: Some("priority".to_owned()),
             soul_markdown: "# Custom Soul\n只做最小改动。\n".to_owned(),
         };
         let soul_path = save_employee(&root, &custom).unwrap();

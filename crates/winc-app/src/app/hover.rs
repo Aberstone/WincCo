@@ -173,6 +173,7 @@ impl Hover {
                         | StatusItem::Terminal
                         | StatusItem::OtherTerminal
                         | StatusItem::GitPanel
+                        | StatusItem::PairPanel
                         | StatusItem::Remote
                         | StatusItem::Notices
                         | StatusItem::Lsp

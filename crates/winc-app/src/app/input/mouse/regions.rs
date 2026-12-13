@@ -146,6 +146,10 @@ impl App {
             self.close_settings();
             return;
         }
+        // 「设置 › Agent 结对」页内控件（含标题栏面包屑与移除确认）优先于空白处拖动卡片。
+        if part.is_none() && self.pair_handle_settings_click(x, y, MouseButton::Left) {
+            return;
+        }
         // 顶部一条的空白处：拖动卡片，正在编辑的输入框保持不变。
         if part.is_none() && layout.title_strip().contains(x, y) {
             let grab = (x - layout.card.x, y - layout.card.y);
@@ -359,7 +363,6 @@ impl App {
             match view {
                 SidebarView::Files => self.show_files(),
                 SidebarView::Search => self.show_global_search(false, None),
-                SidebarView::Pair => self.show_pair(),
                 SidebarView::Commit => self.show_commit(),
             }
 
