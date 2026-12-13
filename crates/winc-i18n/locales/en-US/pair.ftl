@@ -11,9 +11,9 @@ pair-cmd-follow-a = Follow First Pair Agent
 pair-cmd-follow-b = Follow Second Pair Agent
 pair-menu-send-selection = Send Selection to Pair Agents…
 
-# Bottom panel toggle & tabs
-pair-panel-show = Show Agent Pair Panel
-pair-panel-hide = Hide Agent Pair Panel
+# Panel toggle & tabs
+pair-panel-show = Expand Agent Pair
+pair-panel-hide = Collapse Agent Pair
 pair-draft-untitled = New Pair
 pair-title-recruit = New Agent
 pair-settings-group-agents = Agents
@@ -23,13 +23,16 @@ pair-col-requirement = Requirement
 pair-col-branch-verify = Branch & Verify
 pair-col-live = Live Pair
 pair-col-timeline = Timeline
-pair-col-composer = Follow-up
 pair-col-changed-files = Changed Files
 pair-col-verify-output = Verification Output
 pair-col-delivery = Delivery
 pair-filter-all = All
 pair-filter-edit = Edits
-pair-sync-ok = In sync
+pair-btn-latest = Latest
+pair-sync-ok = Synced
+pair-sync-status-title = Sync Status
+pair-sync-status-subtitle = RGA CRDT · All 3 replicas converged
+pair-sync-status-synced = Synced
 
 # Create form
 pair-field-requirement-placeholder = Describe the task…
@@ -105,7 +108,7 @@ pair-track-thought = Reasoning
 pair-track-idle = Idle
 pair-timeline-empty = Both agents are ready, waiting for activity…
 pair-speaker-user = Me
-pair-composer-placeholder = Add follow-up guidance, or select code in the editor first…
+pair-composer-placeholder = Add guidance…
 pair-composer-send = Send
 pair-target-both = Both
 
@@ -122,6 +125,10 @@ pair-following-badge = Following { $peer }
 
 # Delivery & delivered
 pair-delivered-title = Local Branch Delivered
+pair-delivery-field-status = Status
+pair-delivery-field-branch = Target Branch
+pair-delivery-field-base = Baseline
+pair-delivery-field-commit = Commit
 pair-delivery-test-passed = Verification passed (exit { $code })
 pair-delivery-test-failed = Verification failed (exit { $code })
 pair-delivery-test-timeout = Verification timed out

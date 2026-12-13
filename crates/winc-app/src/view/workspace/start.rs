@@ -515,7 +515,7 @@ fn draw_setup(app: &mut App, frame: &mut Frame<'_>, rise: f32) {
     let (row, alpha, icon) = line(app, 7);
     frame.with_opacity(alpha, |frame| {
         named(app, frame, row, t!("pair-module-name"));
-        super::pair::draw_pair_tab_icon(frame, icon, 1.0, p.text_muted, clip);
+        icons::pair(frame, icon, p.text_muted, clip);
         draw_switch(app, frame, row, app.pair_enabled(), Module::Pair);
     });
 

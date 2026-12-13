@@ -40,16 +40,17 @@ pub(in crate::view) fn draw_pair_top_bar_pills(app: &mut App, frame: &mut Frame<
     let w_a = (frame.measure(font, &label_a) + 24.0).ceil();
     let w_b = (frame.measure(font, &label_b) + 24.0).ceil();
 
-    // 放在顶栏右侧已有按钮（预览 / 浏览器 / 运行 / 窗口按钮）的左侧。
+    // 放在顶栏右侧已有按钮（预览 / 浏览器 / 运行 / 窗口结对开关 / 窗口按钮）的左侧。
     let mut right_edge = app.layout.top_bar.right() - 8.0;
     for candidate in [
+        app.layout.pair_button,
         app.layout.controls,
         app.layout.preview,
         app.layout.browser,
         app.layout.run_file,
         app.layout.terminal_return,
     ] {
-        if candidate.w > 0.0 {
+        if candidate.w > 0.0 && candidate.x < app.layout.top_bar.right() {
             right_edge = right_edge.min(candidate.x - TAB_GAP);
         }
     }

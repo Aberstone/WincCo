@@ -11,9 +11,9 @@ pair-cmd-follow-a = 跟随第一位结对 Agent
 pair-cmd-follow-b = 跟随第二位结对 Agent
 pair-menu-send-selection = 发送选区至结对 Agent…
 
-# 底部面板开关与标签
-pair-panel-show = 显示 Agent 结对面板
-pair-panel-hide = 隐藏 Agent 结对面板
+# 右侧面板开关与标签
+pair-panel-show = 展开 Agent 结对
+pair-panel-hide = 收起 Agent 结对
 pair-draft-untitled = 新建结对
 pair-title-recruit = 新建 Agent
 pair-settings-group-agents = Agent
@@ -23,13 +23,16 @@ pair-col-requirement = 需求
 pair-col-branch-verify = 分支与验证
 pair-col-live = 实时结对
 pair-col-timeline = 时间线
-pair-col-composer = 补充要求
 pair-col-changed-files = 更改的文件
 pair-col-verify-output = 验证输出
 pair-col-delivery = 交付
 pair-filter-all = 全部
-pair-filter-edit = 实际编辑活动
-pair-sync-ok = 同步正常
+pair-filter-edit = 实际编辑
+pair-btn-latest = 最新
+pair-sync-ok = 已同步
+pair-sync-status-title = 同步状态
+pair-sync-status-subtitle = RGA CRDT · 三个副本已自动收敛
+pair-sync-status-synced = 已同步
 
 # 发起结对表单
 pair-field-requirement-placeholder = 输入需求描述…
@@ -105,7 +108,7 @@ pair-track-thought = 思考主导
 pair-track-idle = 待命
 pair-timeline-empty = 双 Agent 已就绪，等待协作进展…
 pair-speaker-user = 我
-pair-composer-placeholder = 补充要求，或先在编辑器中选取代码…
+pair-composer-placeholder = 补充要求…
 pair-composer-send = 发送
 pair-target-both = 双方
 
@@ -122,6 +125,10 @@ pair-following-badge = 正在跟随 { $peer }
 
 # 交付与已交付
 pair-delivered-title = 已交付本地分支
+pair-delivery-field-status = 验证状态
+pair-delivery-field-branch = 目标分支
+pair-delivery-field-base = 基线提交
+pair-delivery-field-commit = 提交说明
 pair-delivery-test-passed = 验证通过（退出码 { $code }）
 pair-delivery-test-failed = 验证失败（退出码 { $code }）
 pair-delivery-test-timeout = 验证命令超时

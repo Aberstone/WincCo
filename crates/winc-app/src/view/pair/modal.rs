@@ -1,20 +1,21 @@
 //! Agent 结对锚定下拉菜单与模态对话框绘制：
 //! - 设置内锚定下拉（绘制于 `800×560` 设置卡片之上）：`ClientPicker`、`ModelPicker`、`EffortPicker`、`ServiceTierPicker`；
-//! - 底部面板锚定下拉：`AgentSlotDropdown(peer)`、`TimelineFilterDropdown`、`RecipientDropdown`；
+//! - 右侧面板锚定下拉：`AgentSlotDropdown(peer)`、`RecipientDropdown`；
 //! - 工作区模态框：`FilePicker`、`IssuePicker`、`SourcePreview`、`RequirementPreview`、`ConfirmCloseTab`。
 
 use cpui_render::{Font, Frame, Rect};
 use winc_i18n::t;
 use wincco_pair::{PairPeer, TargetPeer};
 
-use super::panel::{recipient_display_label, timeline_filter_label};
+use super::panel::recipient_display_label;
 use super::{
-    HitLayer, RADIUS_GROUP, draw_employee_badge, draw_pair_button, draw_pair_input, record_hit,
+    HitLayer, RADIUS_GROUP, draw_employee_badge, draw_inset_separator, draw_pair_button,
+    draw_pair_input, record_hit,
 };
 use crate::app::App;
 use crate::app::pair::{
-    AgentPreset, FilePickerTab, PairFieldId, PairHit, PairModal, PairState, PairTimelineFilter,
-    SourceKind, assemble_requirement_brief,
+    AgentPreset, FilePickerTab, PairFieldId, PairHit, PairModal, PairState, SourceKind,
+    assemble_requirement_brief,
 };
 use crate::theme::{RADIUS_POPUP, RADIUS_ROW, RADIUS_TAB};
 use crate::view::{
@@ -56,7 +57,6 @@ pub(in crate::view) fn draw_workspace(app: &mut App, frame: &mut Frame<'_>) {
             PairModal::AgentSlotDropdown(peer) => {
                 draw_agent_slot_dropdown(app, frame, window, peer);
             }
-            PairModal::TimelineFilterDropdown => draw_timeline_filter_dropdown(app, frame, window),
             PairModal::RecipientDropdown => draw_recipient_dropdown(app, frame, window),
             _ => {}
         }
@@ -71,6 +71,7 @@ pub(in crate::view) fn draw_workspace(app: &mut App, frame: &mut Frame<'_>) {
         PairModal::IssuePicker => draw_issue_picker(app, frame, window),
         PairModal::SourcePreview(kind) => draw_source_preview(app, frame, window, kind),
         PairModal::RequirementPreview => draw_requirement_preview(app, frame, window),
+        PairModal::SyncStatus => draw_sync_status_modal(app, frame, window),
         PairModal::ConfirmCloseTab { task_id, branch } => {
             draw_confirm_close_tab_modal(app, frame, window, task_id, &branch);
         }
@@ -231,30 +232,6 @@ fn draw_agent_slot_dropdown(app: &mut App, frame: &mut Frame<'_>, window: Rect, 
         hit: Some(PairHit::OpenNewAgentInSettings(Some((task_id, peer)))),
     });
 
-    draw_anchored_dropdown(app, frame, window, app.pair.dropdown_anchor, &items);
-}
-
-fn draw_timeline_filter_dropdown(app: &mut App, frame: &mut Frame<'_>, window: Rect) {
-    let current = app
-        .pair
-        .active_tab()
-        .map_or(PairTimelineFilter::All, |t| t.timeline_filter);
-    let items: Vec<DropdownItem> = [
-        PairTimelineFilter::All,
-        PairTimelineFilter::Thought,
-        PairTimelineFilter::Edit,
-    ]
-    .into_iter()
-    .map(|f| DropdownItem {
-        label: timeline_filter_label(f).to_owned(),
-        subtitle: None,
-        selected: f == current,
-        disabled: false,
-        separator_before: false,
-        badge: None,
-        hit: Some(PairHit::SetTimelineFilter(f)),
-    })
-    .collect();
     draw_anchored_dropdown(app, frame, window, app.pair.dropdown_anchor, &items);
 }
 
@@ -952,6 +929,88 @@ fn draw_readonly_text_modal(
         y += line_h;
     }
     app.pair.modal_content_h = (y - start_y + 12.0).max(0.0);
+}
+
+/// `460px`「同步状态」只读弹窗：展示 RGA CRDT 三副本（`dev-worktree` / `agent-a` / `agent-b`）自动收敛状态。
+fn draw_sync_status_modal(app: &mut App, frame: &mut Frame<'_>, window: Rect) {
+    let (card, content) = draw_dialog_shell(
+        app,
+        frame,
+        window,
+        460.0,
+        252.0,
+        t!("pair-sync-status-title"),
+    );
+    let (name_a, name_b) = app
+        .pair
+        .active_snapshot()
+        .map(|s| (s.agent_a_name.clone(), s.agent_b_name.clone()))
+        .unwrap_or_else(|| ("Agent A".to_owned(), "Agent B".to_owned()));
+
+    let mut y = content.y;
+    ui_text_small(
+        frame,
+        app,
+        content.x,
+        Rect::new(content.x, y, content.w, 20.0),
+        t!("pair-sync-status-subtitle"),
+        app.palette.text_muted,
+        card,
+    );
+    y += 28.0;
+
+    let group = Rect::new(content.x, y, content.w, 3.0 * 40.0);
+    frame.rect_clipped(group, RADIUS_GROUP, app.palette.group_bg, card);
+
+    let rows = [
+        ("dev-worktree".to_owned(), t!("pair-sync-status-synced")),
+        (format!("agent-a · {name_a}"), t!("pair-sync-status-synced")),
+        (format!("agent-b · {name_b}"), t!("pair-sync-status-synced")),
+    ];
+    for (idx, (label, status)) in rows.iter().enumerate() {
+        let row = Rect::new(group.x, group.y + idx as f32 * 40.0, group.w, 40.0);
+        if idx > 0 {
+            draw_inset_separator(&app.palette, frame, group, row.y, card);
+        }
+        let icon_c = (row.x + 18.0, row.y + row.h / 2.0);
+        icons::check(frame, icon_c, 9.0, app.palette.git_added, card);
+        let sw = frame.measure(Font::ui(app.fonts.ui_small), status);
+        ui_text_small(
+            frame,
+            app,
+            row.right() - 14.0 - sw,
+            row,
+            status,
+            app.palette.git_added,
+            card,
+        );
+        let avail = (row.w - 34.0 - sw - 24.0).max(40.0);
+        let shown = ellipsize(frame, label, app.fonts.ui, avail);
+        ui_text(
+            frame,
+            app,
+            row.x + 32.0,
+            row,
+            &shown,
+            app.palette.text,
+            card,
+        );
+    }
+
+    let close_lbl = t!("pair-btn-cancel");
+    let bw = (frame.measure(Font::ui(app.fonts.ui_small), close_lbl) + 24.0).max(76.0);
+    let close_btn = Rect::new(content.right() - bw, content.bottom() - 28.0, bw, 28.0);
+    draw_pair_button(
+        app,
+        frame,
+        close_btn,
+        close_lbl,
+        false,
+        false,
+        card,
+        HitLayer::Dropdown,
+        PairHit::CloseModal,
+    );
 }
 
 /// `460px` 关闭运行中/待交付标签前的显式确认框（「停止并关闭结对？」）。

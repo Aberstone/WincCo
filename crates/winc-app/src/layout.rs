@@ -59,6 +59,8 @@ pub struct Layout {
     pub controls_left: Rect,
     /// 顶栏右端的窗口按钮，由应用绘制标题栏时才有，否则为空矩形；由 `App::relayout` 放置。
     pub controls: Rect,
+    /// 窗口右上角固定位置的 Agent 结对面板开关按钮（位于 `controls` 左侧 12px）；模块禁用或全屏时为空矩形。
+    pub pair_button: Rect,
     /// 顶栏中放置标签和新建按钮的区域。
     pub tabs: Rect,
     /// 标签栏右端切换「源代码 / 分栏 / 预览」的三个按钮（仅 SVG 等可预览的文件有，见
@@ -112,9 +114,9 @@ pub struct Layout {
     pub git_panel: Rect,
     /// 编辑区和 Git 面板之间的间距：上下拖动调整面板的高度。
     pub git_divider: Rect,
-    /// 窗口底部、侧栏和编辑区下方的 Agent 结对面板；不显示时尺寸为 0。由 `App::relayout` 计算。
+    /// 编辑区右侧停靠的 Agent 结对面板；不显示时尺寸为 0。由 `App::relayout` 计算。
     pub pair_panel: Rect,
-    /// 编辑区和 Agent 结对面板之间的间距：上下拖动调整面板的高度。
+    /// 编辑区和 Agent 结对面板之间的 6px 竖向分隔条：左右拖动调整面板宽度，双击复位。
     pub pair_divider: Rect,
 }
 
@@ -243,6 +245,7 @@ impl Layout {
             top_bar,
             controls: Rect::default(),
             controls_left: Rect::default(),
+            pair_button: Rect::default(),
             tabs,
             preview: Rect::default(),
             browser: Rect::default(),
@@ -547,6 +550,8 @@ pub enum Scrollbar {
     CommitHistory,
     /// Git 面板中日志提交列表的竖直滚动条。
     GitPanel,
+    /// Agent 结对面板「实时结对」时间线列表的竖直滚动条。
+    PairTimeline,
     /// Git 日志左侧的分支面板。
     LogBranches,
     /// 终端面板的竖直滚动条（回滚缓冲）。

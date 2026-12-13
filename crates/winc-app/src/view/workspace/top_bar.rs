@@ -46,6 +46,31 @@ pub(in crate::view) fn draw_window_controls(app: &App, frame: &mut Frame<'_>) {
     }
 }
 
+/// 绘制窗口右上角固定的 Agent 结对开关按钮（`icons::pair` / `Users`）：
+/// 展开时使用 `p.text`，收起时使用 `p.text_muted`，收起且任意标签存在活跃/同步/验证任务时
+/// 在右上角绘制 `4×4` `R2` `p.accent` 状态圆点。按窗口坐标绘制，收放动画期间原位不动。
+pub(in crate::view) fn draw_pair_button(app: &App, frame: &mut Frame<'_>) {
+    let button = app.layout.pair_button;
+    if button.w <= 0.0 || !app.pair_enabled() {
+        return;
+    }
+    let p = &*app.palette;
+    let window = app.layout.window;
+    let hovered = app.pointer.hover == Hover::PairButton;
+    draw_button(frame, p, button, window, hovered, false);
+    let open = app.pair_panel_shown();
+    let color = if open || hovered {
+        p.text
+    } else {
+        p.text_muted
+    };
+    icons::pair(frame, center(button), color, window);
+    if !open && app.pair.has_active_or_busy_session() {
+        let dot = Rect::new(button.right() - 6.0, button.y + 2.0, 4.0, 4.0);
+        frame.rect_clipped(dot, 2.0, p.accent, window);
+    }
+}
+
 /// 标签的宽度和上面显示的文本：文件名；同名文件的标签在名称后加上级目录名以区分。
 ///
 /// 文本放不下时按标签宽度截短。

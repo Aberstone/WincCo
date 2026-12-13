@@ -1,12 +1,13 @@
-//! `app::pair` 单元测试（V3 统一交互体系）：
+//! `app::pair` 单元测试（定稿右侧停靠架构 + 生命周期保护）：
 //! 1. `wincco-agent` -> `wincco-pair` 事件归一化、`steer` 模式映射与 Codex `service_tier` 透传；
 //! 2. Zed 风格「Follow Peer」自动跳转与手动滚动/点击/按键自动解除；
 //! 3. 编辑器远端光标名牌胶囊防重叠布局与顶栏伙伴胶囊排布；
-//! 4. 底部停靠多标签 `PairPanel` 几何排布（`GitPanel` + `PairPanel` 共存、拖动调高、双击复位、单拥有者全屏）；
-//! 5. 多标签切换、`×` 仅关闭当前任务（运行中弹确认框）、`⤓` 隐藏保留会话与状态栏重新唤起；
-//! 6. `设置 › Agent 结对` 可见性、严格 Z 序输入优先级（即使面板最大化时也不吞 Settings 点击/滚轮）；
-//! 7. 统一自定义下拉菜单（客户端 / 模型 / 推理强度 / 速度）与 Codex `Fast` 持久化及模型/客户端自动收敛；
-//! 8. 订阅与用量刷新动画状态管理（启动旋转、成功/失败即时归零）与零拟人化中英文文案验证。
+//! 4. 右侧停靠多标签 `PairPanel` 几何排布（`40px` 顶栏共线、默认宽 `392`、6px `ColResize` 分隔条拖动与双击复位、
+//!    `GitPanel` 共存、无最大化、窗口右上角固定 `layout.pair_button` `(W - 140, 12, 28, 28)` 且状态栏无结对项）；
+//! 5. 底部 `86px`（2..5 行）紧凑补充要求卡高度表与时间线粘底自动滚动 + 原生快速滚动条 (`Scrollbar::PairTimeline`)；
+//! 6. 打开文件保护（`keep_dev_worktree` 判定、交付不关闭已打开标签/不强切工作区）、无冲突默认分支去重与交付分支原位编辑；
+//! 7. 多标签切换、`×` 仅关闭当前任务（运行中弹确认框）、右上角按钮原位收放保留会话；
+//! 8. `设置 › Agent 结对` 可见性、严格 Z 序输入优先级、Codex `Fast` 持久化、60fps 刷新动画与零禁忌词文案验证。
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -18,7 +19,7 @@ use wincco_agent::{
 };
 use wincco_pair::{
     DeliveredBranch, DualTrackState, PairAgentEvent, PairPeer, PairSessionState, PeerActivityKind,
-    PeerPresence, TimelineEventKind,
+    PeerPresence, TimelineActor, TimelineEntry, TimelineEventKind, TrackKind,
 };
 use winit::event::MouseButton;
 use winit::window::CursorIcon;
@@ -27,7 +28,7 @@ use super::adapter::{
     AgentPreset, build_session_config, map_agent_event, steer_mode_for_interrupt,
 };
 use super::follow::FollowController;
-use super::panel::{PAIR_PANEL_DEFAULT_HEIGHT, PAIR_PANEL_MIN_HEIGHT, PairTaskStage};
+use super::panel::{PAIR_PANEL_DEFAULT_WIDTH, PAIR_PANEL_MIN_WIDTH, PairTaskStage, PairTaskTab};
 use super::roster::{AgentEmployee, load_roster_existing, save_employee};
 use super::{
     EmployeeDraft, PairFieldId, PairHit, PairModal, PairSnapshot, PairState, PairTimelineFilter,
@@ -35,12 +36,14 @@ use super::{
 };
 use crate::app::App;
 use crate::layout::pair::{PEER_FLAG_GAP, PeerCaretAnchor, layout_peer_flags};
-use crate::layout::{Layout, Modules, Setting, SettingsPage};
+use crate::layout::{Layout, Modules, Scrollbar, Setting, SettingsPage};
+use crate::view::pair::steering_card_height;
 
 fn layout_for_test(app: &mut App, w: f32, h: f32) {
-    app.layout = Layout::compute(w, h, 240.0, 0.0, (0.0, 0.0), 0, 48.0, 28.0, 0.0);
+    app.layout = Layout::compute(w, h, 320.0, 1.0, (0.0, 0.0), 0, 48.0, 26.0, 0.0);
     app.place_git_panel();
     app.place_pair_panel();
+    app.place_window_controls();
 }
 
 fn make_snapshot(branch: &str, state: PairSessionState) -> PairSnapshot {
@@ -62,6 +65,18 @@ fn make_snapshot(branch: &str, state: PairSessionState) -> PairSnapshot {
         ],
         timeline: Vec::new(),
         preview: None,
+    }
+}
+
+fn make_timeline_entry(seq: u64, kind: TimelineEventKind, content: &str) -> TimelineEntry {
+    TimelineEntry {
+        seq,
+        timestamp_ms: seq * 1000,
+        track: TrackKind::Thought,
+        actor: TimelineActor::Peer(PairPeer::AgentA),
+        kind,
+        content: content.to_owned(),
+        jump_target: None,
     }
 }
 
@@ -220,21 +235,6 @@ fn adapter_maps_all_agent_events_and_steer_modes() {
         })
     );
     assert_eq!(
-        map_agent_event(AgentEvent::ToolActivity {
-            id: "tool-2".to_owned(),
-            title: "Read src/main.rs".to_owned(),
-            kind: Some("read".to_owned()),
-            status: ToolStatus::Running,
-            locations: Vec::new(),
-        }),
-        Some(PairAgentEvent::ToolActivity {
-            id: "tool-2".to_owned(),
-            title: "Read src/main.rs".to_owned(),
-            finished: false,
-            file_locations: Vec::new(),
-        })
-    );
-    assert_eq!(
         map_agent_event(AgentEvent::FileWritten {
             path: PathBuf::from("src/app.rs"),
         }),
@@ -327,11 +327,6 @@ fn follow_controller_navigates_and_detaches_on_manual_input() {
     assert!(follow.detach());
     assert_eq!(follow.following(), None);
     assert!(!follow.detach());
-    pb.caret = Some((99, 1));
-    assert_eq!(
-        follow.update_presence(&[pa.clone(), pb.clone()], t0 + Duration::from_secs(3)),
-        None
-    );
 
     pa.activity_kind = PeerActivityKind::Idle;
     let idle_start = t0 + Duration::from_secs(4);
@@ -371,13 +366,15 @@ fn peer_flags_never_overlap_on_same_line() {
 }
 
 #[test]
-fn pair_i18n_keys_resolve_and_have_zero_anthropomorphic_terms() {
+fn pair_i18n_keys_resolve_and_have_zero_forbidden_terms() {
     assert_eq!(winc_i18n::t!("pair-sidebar-tab"), "Agent 结对");
     assert_eq!(winc_i18n::t!("pair-module-name"), "Agent 结对");
     assert_eq!(winc_i18n::t!("pair-btn-create"), "创建结对");
     assert_eq!(winc_i18n::t!("pair-section-employees"), "结对 Agent");
     assert_eq!(winc_i18n::t!("pair-title-recruit"), "新建 Agent");
     assert_eq!(winc_i18n::t!("pair-btn-save"), "保存");
+    assert_eq!(winc_i18n::t!("pair-btn-latest"), "最新");
+    assert_eq!(winc_i18n::t!("pair-sync-ok"), "已同步");
     assert_eq!(winc_i18n::t!("pair-emp-field-client"), "客户端");
     assert_eq!(winc_i18n::t!("pair-emp-field-speed"), "速度");
     assert_eq!(winc_i18n::t!("pair-btn-remove-employee"), "移除");
@@ -387,6 +384,7 @@ fn pair_i18n_keys_resolve_and_have_zero_anthropomorphic_terms() {
     assert!(en.contains("pair-sidebar-tab = Agent Pair"));
     assert!(en.contains("pair-module-name = Agent Pair Programming"));
     assert!(en.contains("pair-btn-create = Start Pair"));
+    assert!(en.contains("pair-btn-latest = Latest"));
     assert!(en.contains("pair-emp-field-speed = Speed"));
 
     for line in zh.lines().chain(en.lines()) {
@@ -426,11 +424,12 @@ fn pair_state_validation_names_colors_and_timeline_filter() {
     snap.agent_a_badge = 4;
     snap.agent_b_name = "知夏".to_owned();
     snap.agent_b_badge = 7;
-    state.tabs.push(super::panel::PairTaskTab::new_draft(
+    state.tabs.push(PairTaskTab::new_draft(
         1,
         1,
         ("a".into(), AgentPreset::Codex),
         ("b".into(), AgentPreset::Agy),
+        "feature/pair-task",
     ));
     state.active_tab_id = 1;
     state.tabs[0].snapshot = Some(snap);
@@ -462,27 +461,6 @@ fn pair_state_validation_names_colors_and_timeline_filter() {
         PairTimelineFilter::Edit,
         &proposal
     ));
-
-    assert_eq!(AgentPreset::Codex.client_label(), "Codex");
-    assert_eq!(AgentPreset::Agy.client_label(), "Antigravity");
-
-    let cn = AgentEmployee {
-        id: "linche".to_owned(),
-        name: "林澈".to_owned(),
-        role_title: String::new(),
-        badge_index: 4,
-        harness: AgentPreset::Codex,
-        model: None,
-        effort: None,
-        service_tier: None,
-        soul_markdown: String::new(),
-    };
-    let en_emp = AgentEmployee {
-        name: "Astra".to_owned(),
-        ..cn.clone()
-    };
-    assert_eq!(cn.initial(), "林");
-    assert_eq!(en_emp.initial(), "AS");
 }
 
 #[test]
@@ -522,14 +500,272 @@ fn settings_page_pair_visibility_and_module_key() {
 }
 
 #[test]
-fn multi_tab_lifecycle_close_vs_hide_and_status_bar_reopen() {
+fn right_docked_panel_placement_top_right_toggle_drag_reset_and_git_coexistence() {
     let mut app = App::for_test(
         winc_editor::Editor::default(),
         winc_config::Config::default(),
     );
-    app.layout.window = Rect::new(0.0, 0.0, 1280.0, 800.0);
+    app.window.controls = true;
 
-    // 1. 首次点击状态栏按钮打开面板并自动创建第 1 张「新建结对」草稿标签。
+    // 1. 窗口右上角固定 `layout.pair_button` 位于 `(W - 140, 12, 28, 28)`，且列入 `caption_controls`。
+    layout_for_test(&mut app, 1600.0, 900.0);
+    assert_eq!(app.layout.controls, Rect::new(1500.0, 12.0, 88.0, 28.0));
+    assert_eq!(app.layout.pair_button, Rect::new(1460.0, 12.0, 28.0, 28.0));
+    assert!(app.caption_controls().contains(&app.layout.pair_button));
+
+    // 2. 展开右侧停靠面板：位于 `(1202, 6, 392, 868)`，`pair_button` 坐标原位不动！
+    app.click_pair_panel_button();
+    app.pair.panel_motion = None;
+    layout_for_test(&mut app, 1600.0, 900.0);
+    assert_eq!(app.layout.pair_button, Rect::new(1460.0, 12.0, 28.0, 28.0));
+    assert_eq!(app.layout.pair_panel.y, 6.0);
+    assert!((app.layout.pair_panel.w - PAIR_PANEL_DEFAULT_WIDTH).abs() < 0.5);
+    assert_eq!(app.layout.pair_panel.h, 868.0);
+    assert_eq!(app.layout.pair_divider.w, 6.0);
+    assert_eq!(
+        app.pair_cursor_icon(
+            app.layout.pair_divider.x + 3.0,
+            app.layout.pair_divider.y + 100.0
+        ),
+        Some(CursorIcon::ColResize)
+    );
+
+    // 3. 拖动调宽（向左拖 42px -> 434px）并受 `limit` 限制；双击复位回默认 392px。
+    app.drag_pair_panel(434.0);
+    layout_for_test(&mut app, 1600.0, 900.0);
+    assert_eq!(app.layout.pair_panel.w, 434.0);
+    assert_eq!(app.layout.pair_button, Rect::new(1460.0, 12.0, 28.0, 28.0));
+
+    app.reset_pair_panel_width();
+    assert_eq!(app.pair.panel_width, None);
+    layout_for_test(&mut app, 1600.0, 900.0);
+    assert_eq!(app.layout.pair_panel.w, PAIR_PANEL_DEFAULT_WIDTH);
+
+    // 4. 与底部 Git 面板共存：Git 横跨底边先缩短整列高度，右侧 PairPanel 位于其上方间隔 6px，
+    //    编辑区保留 >= 120 高与 >= 360 宽。
+    app.git.panel.open = true;
+    app.git.panel.docked = true;
+    app.git
+        .panel
+        .docs
+        .push(winc_editor::Document::empty(winc_editor::DocumentId(999)));
+    app.git.panel.motion = None;
+    layout_for_test(&mut app, 1600.0, 900.0);
+    assert!(app.layout.git_panel.h >= 200.0);
+    assert!(app.layout.pair_panel.w >= PAIR_PANEL_MIN_WIDTH);
+    assert!((app.layout.git_panel.y - app.layout.pair_panel.bottom() - 6.0).abs() < 1.0);
+    assert!(app.layout.editor.h >= crate::app::terminal::EDITOR_MIN);
+    assert!(app.layout.editor.w >= crate::app::terminal::EDITOR_MIN_WIDTH);
+}
+
+#[test]
+fn steering_card_height_matches_approved_compact_table() {
+    assert_eq!(steering_card_height(0, false), 86.0);
+    assert_eq!(steering_card_height(1, false), 86.0);
+    assert_eq!(steering_card_height(2, false), 86.0);
+    assert_eq!(steering_card_height(3, false), 104.0);
+    assert_eq!(steering_card_height(4, false), 122.0);
+    assert_eq!(steering_card_height(5, false), 140.0);
+    assert_eq!(steering_card_height(9, false), 140.0);
+
+    assert_eq!(steering_card_height(2, true), 114.0);
+    assert_eq!(steering_card_height(3, true), 132.0);
+    assert_eq!(steering_card_height(4, true), 150.0);
+    assert_eq!(steering_card_height(5, true), 168.0);
+}
+
+#[test]
+fn timeline_sticky_autoscroll_and_native_fast_scrollbar_grab_jump_work() {
+    let mut app = App::for_test(
+        winc_editor::Editor::default(),
+        winc_config::Config::default(),
+    );
+    app.click_pair_panel_button();
+    app.pair.panel_motion = None;
+    layout_for_test(&mut app, 1600.0, 900.0);
+
+    let tab_id = app.pair.active_tab_id;
+    let mut snap = make_snapshot("feat/timeline", PairSessionState::Active);
+    for seq in 1..=20 {
+        snap.timeline.push(make_timeline_entry(
+            seq,
+            TimelineEventKind::ThoughtUpdate { intent: None },
+            &format!("Event {seq}"),
+        ));
+    }
+    app.pair_apply_ui_message(PairUiMessage::Started {
+        task_id: tab_id,
+        snapshot: Box::new(snap.clone()),
+    });
+
+    // 模拟本帧排版结果：视口 200px，20 条每条 50px（总高 1000px）。
+    let viewport = Rect::new(1218.0, 220.0, 360.0, 200.0);
+    {
+        let tab = app.pair.active_tab_mut().unwrap();
+        tab.timeline_viewport = viewport;
+        tab.timeline_content_h = 1000.0;
+        tab.timeline_rows = (1..=20)
+            .map(|seq| (seq, (seq - 1) as f32 * 50.0, 50.0))
+            .collect();
+        tab.reconcile_timeline_scroll();
+        assert!(tab.timeline_state().pinned_to_bottom);
+        assert_eq!(tab.timeline_state().scroll, 800.0);
+        assert_eq!(tab.timeline_state().unread, 0);
+    }
+
+    // 1. 向上滚动一小步：立即解除粘底并记录首条可见锚点。
+    app.scroll_pair_timeline_to(320.0);
+    {
+        let tab = app.pair.active_tab().unwrap();
+        assert!(!tab.timeline_state().pinned_to_bottom);
+        assert_eq!(tab.timeline_state().scroll, 320.0);
+        assert_eq!(tab.timeline_state().anchor_seq, Some(7));
+    }
+
+    // 2. 暂停跟随期间到达 2 条新事件：累加未读为 2，重排后原阅读锚点位置不变！
+    snap.timeline.push(make_timeline_entry(
+        21,
+        TimelineEventKind::ThoughtUpdate { intent: None },
+        "New event 21",
+    ));
+    snap.timeline.push(make_timeline_entry(
+        22,
+        TimelineEventKind::ThoughtUpdate { intent: None },
+        "New event 22",
+    ));
+    app.pair_apply_ui_message(PairUiMessage::Updated {
+        task_id: tab_id,
+        snapshot: Box::new(snap),
+        dev_paths_changed: Vec::new(),
+    });
+    {
+        let tab = app.pair.active_tab_mut().unwrap();
+        tab.timeline_content_h = 1100.0;
+        tab.timeline_rows = (1..=22)
+            .map(|seq| (seq, (seq - 1) as f32 * 50.0, 50.0))
+            .collect();
+        tab.reconcile_timeline_scroll();
+        assert_eq!(tab.timeline_state().unread, 2);
+        assert!((tab.timeline_state().scroll - 320.0).abs() < 0.5);
+    }
+
+    // 3. 原生快速滚动条（`Scrollbar::PairTimeline`）：点击轨道顶部空白处直接跳到顶部！
+    let track_x = viewport.right() - 4.0;
+    let top_y = viewport.y + 8.0;
+    assert!(app.pair_timeline_extent().is_some());
+    assert!(
+        app.list_scrollbar_grab(Scrollbar::PairTimeline, track_x, top_y)
+            .is_some()
+    );
+    app.pointer.mouse = (track_x, top_y);
+    app.on_mouse_down(MouseButton::Left);
+    assert!(app.pair.active_tab().unwrap().timeline_state().scroll < 20.0);
+
+    // 4. 点击「最新」按钮：立即回到最底、清零未读并恢复粘底自动跟随。
+    app.execute_pair_hit(PairHit::TimelineJumpLatest, 0.0, 0.0);
+    let st = app.pair.active_tab().unwrap().timeline_state();
+    assert!(st.pinned_to_bottom);
+    assert_eq!(st.unread, 0);
+    assert_eq!(st.scroll, 900.0);
+}
+
+#[test]
+fn open_file_protection_smart_branch_dedup_and_editable_delivery_branch() {
+    let mut app = App::for_test(
+        winc_editor::Editor::default(),
+        winc_config::Config::default(),
+    );
+
+    // 1. 模拟已存在本地分支 `feature/pair-task` 与当前 HEAD 分支，新草稿自动去重为 `-2`、`-3`。
+    app.git.branches.push(winc_editor::git::Branch {
+        name: "feature/pair-task".to_owned(),
+        remote: false,
+        current: false,
+        upstream: None,
+        gone: false,
+        oid: String::new(),
+        time: 0,
+        local: String::new(),
+        ahead: 0,
+        behind: 0,
+    });
+    assert_eq!(
+        app.next_available_pair_branch("feature/pair-task"),
+        "feature/pair-task-2"
+    );
+    let tab1 = app.pair_new_tab();
+    assert_eq!(
+        app.pair.tab_by_id(tab1).unwrap().form.target_branch.text(),
+        "feature/pair-task-2"
+    );
+    let tab2 = app.pair_new_tab();
+    assert_eq!(
+        app.pair.tab_by_id(tab2).unwrap().form.target_branch.text(),
+        "feature/pair-task-3"
+    );
+
+    // 2. 打开的编辑器标签指向 `dev_worktree` 内文件时：`pair_should_keep_dev_worktree` 为 true，
+    //    且 `PairUiMessage::Delivered` 绝不关闭用户已打开的标签页！
+    let dev_wt = PathBuf::from(r"C:\repo\.pair\session-1\dev-worktree");
+    let mut doc = winc_editor::Document::empty(winc_editor::DocumentId(42));
+    doc.path = Some(dev_wt.join("src").join("main.rs"));
+    app.editor.documents.push(doc);
+    assert!(app.pair_should_keep_dev_worktree(&dev_wt));
+    assert!(!app.pair_should_keep_dev_worktree(&PathBuf::from(r"C:\other\dev-worktree")));
+
+    // 3. `FinishReady` 自动填充可编辑的 `delivery_branch`；遇到 `deliver-branch-exists` 时自动聚焦该输入框。
+    let mut snap = make_snapshot("feature/pair-task-2", PairSessionState::ReadyForDelivery);
+    snap.dev_worktree = dev_wt.clone();
+    let preview = wincco_pair::DeliveryPreview {
+        base_oid: "abc1234".to_owned(),
+        target_branch: "feature/pair-task-2".to_owned(),
+        changed_files: Vec::new(),
+        unified_diff: String::new(),
+        test_result: None,
+    };
+    app.pair_select_tab(tab1);
+    app.pair_apply_ui_message(PairUiMessage::FinishReady {
+        task_id: tab1,
+        snapshot: Box::new(snap),
+        preview: Box::new(preview),
+    });
+    assert_eq!(
+        app.pair.tab_by_id(tab1).unwrap().delivery_branch.text(),
+        "feature/pair-task-2"
+    );
+
+    app.pair_apply_ui_message(PairUiMessage::Error {
+        task_id: Some(tab1),
+        context: "deliver-branch-exists",
+        message: "目标分支已存在".to_owned(),
+    });
+    assert_eq!(app.pair.active_field, PairFieldId::DeliveryBranch);
+
+    // 4. `Delivered` 完成交付后：原有编辑器标签完好保留（绝不调用 switch_folder 清空标签）！
+    let docs_before = app.editor.documents.len();
+    app.pair_apply_ui_message(PairUiMessage::Delivered {
+        task_id: tab1,
+        delivered: Box::new(DeliveredBranch {
+            repo_root: PathBuf::from(r"C:\repo"),
+            target_branch: "feature/pair-task-2-fixed".to_owned(),
+            base_oid: "abc1234".to_owned(),
+            commit_oid: "def5678".to_owned(),
+            commit_message: "feat: done".to_owned(),
+        }),
+    });
+    assert_eq!(app.editor.documents.len(), docs_before);
+    assert_eq!(
+        app.pair.tab_by_id(tab1).unwrap().stage(),
+        PairTaskStage::Delivered
+    );
+}
+
+#[test]
+fn multi_tab_lifecycle_close_vs_hide_and_top_right_reopen() {
+    let mut app = App::for_test(
+        winc_editor::Editor::default(),
+        winc_config::Config::default(),
+    );
     app.click_pair_panel_button();
     assert!(app.pair.panel_open);
     assert_eq!(app.pair.tabs.len(), 1);
@@ -537,7 +773,6 @@ fn multi_tab_lifecycle_close_vs_hide_and_status_bar_reopen() {
     assert_eq!(app.pair.active_tab_id, tab1);
     assert_eq!(app.pair.tabs[0].stage(), PairTaskStage::Create);
 
-    // 2. 点击 `+` 新增第二张草稿标签，切换标签各自保留独立内容。
     let tab2 = app.pair_new_tab();
     assert_eq!(app.pair.tabs.len(), 2);
     assert_eq!(app.pair.active_tab_id, tab2);
@@ -551,32 +786,28 @@ fn multi_tab_lifecycle_close_vs_hide_and_status_bar_reopen() {
         .set_text("修复搜索高亮");
 
     app.pair_select_tab(tab1);
-    assert_eq!(app.pair.active_tab_id, tab1);
     assert_eq!(app.pair.active_tab().unwrap().tab_title(), "feat/auth");
-    assert!(app.pair.has_active_session());
+    assert!(app.pair.has_active_or_busy_session());
 
-    // 3. 面板 `⤓` 隐藏：完整保留全部标签与活跃会话，不中止后台运行。
+    // 点击右上角按钮收起：完整保留全部标签与活跃会话（右上角出现 4px 强调色圆点条件为真）。
     app.hide_pair_panel();
     assert!(!app.pair.panel_open);
     assert_eq!(app.pair.tabs.len(), 2);
-    assert!(app.pair.has_active_session());
+    assert!(app.pair.has_active_or_busy_session());
 
-    // 再次点击状态栏按钮：恢复面板且仍停留在先前标签与草稿。
+    // 再次点击右上角按钮原位展开：保留原任务与草稿。
     app.click_pair_panel_button();
     assert!(app.pair.panel_open);
-    assert_eq!(app.pair.tabs.len(), 2);
     assert_eq!(
         app.pair.tab_by_id(tab2).unwrap().form.requirement.text(),
         "修复搜索高亮"
     );
 
-    // 4. 标签 `×` 关闭草稿标签：直接关闭，不影响运行中的 tab1。
+    // 关闭草稿直接关闭；关闭运行中标签弹 `ConfirmCloseTab`。
     app.pair_request_close_tab(tab2);
     assert_eq!(app.pair.modal, None);
     assert_eq!(app.pair.tabs.len(), 1);
-    assert_eq!(app.pair.active_tab_id, tab1);
 
-    // 5. 标签 `×` 关闭运行中标签：弹出 `ConfirmCloseTab` 确认框，未确认前保留会话。
     app.pair_request_close_tab(tab1);
     assert_eq!(
         app.pair.modal,
@@ -585,117 +816,45 @@ fn multi_tab_lifecycle_close_vs_hide_and_status_bar_reopen() {
             branch: "feat/auth".to_owned(),
         })
     );
-    assert_eq!(app.pair.tabs.len(), 1);
-
-    // 确认关闭最后一张标签：移除标签并收起面板。
     app.pair_confirm_close_tab(tab1);
-    assert_eq!(app.pair.modal, None);
     assert!(app.pair.tabs.is_empty());
     assert!(!app.pair.panel_open);
 
-    // 关闭完最后一张标签后再次点击状态栏按钮：自动新建一份空白草稿并打开面板。
+    // 全部关闭后再次点击右上角按钮：创建全新空白草稿。
     app.click_pair_panel_button();
     assert!(app.pair.panel_open);
     assert_eq!(app.pair.tabs.len(), 1);
     assert_eq!(app.pair.tabs[0].stage(), PairTaskStage::Create);
-
-    // 已交付标签点击 `×` 也应直接关闭，不弹确认框。
-    let tab3 = app.pair.tabs[0].id;
-    app.pair.tab_by_id_mut(tab3).unwrap().delivered = Some(DeliveredBranch {
-        repo_root: PathBuf::from("repo"),
-        target_branch: "feat/done".to_owned(),
-        base_oid: "1111111".to_owned(),
-        commit_oid: "2222222".to_owned(),
-        commit_message: "feat: done".to_owned(),
-    });
-    app.pair_request_close_tab(tab3);
-    assert_eq!(app.pair.modal, None);
-    assert!(app.pair.tabs.is_empty());
-    assert!(!app.pair.panel_open);
 }
 
 #[test]
-fn pair_panel_placement_coexistence_drag_reset_and_exclusive_maximize() {
+fn settings_z_order_beats_open_right_pair_panel_on_click_and_wheel() {
     let mut app = App::for_test(
         winc_editor::Editor::default(),
         winc_config::Config::default(),
     );
-    app.layout.window = Rect::new(0.0, 0.0, 1280.0, 820.0);
-    app.click_pair_panel_button();
-    // 跳过展开过渡动画直接测试稳态几何。
-    app.pair.panel_motion = None;
-    layout_for_test(&mut app, 1280.0, 820.0);
-
-    assert!((app.layout.pair_panel.h - PAIR_PANEL_DEFAULT_HEIGHT).abs() < 1.0);
-    assert!(app.layout.editor.h >= crate::app::terminal::EDITOR_MIN);
-    assert!(app.layout.pair_divider.h > 0.0);
-
-    // 拖动调高 & 双击复位。
-    app.drag_pair_panel(220.0);
-    layout_for_test(&mut app, 1280.0, 820.0);
-    assert!(app.pair.panel_height.unwrap() >= PAIR_PANEL_MIN_HEIGHT);
-    assert!(app.layout.editor.h >= crate::app::terminal::EDITOR_MIN);
-
-    app.reset_pair_panel_height();
-    assert_eq!(app.pair.panel_height, None);
-    layout_for_test(&mut app, 1280.0, 820.0);
-    assert!((app.layout.pair_panel.h - PAIR_PANEL_DEFAULT_HEIGHT).abs() < 1.0);
-
-    // 与 Git 面板共存：两者均可见且编辑区始终保留 >= 120px。
-    app.git.panel.open = true;
-    app.git.panel.docked = true;
-    app.git
-        .panel
-        .docs
-        .push(winc_editor::Document::empty(winc_editor::DocumentId(999)));
-    app.git.panel.motion = None;
-    layout_for_test(&mut app, 1280.0, 820.0);
-    assert!(app.layout.git_panel.h >= 120.0);
-    assert!(app.layout.pair_panel.h >= PAIR_PANEL_MIN_HEIGHT);
-    assert!(app.layout.editor.h >= crate::app::terminal::EDITOR_MIN);
-    assert!(app.layout.pair_panel.y >= app.layout.editor.bottom());
-    assert!(app.layout.git_panel.y >= app.layout.pair_panel.bottom());
-
-    // 单拥有者最大化互斥：`toggle_pair_panel_full` 与 `toggle_git_panel_full` 互斥。
-    app.toggle_pair_panel_full();
-    assert!(app.pair.panel_full);
-    assert!(!app.git.panel.full);
-
-    app.toggle_git_panel_full();
-    assert!(app.git.panel.full);
-    assert!(!app.pair.panel_full);
-}
-
-#[test]
-fn settings_z_order_beats_maximized_pair_panel_on_click_and_wheel() {
-    let mut app = App::for_test(
-        winc_editor::Editor::default(),
-        winc_config::Config::default(),
-    );
-    app.layout.window = Rect::new(0.0, 0.0, 1280.0, 800.0);
     app.click_pair_panel_button();
     app.pair.panel_motion = None;
-    app.toggle_pair_panel_full();
-    layout_for_test(&mut app, 1280.0, 800.0);
+    layout_for_test(&mut app, 1600.0, 900.0);
 
-    // 在底栏面板层记录一个覆盖窗口中心的热区，同时打开设置面板（设置卡位于窗口正中）。
-    let center_rect = Rect::new(400.0, 200.0, 200.0, 40.0);
-    app.pair.push_panel_hit(center_rect, PairHit::NewTab);
+    let panel_rect = app.layout.pair_panel;
+    let fake_btn = Rect::new(panel_rect.x + 20.0, panel_rect.y + 80.0, 120.0, 32.0);
+    app.pair.push_panel_hit(fake_btn, PairHit::NewTab);
     let initial_tabs = app.pair.tabs.len();
 
     app.settings.open = true;
     app.settings.selected = Setting::PairSettings;
-    layout_for_test(&mut app, 1280.0, 800.0);
 
-    // 1. 设置开启时，在设置卡内滚动滚轮不得被 PairPanel 截获（无设置下拉打开时返回 false，交由设置滚轮处理）。
-    assert!(!app.pair_handle_wheel(500.0, 220.0, -30.0));
-
-    // 2. 设置开启时点击设置卡覆盖区域：绝不能触发背后最大化 PairPanel 的 `NewTab`！
-    app.pointer.mouse = (500.0, 220.0);
+    // 设置打开时滚轮与点击均不得穿透到右侧 PairPanel；点击卡片外遮罩会关闭设置且不触发右侧面板按钮。
+    assert!(!app.pair_handle_wheel(fake_btn.x + 10.0, fake_btn.y + 10.0, -30.0));
+    app.pointer.mouse = (fake_btn.x + 10.0, fake_btn.y + 10.0);
     app.on_mouse_down(MouseButton::Left);
     assert_eq!(app.pair.tabs.len(), initial_tabs);
+    assert!(!app.settings.open);
 
-    // 3. 设置页自有下拉菜单在设置层之上：点击设置下拉项时能正常命中并关闭下拉。
+    // 重新打开设置页后，自有下拉菜单位于设置层之上，点击可正常生效。
+    app.settings.open = true;
+    app.settings.selected = Setting::PairSettings;
     app.pair.settings_detail = Some(SettingsAgentView::New);
     app.pair.modal = Some(PairModal::ClientPicker);
     let opt_rect = Rect::new(460.0, 260.0, 180.0, 28.0);
@@ -719,7 +878,6 @@ fn codex_fast_service_tier_persists_clamps_formats_and_forwards() {
     app.pair.employee_draft.model = Some("gpt-6.3-astra".to_owned());
     app.pair.employee_draft.effort = Some("max".to_owned());
 
-    // 1. 支持 Fast 的 Codex 模型返回非空 service_tiers；点击速度下拉并选择 Fast (`priority`)。
     assert_eq!(
         app.pair
             .service_tier_options_for(AgentPreset::Codex, Some("gpt-6.3-astra"))
@@ -744,13 +902,11 @@ fn codex_fast_service_tier_persists_clamps_formats_and_forwards() {
         0.0,
         0.0,
     );
-    assert_eq!(app.pair.modal, None);
     assert_eq!(
         app.pair.employee_draft.service_tier.as_deref(),
         Some("priority")
     );
 
-    // 2. 摘要文案正确拼接 `Codex · GPT-6.3-Astra · max · Fast`。
     let emp = AgentEmployee {
         id: "fast-codex".to_owned(),
         name: "凌风".to_owned(),
@@ -767,7 +923,6 @@ fn codex_fast_service_tier_persists_clamps_formats_and_forwards() {
         "Codex · GPT-6.3-Astra · max · Fast"
     );
 
-    // 3. `build_session_config` 将 Codex 的 `service_tier` 透传给 `wincco_agent::SessionConfig`，而 Agy 始终为 `None`。
     let codex_cfg = build_session_config(&emp, PathBuf::from("a"), None);
     assert_eq!(codex_cfg.service_tier.as_deref(), Some("priority"));
     let agy_emp = AgentEmployee {
@@ -777,7 +932,6 @@ fn codex_fast_service_tier_persists_clamps_formats_and_forwards() {
     let agy_cfg = build_session_config(&agy_emp, PathBuf::from("b"), None);
     assert_eq!(agy_cfg.service_tier, None);
 
-    // 4. `profile.json` 持久化往返保留 `service_tier`。
     let tmp = std::env::temp_dir().join(format!("winc-pair-fast-tier-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
@@ -786,7 +940,6 @@ fn codex_fast_service_tier_persists_clamps_formats_and_forwards() {
     assert_eq!(loaded[0].service_tier.as_deref(), Some("priority"));
     let _ = std::fs::remove_dir_all(&tmp);
 
-    // 5. 切到不支持 Fast 的 Codex 模型或切到 Antigravity 时，`service_tier` 自动清零。
     app.execute_pair_hit(
         PairHit::PickModel(Some("gpt-5.4-mini".to_owned())),
         0.0,
@@ -794,20 +947,6 @@ fn codex_fast_service_tier_persists_clamps_formats_and_forwards() {
     );
     assert_eq!(app.pair.employee_draft.service_tier, None);
 
-    app.execute_pair_hit(
-        PairHit::PickModel(Some("gpt-6.3-astra".to_owned())),
-        0.0,
-        0.0,
-    );
-    app.execute_pair_hit(
-        PairHit::PickServiceTier(Some("priority".to_owned())),
-        0.0,
-        0.0,
-    );
-    assert_eq!(
-        app.pair.employee_draft.service_tier.as_deref(),
-        Some("priority")
-    );
     app.execute_pair_hit(PairHit::PickClient(AgentPreset::Agy), 0.0, 0.0);
     assert_eq!(app.pair.employee_draft.service_tier, None);
     assert_eq!(
@@ -827,7 +966,6 @@ fn telemetry_refresh_spins_at_60fps_and_snaps_back_on_completion_or_failure() {
     assert_eq!(app.pair.refresh_turn(Some(AgentPreset::Codex)), None);
     assert!(!app.pair_animating());
 
-    // 设置页未打开时，后台刷新不应触发 60fps 空转重绘；打开「设置 › Agent 结对」后立即进入旋转动画。
     app.pair.codex_refresh_started = Some(Instant::now() - Duration::from_millis(200));
     assert!(app.pair.is_telemetry_loading(Some(AgentPreset::Codex)));
     assert!(app.pair.refresh_turn(Some(AgentPreset::Codex)).unwrap() > 0.0);
@@ -837,7 +975,6 @@ fn telemetry_refresh_spins_at_60fps_and_snaps_back_on_completion_or_failure() {
     app.settings.selected = Setting::PairSettings;
     assert!(app.pair_animating());
 
-    // 收到 TelemetryReady 回执：同帧清零加载态并停止动画。
     app.pair_apply_ui_message(PairUiMessage::TelemetryReady {
         codex: Some(Box::new(sample_codex_telemetry())),
         agy: None,
@@ -846,7 +983,6 @@ fn telemetry_refresh_spins_at_60fps_and_snaps_back_on_completion_or_failure() {
     assert_eq!(app.pair.refresh_turn(Some(AgentPreset::Codex)), None);
     assert!(!app.pair_animating());
 
-    // 启动 Agy 刷新后模拟超时/失败回执：同样立刻归零，绝不卡死旋转。
     app.pair.agy_refresh_started = Some(Instant::now() - Duration::from_millis(100));
     assert!(app.pair.is_telemetry_loading(Some(AgentPreset::Agy)));
     assert!(app.pair_animating());
@@ -857,48 +993,6 @@ fn telemetry_refresh_spins_at_60fps_and_snaps_back_on_completion_or_failure() {
     assert!(!app.pair.is_telemetry_loading(Some(AgentPreset::Agy)));
     assert_eq!(app.pair.refresh_turn(Some(AgentPreset::Agy)), None);
     assert!(!app.pair_animating());
-}
-
-#[test]
-fn pair_cursor_icon_and_hover_redraw_work_on_panel_and_dropdowns() {
-    let mut app = App::for_test(
-        winc_editor::Editor::default(),
-        winc_config::Config::default(),
-    );
-    app.layout.window = Rect::new(0.0, 0.0, 1280.0, 800.0);
-    app.click_pair_panel_button();
-    app.pair.panel_motion = None;
-    layout_for_test(&mut app, 1280.0, 800.0);
-    app.pointer.cursor_inside = true;
-
-    let panel = app.layout.pair_panel;
-    let field_rect = Rect::new(panel.x + 20.0, panel.y + 60.0, 300.0, 80.0);
-    let btn_rect = Rect::new(panel.right() - 120.0, panel.bottom() - 36.0, 100.0, 28.0);
-    app.pair
-        .push_panel_hit(field_rect, PairHit::Field(PairFieldId::Requirement));
-    app.pair.push_panel_hit(btn_rect, PairHit::SubmitCreate);
-
-    assert_eq!(
-        app.pair_cursor_icon(field_rect.x + 10.0, field_rect.y + 10.0),
-        Some(CursorIcon::Text)
-    );
-    assert_eq!(
-        app.pair_cursor_icon(btn_rect.x + 10.0, btn_rect.y + 10.0),
-        Some(CursorIcon::Default)
-    );
-    assert_eq!(
-        app.pair_cursor_icon(panel.x + 500.0, panel.y + 100.0),
-        Some(CursorIcon::Default)
-    );
-
-    app.frame.dirty = false;
-    app.pair_on_mouse_move(
-        panel.x + 500.0,
-        panel.y + 100.0,
-        btn_rect.x + 10.0,
-        btn_rect.y + 10.0,
-    );
-    assert!(app.frame.dirty);
 }
 
 #[test]

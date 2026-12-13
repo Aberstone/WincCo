@@ -345,17 +345,32 @@ impl App {
             return;
         }
 
-        // Agent 结对工作区浮层、底部面板分隔条拖动/双击复位与面板点击（低于设置与对话框，高于编辑区）。
-        if self.pair_panel_shown()
+        // Agent 结对窗口级开关、右侧面板 6px 竖向分隔条拖动/双击复位、时间线快速滚动条与面板点击（低于设置与对话框，高于编辑区）。
+        if button == MouseButton::Left
+            && !self.pair.workspace_modal_open()
+            && self.pair_enabled()
+            && self.layout.pair_button.contains(x, y)
+        {
+            self.click_pair_panel_button();
+            return;
+        }
+        if button == MouseButton::Left
+            && self.pair_panel_shown()
             && !self.pair.workspace_modal_open()
             && self.layout.pair_divider.contains(x, y)
         {
             if self.click_count(x, y) == 2 {
-                self.reset_pair_panel_height();
+                self.reset_pair_panel_width();
             } else {
-                let size = self.layout.pair_panel.h;
-                self.pointer.drag = Drag::PairPanelDivider { start: y, size };
+                let size = self.layout.pair_panel.w;
+                self.pointer.drag = Drag::PairPanelDivider { start: x, size };
             }
+            return;
+        }
+        if button == MouseButton::Left
+            && let Some(grab) = self.list_scrollbar_grab(Scrollbar::PairTimeline, x, y)
+        {
+            self.grab_scrollbar(Scrollbar::PairTimeline, grab);
             return;
         }
         if self.pair_handle_workspace_click(x, y, button) {
@@ -418,7 +433,10 @@ impl App {
             Target::Picker => {
                 self.click_picker(x, y);
             }
-            Target::Scrollbar(bar @ (Scrollbar::Picker | Scrollbar::SearchResults), grab) => {
+            Target::Scrollbar(
+                bar @ (Scrollbar::Picker | Scrollbar::SearchResults | Scrollbar::PairTimeline),
+                grab,
+            ) => {
                 self.grab_scrollbar(bar, grab);
             }
             Target::SearchDialog(part) => self.press_search_dialog(part, x, y),
@@ -441,6 +459,8 @@ impl App {
                 self.set_focus(Focus::Prompt);
                 self.click_field(x, y);
             }
+            Target::PairButton => self.click_pair_panel_button(),
+            Target::PairDivider => {}
             Target::Search => self.click_search(x, y),
             // 双击分隔条恢复默认宽度。
             Target::Splitter if self.click_count(x, y) == 2 => {

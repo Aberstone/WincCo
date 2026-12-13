@@ -699,8 +699,11 @@ fn draw_header(app: &mut App, frame: &mut Frame<'_>, card: Rect) {
     } else {
         tab_start
     };
+    let pair_btn = app.layout.pair_button;
     let controls = app.layout.controls;
-    let end = if controls.w > 0.0 && overlaps_header(controls) && controls.x < header.right() {
+    let end = if pair_btn.w > 0.0 && overlaps_header(pair_btn) && pair_btn.x < header.right() {
+        pair_btn.x - TAB_GAP
+    } else if controls.w > 0.0 && overlaps_header(controls) && controls.x < header.right() {
         controls.x - TAB_GAP
     } else {
         header.right()

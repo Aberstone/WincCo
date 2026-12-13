@@ -533,12 +533,9 @@ impl App {
         self.clamp_log_scroll();
     }
 
-    /// 最大化或还原面板（与 Agent 结对面板单拥有者互斥）。
+    /// 最大化或还原面板。
     pub(in crate::app) fn toggle_git_panel_full(&mut self) {
         self.git.panel.full = !self.git.panel.full;
-        if self.git.panel.full && self.pair.panel_full {
-            self.pair.panel_full = false;
-        }
         self.relayout();
         self.request_redraw();
     }
@@ -561,6 +558,19 @@ impl App {
         self.request_redraw();
     }
 
+    /// 返回底部终端面板当前是否处于可见状态（右侧终端不占用纵向高度预算）。
+    #[must_use]
+    fn bottom_terminal_visible(&self) -> bool {
+        use crate::app::terminal::Dock;
+        for dock in [Dock::Primary, Dock::Other] {
+            let (shown, on_right) = self.dock_shown(dock);
+            if shown > 0.0 && !on_right && self.terminal.fullscreen_dock().is_none() {
+                return true;
+            }
+        }
+        false
+    }
+
     /// 排版时放置面板：占窗口底部的整个宽度（侧栏和编辑区下方），侧栏和编辑区随之变矮；最大化
     /// 时铺满顶栏以下的部分，盖在侧栏和编辑区上面。编辑区放不下最矮的面板时不显示。显示、隐藏的
     /// 过渡中面板整个从状态栏后面滑上来、滑下去，侧栏和编辑区随露出的高度伸缩。
@@ -574,11 +584,6 @@ impl App {
         };
         let full = self.git.panel.full;
         let height = self.git.panel.height.unwrap_or(DEFAULT_HEIGHT);
-        let pair_open = self.pair_enabled()
-            && self.pair_panel_share() > 0.0
-            && !self.pair.tabs.is_empty()
-            && !self.pair.panel_full;
-        let pair_height = self.pair.panel_height;
         let term_bottom = self.bottom_terminal_visible();
         let term_height = self.terminal.height;
         let l = &mut self.layout;
@@ -599,40 +604,21 @@ impl App {
         if room < MIN_HEIGHT {
             return;
         }
-        // 当 Agent 结对面板或底部终端同时打开时，为它们预留最小高度，按超出最小高度的比例公平分配余量。
+        // 当底部终端同时打开时，与 Git 面板按超出最小高度的比例公平分配余量，确保编辑区保留 >= 120。
         let mut h = height.clamp(MIN_HEIGHT, room);
-        if pair_open || term_bottom {
-            let pair_min = if pair_open {
-                crate::app::pair::panel::PAIR_PANEL_MIN_HEIGHT + ISLAND_GAP
-            } else {
-                0.0
-            };
-            let pair_want = if pair_open {
-                pair_height
-                    .unwrap_or(crate::app::pair::panel::PAIR_PANEL_DEFAULT_HEIGHT)
-                    .max(crate::app::pair::panel::PAIR_PANEL_MIN_HEIGHT)
-                    + ISLAND_GAP
-            } else {
-                0.0
-            };
-            let term_min = if term_bottom {
-                crate::app::terminal::MIN_HEIGHT + ISLAND_GAP
-            } else {
-                0.0
-            };
-            let term_want = if term_bottom {
+        if term_bottom {
+            let term_min = crate::app::terminal::MIN_HEIGHT + ISLAND_GAP;
+            let term_want = {
                 let th = if term_height > 0.0 {
                     term_height
                 } else {
                     crate::app::terminal::DEFAULT_HEIGHT
                 };
                 th.max(crate::app::terminal::MIN_HEIGHT) + ISLAND_GAP
-            } else {
-                0.0
             };
             let budget = (l.editor.h - EDITOR_MIN).max(0.0);
-            let total_min = (MIN_HEIGHT + ISLAND_GAP) + pair_min + term_min;
-            let total_want = (h + ISLAND_GAP) + pair_want + term_want;
+            let total_min = (MIN_HEIGHT + ISLAND_GAP) + term_min;
+            let total_want = (h + ISLAND_GAP) + term_want;
             if total_want > budget && budget >= total_min {
                 let extra = budget - total_min;
                 let extra_want = (total_want - total_min).max(1.0);

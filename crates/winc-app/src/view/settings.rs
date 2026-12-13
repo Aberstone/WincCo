@@ -227,7 +227,7 @@ fn draw_nav_row(
         SettingsPage::Terminal => icons::console(frame, icon, p.text, layout.nav),
         SettingsPage::Remote => icons::remote(frame, icon, p.text, layout.nav),
         SettingsPage::Ai => icons::sparkle(frame, icon, p.text, layout.nav),
-        SettingsPage::Pair => super::pair::draw_pair_tab_icon(frame, icon, 0.9, p.text, layout.nav),
+        SettingsPage::Pair => icons::pair(frame, icon, p.text, layout.nav),
         SettingsPage::Modules => icons::modules(frame, icon, p.text, layout.nav),
         SettingsPage::Keys => icons::keyboard(frame, icon, p.text, layout.nav),
         SettingsPage::About => icons::about(frame, icon, p.text, layout.nav),

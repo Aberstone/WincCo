@@ -225,4 +225,8 @@ impl PairAgent for AgentSessionPairAdapter {
     fn is_turn_active(&self) -> bool {
         self.session.is_turn_active()
     }
+
+    fn shutdown(&mut self) {
+        self.session.shutdown();
+    }
 }

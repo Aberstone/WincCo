@@ -55,7 +55,7 @@ use workspace::sidebar::{
     draw_sidebar, draw_sidebar_button, draw_tree_overflow, draw_tree_overflow_closing,
     tree_overflow,
 };
-use workspace::top_bar::{draw_top_bar, draw_window_controls};
+use workspace::top_bar::{draw_pair_button, draw_top_bar, draw_window_controls};
 
 /// 新的结果还没有到达时，上一次的结果（搜索对话框的各处匹配、重新读取的日志）的不透明度。
 const STALE_ALPHA: f32 = 0.45;
@@ -192,10 +192,8 @@ pub fn draw(app: &mut App, frame: &mut Frame<'_>) {
         round_editor_corners(app, frame);
     }
     terminal::draw_terminal(app, frame);
-    // 最大化的 Git 或 Agent 结对面板盖在侧栏和编辑区上面：两者的圆角先修整好，面板再画在上面。
-    let git_full = app.git.panel.full && app.git_panel_shown();
-    let pair_full = app.pair.panel_full && app.pair_panel_shown();
-    let bottom_full = git_full || pair_full;
+    // 最大化的 Git 面板盖在侧栏和编辑区上面：两者的圆角先修整好，面板再画在上面。
+    let bottom_full = app.git.panel.full && app.git_panel_shown();
     if bottom_full {
         round_editor_corners(app, frame);
         if layout.sidebar.right() > 0.0 {
@@ -204,8 +202,9 @@ pub fn draw(app: &mut App, frame: &mut Frame<'_>) {
     }
     git::panel::draw_git_panel(app, frame);
     pair::panel::draw_pair_panel(app, frame);
-    // 侧栏开关和窗口按钮画在终端之上：面板在右边、最大化且侧栏收起时伸到它们下面。
+    // 侧栏开关、窗口级结对开关和窗口按钮画在所有岛之上（固定窗口坐标，收放动画期间原位不动）。
     draw_sidebar_button(app, frame);
+    draw_pair_button(app, frame);
     draw_window_controls(app, frame);
     draw_status(app, frame);
     draw_island_corners(app, frame, !covered && !bottom_full, !bottom_full);
@@ -356,6 +355,9 @@ fn draw_island_corners(app: &App, frame: &mut Frame<'_>, editor: bool, sidebar: 
         if card.h > 0.0 && card.w > 0.0 {
             round_island(app, frame, card);
         }
+    }
+    if l.pair_panel.w > 0.0 && l.pair_panel.h > 0.0 {
+        round_island(app, frame, l.pair_panel);
     }
     if l.git_panel.h > 0.0 {
         round_island(app, frame, l.git_panel);

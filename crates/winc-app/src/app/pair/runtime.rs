@@ -65,6 +65,7 @@ pub(crate) enum PairCommand {
         employee_a: Box<AgentEmployee>,
         employee_b: Box<AgentEmployee>,
         verify_command: Option<String>,
+        protected_paths: Vec<PathBuf>,
     },
     /// 用户在 Winc 编辑器中保存了某个任务 `dev-worktree/` 下的文件，立即触发 `ReplicaSite::Dev` 同步。
     NotifyDevSaved { task_id: u64, path: PathBuf },
@@ -93,13 +94,23 @@ pub(crate) enum PairCommand {
         task_id: u64,
         extra_prompt: Option<String>,
     },
-    /// 为指定任务创建单提交本地分支并清理沙盒。
+    /// 为指定任务创建单提交本地分支并尽力清理沙盒（`keep_dev_worktree = true` 时保留 `dev-worktree/` 供已打开标签继续访问）。
     DeliverBranch {
         task_id: u64,
+        target_branch: Option<String>,
         commit_message: String,
+        keep_dev_worktree: bool,
     },
-    /// 中止指定任务的结对会话并清理其独立沙盒。
-    Abort { task_id: u64 },
+    /// 中止指定任务的结对会话并尽力清理其独立沙盒。
+    Abort {
+        task_id: u64,
+        keep_dev_worktree: bool,
+    },
+    /// 在后台异步清理已退役且不再被任何活动标签/工作区引用的沙盒目录。
+    SweepRetired {
+        repo_root: PathBuf,
+        protected_paths: Vec<PathBuf>,
+    },
     /// 窗口退出时优雅终止所有后台任务与工作线程。
     Shutdown,
 }
@@ -298,6 +309,12 @@ fn run_worker(
     mut proxy: Option<WindowProxy>,
 ) {
     let mut running: HashMap<u64, RunningPair> = HashMap::new();
+    let mut known_repo_roots: Vec<PathBuf> = Vec::new();
+    let mut remember_repo = |root: &Path| {
+        if !known_repo_roots.iter().any(|p| p == root) {
+            known_repo_roots.push(root.to_path_buf());
+        }
+    };
 
     loop {
         let has_active = running
@@ -320,7 +337,11 @@ fn run_worker(
             match cmd {
                 PairCommand::Shutdown => {
                     for (_, active) in running.drain() {
+                        remember_repo(active.session.sandbox().repo_root());
                         let _ = active.session.cancel();
+                    }
+                    for repo_root in &known_repo_roots {
+                        let _ = PairSandbox::sweep_retired_sandboxes(repo_root, None, &[]);
                     }
                     break;
                 }
@@ -416,7 +437,11 @@ fn run_worker(
                     employee_a,
                     employee_b,
                     verify_command,
+                    protected_paths,
                 } => {
+                    remember_repo(&repo_root);
+                    let _ =
+                        PairSandbox::sweep_retired_sandboxes(&repo_root, None, &protected_paths);
                     if let Some(old) = running.remove(&task_id) {
                         let _ = old.session.cancel();
                     }
@@ -594,14 +619,21 @@ fn run_worker(
                 }
                 PairCommand::DeliverBranch {
                     task_id,
+                    target_branch,
                     commit_message,
+                    keep_dev_worktree,
                 } => {
-                    let outcome = running
-                        .get_mut(&task_id)
-                        .map(|active| active.session.try_deliver_branch(&commit_message));
+                    let outcome = running.get_mut(&task_id).map(|active| {
+                        active.session.try_deliver_branch_with_options(
+                            target_branch.as_deref(),
+                            &commit_message,
+                            keep_dev_worktree,
+                        )
+                    });
                     if let Some(result) = outcome {
                         match result {
                             Ok(delivered) => {
+                                remember_repo(&delivered.repo_root);
                                 let _ = running.remove(&task_id);
                                 emit_ui(
                                     &ui_tx,
@@ -613,12 +645,20 @@ fn run_worker(
                                 );
                             }
                             Err(err) => {
+                                let context = if matches!(
+                                    err,
+                                    wincco_pair::PairError::BranchAlreadyExists(_)
+                                ) {
+                                    "deliver-branch-exists"
+                                } else {
+                                    "deliver"
+                                };
                                 emit_ui(
                                     &ui_tx,
                                     &proxy,
                                     PairUiMessage::Error {
                                         task_id: Some(task_id),
-                                        context: "deliver",
+                                        context,
                                         message: err.to_string(),
                                     },
                                 );
@@ -626,16 +666,28 @@ fn run_worker(
                         }
                     }
                 }
-                PairCommand::Abort { task_id } => {
+                PairCommand::Abort {
+                    task_id,
+                    keep_dev_worktree,
+                } => {
                     if let Some(active) = running.remove(&task_id) {
                         let repo_root = active.session.sandbox().repo_root().to_path_buf();
-                        let _ = active.session.cancel();
+                        remember_repo(&repo_root);
+                        let _ = active.session.cancel_with_options(keep_dev_worktree);
                         emit_ui(
                             &ui_tx,
                             &proxy,
                             PairUiMessage::Aborted { task_id, repo_root },
                         );
                     }
+                }
+                PairCommand::SweepRetired {
+                    repo_root,
+                    protected_paths,
+                } => {
+                    remember_repo(&repo_root);
+                    let _ =
+                        PairSandbox::sweep_retired_sandboxes(&repo_root, None, &protected_paths);
                 }
             }
         }

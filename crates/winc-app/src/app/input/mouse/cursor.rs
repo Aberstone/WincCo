@@ -193,11 +193,8 @@ impl App {
             } else {
                 CursorIcon::ColResize
             }
-        } else if matches!(
-            self.pointer.drag,
-            Drag::GitPanelDivider { .. } | Drag::PairPanelDivider { .. }
-        ) || self.pointer.hover
-            == Hover::GitPanel(crate::app::git::panel::PanelHit::Divider)
+        } else if matches!(self.pointer.drag, Drag::GitPanelDivider { .. })
+            || self.pointer.hover == Hover::GitPanel(crate::app::git::panel::PanelHit::Divider)
         {
             CursorIcon::RowResize
         } else if let (Drag::TerminalDivider { dock, .. }, _) | (_, Hover::TerminalDivider(dock)) =
@@ -217,6 +214,7 @@ impl App {
         } else if matches!(
             self.pointer.drag,
             Drag::Splitter { .. }
+                | Drag::PairPanelDivider { .. }
                 | Drag::LogDivider { .. }
                 | Drag::LogBranches { .. }
                 | Drag::DiffFiles { .. }
@@ -224,6 +222,7 @@ impl App {
         ) || matches!(
             self.pointer.hover,
             Hover::Splitter
+                | Hover::PairDivider
                 | Hover::Log(crate::app::git::log::LogTarget::Divider)
                 | Hover::Log(crate::app::git::log::LogTarget::BranchesEdge)
                 | Hover::Log(crate::app::git::log::LogTarget::AuthorEdge)

@@ -111,11 +111,9 @@ pub(crate) enum PairModal {
     EffortPicker,
     /// 设置详情页内锚定下拉：Codex 服务加速档位（如 `默认` / `Fast`）。
     ServiceTierPicker,
-    /// 底部面板「发起结对」内锚定下拉：为指定席位选择 Agent（底部含 `+ 新建 Agent`）。
+    /// 右侧面板「发起结对」内锚定下拉：为指定席位选择 Agent（底部含 `+ 新建 Agent`）。
     AgentSlotDropdown(PairPeer),
-    /// 底部面板「实时结对」时间线窄栏下拉：筛选轨道（`全部` / `思考主导` / `实际编辑活动`）。
-    TimelineFilterDropdown,
-    /// 底部面板「实时结对」补充要求底栏下拉：选择接收人（`双方` / Agent A / Agent B）。
+    /// 右侧面板「实时结对」补充要求底栏下拉：选择接收人（`双方` / Agent A / Agent B）。
     RecipientDropdown,
     /// `560px` 模态框：添加需求文件（打开的标签 / 项目文件 / 本地文件）。
     FilePicker,
@@ -125,6 +123,8 @@ pub(crate) enum PairModal {
     SourcePreview(SourceKind),
     /// `560px` 模态框：只读查看当前任务的完整需求原文。
     RequirementPreview,
+    /// `460px` 模态框：只读查看当前任务 RGA CRDT 三副本自动收敛同步状态。
+    SyncStatus,
     /// `460px` 模态框：关闭运行中/待交付标签前的停止与清理确认。
     ConfirmCloseTab { task_id: u64, branch: String },
 }
@@ -149,7 +149,6 @@ impl PairModal {
                 | Self::EffortPicker
                 | Self::ServiceTierPicker
                 | Self::AgentSlotDropdown(_)
-                | Self::TimelineFilterDropdown
                 | Self::RecipientDropdown
         )
     }
@@ -176,9 +175,11 @@ pub(crate) enum PairFieldId {
     TargetBranch,
     /// 底部面板「发起结对」：验证命令。
     VerifyCommand,
-    /// 底部面板「实时结对」右栏：多行补充要求输入框。
+    /// 底部/右侧面板「实时结对」：多行补充要求输入框。
     Composer,
-    /// 底部面板「交付」：提交信息输入框。
+    /// 右侧面板「交付」：可编辑的目标分支输入框。
+    DeliveryBranch,
+    /// 右侧面板「交付」：提交信息输入框。
     CommitMessage,
     /// 设置详情页「Agent」：名称输入框。
     EmployeeName,
@@ -197,13 +198,9 @@ pub(crate) enum PairHit {
     Tab(u64),
     /// 底部面板标签栏：点击标签内 `×` 关闭该任务标签。
     CloseTab(u64),
-    /// 底部面板标签栏：点击 `+` 新建空白「新建结对」草稿标签。
+    /// 面板标签栏：点击 `+` 新建空白「新建结对」草稿标签。
     NewTab,
-    /// 底部面板标题栏右侧：最大化或还原面板。
-    MaximizePanel,
-    /// 底部面板标题栏右侧：隐藏面板（保留全部标签与后台会话）。
-    HidePanel,
-    /// 底部面板「结对 Agent」栏头：点击「管理」打开「设置 › Agent 结对」。
+    /// 面板「结对 Agent」栏头：点击「管理」打开「设置 › Agent 结对」。
     OpenPairSettings,
     /// 底部面板「发起结对」：打开席位 A/B 的 Agent 选择下拉菜单。
     OpenAgentSlotDropdown(PairPeer),
@@ -233,13 +230,15 @@ pub(crate) enum PairHit {
     RemoveSource(SourceKind),
     /// 提交创建结对表单。
     SubmitCreate,
-    /// 底部面板「实时结对」：点击伙伴行切换编辑器内跟随状态。
+    /// 面板「实时结对」：点击伙伴行切换编辑器内跟随状态。
     ToggleFollowPeer(PairPeer),
-    /// 底部面板「实时结对」：切换时间线轨道筛选器。
+    /// 面板「实时结对」：点击「✓ 已同步」打开只读 RGA CRDT 三副本同步状态弹窗。
+    OpenSyncStatus,
+    /// 面板「实时结对」：点击时间线标题旁「最新」按钮立即跳至底部并恢复粘底跟随。
+    TimelineJumpLatest,
+    /// 面板「实时结对」：切换时间线轨道筛选器。
     SetTimelineFilter(PairTimelineFilter),
-    /// 底部面板「实时结对」窄栏：打开时间线筛选下拉菜单。
-    OpenTimelineFilterDropdown,
-    /// 底部面板「实时结对」：移除当前活动编辑器选区芯片。
+    /// 面板「实时结对」：移除当前活动编辑器选区芯片。
     DismissSelectionChip,
     /// 底部面板「实时结对」：打开接收人下拉菜单。
     OpenRecipientDropdown,
@@ -475,14 +474,14 @@ impl Default for PairCreateForm {
 pub struct PairState {
     /// 后台工作线程句柄（懒启动）。
     pub(crate) runtime: Option<PairRuntimeHandle>,
-    /// 底部停靠面板是否展开。
+    /// 右侧停靠面板是否展开。
     pub(crate) panel_open: bool,
-    /// 用户拖动设置的面板高度（逻辑像素）；`None` 使用默认高度 `278.0`。
-    pub(crate) panel_height: Option<f32>,
-    /// 底部面板是否最大化（铺满 `top_bar.bottom()..status.y`，单拥有者互斥）。
-    pub(crate) panel_full: bool,
+    /// 用户拖动设置的右侧面板宽度（逻辑像素）；`None` 使用默认宽度 `392.0`。
+    pub(crate) panel_width: Option<f32>,
     /// 面板展开/收起平滑动画（起始露出比例与时钟）。
     pub(crate) panel_motion: Option<(f32, Clock)>,
+    /// 记录产生过退役沙盒的主仓库根目录，供关闭 `.pair/` 编辑器标签时异步清扫。
+    pub(crate) retired_repo_roots: Vec<PathBuf>,
     /// 底部面板管理的多张任务标签页。
     pub(crate) tabs: Vec<PairTaskTab>,
     /// 当前选中的任务标签 ID。
@@ -534,7 +533,6 @@ pub struct PairState {
     pub(crate) effort_row_rect: Rect,
     pub(crate) service_tier_row_rect: Rect,
     pub(crate) agent_slot_rects: [Rect; 2],
-    pub(crate) timeline_filter_rect: Rect,
     pub(crate) recipient_rect: Rect,
     /// 本帧记录的底部面板可点击区域（仅当面板可见且未被隐藏时收集）。
     pub(crate) panel_hits: Vec<(Rect, PairHit)>,
@@ -551,9 +549,9 @@ impl Default for PairState {
         Self {
             runtime: None,
             panel_open: false,
-            panel_height: None,
-            panel_full: false,
+            panel_width: None,
             panel_motion: None,
+            retired_repo_roots: Vec::new(),
             tabs: Vec::new(),
             active_tab_id: 0,
             next_tab_id: 1,
@@ -584,7 +582,6 @@ impl Default for PairState {
             effort_row_rect: Rect::default(),
             service_tier_row_rect: Rect::default(),
             agent_slot_rects: [Rect::default(); 2],
-            timeline_filter_rect: Rect::default(),
             recipient_rect: Rect::default(),
             panel_hits: Vec::new(),
             settings_hits: Vec::new(),
@@ -609,10 +606,11 @@ impl PairState {
         self.effort_row_rect = Rect::default();
         self.service_tier_row_rect = Rect::default();
         self.agent_slot_rects = [Rect::default(); 2];
-        self.timeline_filter_rect = Rect::default();
         self.recipient_rect = Rect::default();
         for tab in &mut self.tabs {
-            tab.col_viewport = [Rect::default(); 3];
+            tab.timeline_viewport = Rect::default();
+            tab.files_viewport = Rect::default();
+            tab.output_viewport = Rect::default();
             tab.body_viewport = Rect::default();
         }
     }
@@ -673,10 +671,17 @@ impl PairState {
         self.active_tab().and_then(|t| t.snapshot.as_ref())
     }
 
-    /// 返回是否存在任意一个尚未交付的活跃任务会话（供状态栏隐藏小圆点使用）。
+    /// 返回是否存在任意一个尚未交付的活跃或忙碌任务会话（供右上角按钮收起时的 4px 强调色圆点使用）。
     #[must_use]
+    pub(crate) fn has_active_or_busy_session(&self) -> bool {
+        self.tabs.iter().any(PairTaskTab::needs_close_confirmation)
+    }
+
+    /// 返回是否存在任意一个尚未交付的活跃任务会话（与 [`Self::has_active_or_busy_session`] 一致）。
+    #[must_use]
+    #[allow(dead_code)]
     pub(crate) fn has_active_session(&self) -> bool {
-        self.tabs.iter().any(PairTaskTab::has_undelivered_session)
+        self.has_active_or_busy_session()
     }
 
     /// 返回当前活动标签是否正在运行活跃结对会话。
@@ -741,6 +746,7 @@ impl PairState {
             PairFieldId::TargetBranch => self.active_tab_mut().map(|t| &mut t.form.target_branch),
             PairFieldId::VerifyCommand => self.active_tab_mut().map(|t| &mut t.form.verify_command),
             PairFieldId::Composer => self.active_tab_mut().map(|t| t.composer.field_mut()),
+            PairFieldId::DeliveryBranch => self.active_tab_mut().map(|t| &mut t.delivery_branch),
             PairFieldId::CommitMessage => self.active_tab_mut().map(|t| &mut t.commit_message),
             PairFieldId::FileFilter => self.active_tab_mut().map(|t| &mut t.form.file_filter),
             PairFieldId::IssueQuery => self.active_tab_mut().map(|t| &mut t.form.issue_query),
@@ -1269,7 +1275,6 @@ impl App {
         if !self.pair_enabled() {
             self.pair.modal = None;
             self.pair.panel_open = false;
-            self.pair.panel_full = false;
             self.pair.panel_motion = None;
             self.pair.follow.detach();
             if self.focus == Focus::Pair {
@@ -1637,7 +1642,6 @@ impl App {
         if self.settings.open {
             self.close_settings();
         }
-        self.restore_pair_panel_if_full();
         self.open_path(&soul_path);
         self.set_focus(Focus::Editor);
         self.request_redraw();
@@ -1939,6 +1943,115 @@ impl App {
         Some((repo, base))
     }
 
+    /// 生成不与本地已有分支、当前 `HEAD` 分支以及任意已打开结对标签冲突的可用目标分支名
+    /// （如 `feature/pair-task` -> `feature/pair-task-2` -> `feature/pair-task-3`）。
+    #[must_use]
+    pub(crate) fn next_available_pair_branch(&self, base: &str) -> String {
+        let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for b in &self.git.branches {
+            if !b.remote {
+                taken.insert(b.name.clone());
+            }
+        }
+        if let Some(winc_editor::git::Head::Branch(head)) =
+            self.git.status.as_ref().and_then(|s| s.head.as_ref())
+        {
+            taken.insert(head.clone());
+        }
+        for tab in &self.pair.tabs {
+            let form_b = tab.form.target_branch.text().trim();
+            if !form_b.is_empty() {
+                taken.insert(form_b.to_owned());
+            }
+            if let Some(snap) = &tab.snapshot {
+                taken.insert(snap.target_branch.clone());
+            }
+            let deliv_b = tab.delivery_branch.text().trim();
+            if !deliv_b.is_empty() {
+                taken.insert(deliv_b.to_owned());
+            }
+            if let Some(delivered) = &tab.delivered {
+                taken.insert(delivered.target_branch.clone());
+            }
+        }
+        if !taken.contains(base) {
+            return base.to_owned();
+        }
+        let mut n = 2usize;
+        loop {
+            let candidate = format!("{base}-{n}");
+            if !taken.contains(&candidate) {
+                return candidate;
+            }
+            n = n.saturating_add(1);
+        }
+    }
+
+    /// 收集当前窗口正在打开或监视的所有受保护路径（打开的编辑器文档与活动工作区根目录），
+    /// 供交付/中止判定 `keep_dev_worktree` 与后台异步退役清扫避让使用。
+    #[must_use]
+    pub(crate) fn pair_protected_paths(&self) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        for doc in &self.editor.documents {
+            if let Some(path) = doc.path.as_deref() {
+                paths.push(path.to_path_buf());
+            }
+        }
+        if let Some(root) = self.editor.root() {
+            paths.push(root.to_path_buf());
+        }
+        paths
+    }
+
+    /// 判断是否仍有打开的标签或当前工作区指向 `dev_worktree` 内部：若为真，则交付或取消时必须保留
+    /// `dev-worktree/` 并写入 `.winc-pair-retired` 墓碑，绝不破坏已打开的标签页。
+    #[must_use]
+    pub(crate) fn pair_should_keep_dev_worktree(&self, dev_worktree: &Path) -> bool {
+        let norm = |p: &Path| {
+            let s = p.to_string_lossy().replace('\\', "/");
+            let s = s.strip_prefix("//?/").unwrap_or(&s).trim_end_matches('/');
+            if cfg!(windows) {
+                s.to_ascii_lowercase()
+            } else {
+                s.to_owned()
+            }
+        };
+        let dev_norm = norm(dev_worktree);
+        if dev_norm.is_empty() {
+            return false;
+        }
+        self.pair_protected_paths().into_iter().any(|p| {
+            let pn = norm(&p);
+            pn == dev_norm
+                || pn
+                    .strip_prefix(&dev_norm)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    }
+
+    /// 当用户关闭位于 `.pair/` 内的编辑器标签时，触发后台异步清扫已退役且不再被引用的沙盒目录。
+    pub(in crate::app) fn pair_on_editor_tab_closed(&mut self, closed_path: &Path) {
+        let is_pair_path = closed_path
+            .components()
+            .any(|c| c.as_os_str() == std::ffi::OsStr::new(".pair"));
+        if !is_pair_path {
+            return;
+        }
+        let protected_paths = self.pair_protected_paths();
+        let mut roots = self.pair.retired_repo_roots.clone();
+        if let Some(root) = self.git.root.as_deref().or_else(|| self.editor.root())
+            && !roots.iter().any(|r| r == root)
+        {
+            roots.push(root.to_path_buf());
+        }
+        for repo_root in roots {
+            self.ensure_pair_runtime().send(PairCommand::SweepRetired {
+                repo_root,
+                protected_paths: protected_paths.clone(),
+            });
+        }
+    }
+
     /// 校验当前任务标签的「发起结对」表单并向后台线程发起启动请求。
     pub(in crate::app) fn submit_pair_create(&mut self) {
         self.pair_ensure_roster();
@@ -1996,6 +2109,7 @@ impl App {
         tab.busy = Some(PairBusy::Starting);
         tab.original_repo_root = Some(repo_root.clone());
 
+        let protected_paths = self.pair_protected_paths();
         self.ensure_pair_runtime().send(PairCommand::Start {
             task_id,
             repo_root,
@@ -2004,6 +2118,7 @@ impl App {
             employee_a: Box::new(employee_a),
             employee_b: Box::new(employee_b),
             verify_command,
+            protected_paths,
         });
         self.request_redraw();
     }
@@ -2135,15 +2250,20 @@ impl App {
                 }
             }
             PairUiMessage::GitHubIssueFetched { task_id, result } => {
+                let suggested = result.as_ref().ok().map(|detail| {
+                    self.next_available_pair_branch(&suggested_branch_for_issue(detail.number))
+                });
                 if let Some(tab) = self.pair.tab_by_id_mut(task_id) {
                     tab.form.issue_loading = false;
                     match result {
                         Ok(detail) => {
                             let cur_branch = tab.form.target_branch.text().trim();
-                            if cur_branch.is_empty() || cur_branch == "feature/pair-task" {
-                                tab.form
-                                    .target_branch
-                                    .set_text(&suggested_branch_for_issue(detail.number));
+                            if (cur_branch.is_empty()
+                                || cur_branch == "feature/pair-task"
+                                || cur_branch.starts_with("feature/pair-task-"))
+                                && let Some(branch) = suggested
+                            {
+                                tab.form.target_branch.set_text(&branch);
                             }
                             tab.form.selected_issue = Some(detail);
                             tab.form.issue_error = None;
@@ -2163,6 +2283,7 @@ impl App {
                     tab.busy = None;
                     tab.form.error = None;
                     tab.timeline_filter = PairTimelineFilter::All;
+                    tab.note_timeline_entries(&snapshot.timeline);
                     tab.snapshot = Some(*snapshot);
                     tab.delivered = None;
                 }
@@ -2178,6 +2299,7 @@ impl App {
             } => {
                 let is_active_tab = self.pair.active_tab_id == task_id;
                 if let Some(tab) = self.pair.tab_by_id_mut(task_id) {
+                    tab.note_timeline_entries(&snapshot.timeline);
                     tab.snapshot = Some(*snapshot);
                 }
                 if !dev_paths_changed.is_empty() {
@@ -2197,6 +2319,7 @@ impl App {
                     tab.delivery_error = None;
                     let mut snap = *snapshot;
                     snap.preview = Some(*preview);
+                    tab.delivery_branch.set_text(&snap.target_branch);
                     if tab.commit_message.text().trim().is_empty() {
                         tab.commit_message
                             .set_text(&format!("feat: complete {}", snap.target_branch));
@@ -2209,46 +2332,44 @@ impl App {
                 if let Some(tab) = self.pair.tab_by_id_mut(task_id) {
                     tab.busy = None;
                     tab.delivery_error = None;
+                    tab.note_timeline_entries(&snapshot.timeline);
                     tab.snapshot = Some(*snapshot);
                 }
             }
             PairUiMessage::Delivered { task_id, delivered } => {
                 let branch = delivered.target_branch.clone();
                 let sha = delivered.commit_oid.chars().take(7).collect::<String>();
-                let mut switch_back = None;
+                let repo_root = delivered.repo_root.clone();
+                if !self.pair.retired_repo_roots.iter().any(|r| r == &repo_root) {
+                    self.pair.retired_repo_roots.push(repo_root);
+                }
                 if let Some(tab) = self.pair.tab_by_id_mut(task_id) {
-                    if let Some(snap) = &tab.snapshot
-                        && self.editor.root() == Some(snap.dev_worktree.as_path())
-                    {
-                        switch_back = tab.original_repo_root.clone();
-                    }
                     tab.busy = None;
                     tab.delivery_error = None;
                     tab.delivered = Some(*delivered);
                     tab.snapshot = None;
                 }
-                if let Some(root) = switch_back {
-                    self.switch_folder(&root);
+                if self.pair.active_tab_id == task_id {
+                    self.pair.follow.reset();
                 }
+                // 严禁调用 `switch_folder`（会关闭用户已打开的标签与终端）：原位刷新 Git 状态与分支列表即可。
+                self.git_refresh();
                 self.notify(
                     NoticeKind::Info,
                     t!("pair-notice-delivered", branch = branch, sha = sha),
                 );
             }
             PairUiMessage::Aborted { task_id, repo_root } => {
-                let mut should_switch = false;
+                if !self.pair.retired_repo_roots.iter().any(|r| r == &repo_root) {
+                    self.pair.retired_repo_roots.push(repo_root);
+                }
                 if let Some(tab) = self.pair.tab_by_id_mut(task_id) {
-                    if let Some(snap) = &tab.snapshot
-                        && self.editor.root() == Some(snap.dev_worktree.as_path())
-                    {
-                        should_switch = true;
-                    }
                     tab.busy = None;
                     tab.snapshot = None;
                     tab.delivery_error = None;
                 }
-                if should_switch {
-                    self.switch_folder(&repo_root);
+                if self.pair.active_tab_id == task_id {
+                    self.pair.follow.reset();
                 }
                 self.notify(NoticeKind::Info, t!("pair-notice-aborted"));
             }
@@ -2263,6 +2384,13 @@ impl App {
                     tab.busy = None;
                     match context {
                         "start" => tab.form.error = Some(message),
+                        "deliver-branch-exists" => {
+                            tab.delivery_error = Some(message);
+                            if self.pair.active_tab_id == id && !self.settings.open {
+                                self.pair.active_field = PairFieldId::DeliveryBranch;
+                                self.set_focus(Focus::Pair);
+                            }
+                        }
                         "deliver" => tab.delivery_error = Some(message),
                         _ => self.notify(NoticeKind::Error, message),
                     }
@@ -2316,7 +2444,6 @@ impl App {
         if !abs.exists() {
             return;
         }
-        self.restore_pair_panel_if_full();
         let already_open = self
             .editor
             .active()
@@ -2411,7 +2538,7 @@ impl App {
             });
         }
         if self.pair_panel_shown() && self.layout.pair_divider.contains(x, y) {
-            return Some(CursorIcon::RowResize);
+            return Some(CursorIcon::ColResize);
         }
         if self.in_pair_panel(x, y) {
             let is_field = PairState::hit_index_in(&self.pair.panel_hits, x, y)
@@ -2562,13 +2689,12 @@ impl App {
         }
 
         // 2. 顶栏伙伴在场胶囊：点击切换 Follow Peer 模式。
-        if !self.pair.panel_full
-            && let Some(peer) = self
-                .pair
-                .top_bar_pills
-                .iter()
-                .find(|(rect, _)| rect.contains(x, y))
-                .map(|(_, p)| *p)
+        if let Some(peer) = self
+            .pair
+            .top_bar_pills
+            .iter()
+            .find(|(rect, _)| rect.contains(x, y))
+            .map(|(_, p)| *p)
         {
             self.pair_toggle_follow(peer);
             return true;
@@ -2607,8 +2733,6 @@ impl App {
             PairHit::NewTab => {
                 self.pair_new_tab();
             }
-            PairHit::MaximizePanel => self.toggle_pair_panel_full(),
-            PairHit::HidePanel => self.hide_pair_panel(),
             PairHit::OpenPairSettings => self.open_pair_settings(),
             PairHit::OpenAgentSlotDropdown(peer) => {
                 self.pair_ensure_roster();
@@ -2701,20 +2825,19 @@ impl App {
             }
             PairHit::SubmitCreate => self.submit_pair_create(),
             PairHit::ToggleFollowPeer(peer) => self.pair_toggle_follow(peer),
+            PairHit::OpenSyncStatus => {
+                self.pair.modal_scroll = 0.0;
+                self.pair.modal = Some(PairModal::SyncStatus);
+            }
+            PairHit::TimelineJumpLatest => {
+                if let Some(tab) = self.pair.active_tab_mut() {
+                    tab.jump_timeline_latest();
+                }
+            }
             PairHit::SetTimelineFilter(filter) => {
                 if let Some(tab) = self.pair.active_tab_mut() {
                     tab.timeline_filter = filter;
-                    tab.col_scroll[1] = 0.0;
                 }
-                if self.pair.modal == Some(PairModal::TimelineFilterDropdown) {
-                    self.pair.modal = None;
-                }
-            }
-            PairHit::OpenTimelineFilterDropdown => {
-                self.pair.modal_scroll = 0.0;
-                self.pair.dropdown_index = None;
-                self.pair.dropdown_anchor = self.pair.timeline_filter_rect;
-                self.pair.modal = Some(PairModal::TimelineFilterDropdown);
             }
             PairHit::DismissSelectionChip => {
                 if let Some(sel) = self.pair_active_selection()
@@ -2763,34 +2886,39 @@ impl App {
                 }
             }
             PairHit::DeliveryCommit => {
-                let commit_req = self.pair.active_tab_mut().and_then(|tab| {
-                    if tab.busy.is_some() || tab.snapshot.is_none() {
+                let prep = self.pair.active_tab().and_then(|tab| {
+                    let snap = tab.snapshot.as_ref()?;
+                    if tab.busy.is_some() {
                         return None;
                     }
+                    let branch_raw = tab.delivery_branch.text().trim().to_owned();
+                    let target_branch = (!branch_raw.is_empty()).then_some(branch_raw);
                     let raw = tab.commit_message.text().trim().to_owned();
+                    let effective_branch = target_branch
+                        .as_deref()
+                        .unwrap_or(snap.target_branch.as_str());
                     let msg = if raw.is_empty() {
-                        format!(
-                            "feat: complete {}",
-                            tab.snapshot
-                                .as_ref()
-                                .map_or("pair-task", |s| s.target_branch.as_str())
-                        )
+                        format!("feat: complete {effective_branch}")
                     } else {
                         raw
                     };
-                    tab.busy = Some(PairBusy::Delivering);
-                    tab.delivery_error = None;
-                    Some((tab.id, msg))
+                    Some((tab.id, snap.dev_worktree.clone(), target_branch, msg))
                 });
-                if let Some((task_id, commit_message)) = commit_req {
+                if let Some((task_id, dev_worktree, target_branch, commit_message)) = prep {
+                    let keep_dev_worktree = self.pair_should_keep_dev_worktree(&dev_worktree);
+                    if let Some(tab) = self.pair.tab_by_id_mut(task_id) {
+                        tab.busy = Some(PairBusy::Delivering);
+                        tab.delivery_error = None;
+                    }
                     self.ensure_pair_runtime().send(PairCommand::DeliverBranch {
                         task_id,
+                        target_branch,
                         commit_message,
+                        keep_dev_worktree,
                     });
                 }
             }
             PairHit::LocateDeliveredBranch => {
-                self.restore_pair_panel_if_full();
                 self.git_show_log();
             }
             PairHit::ConfirmCloseTab(task_id) => self.pair_confirm_close_tab(task_id),
@@ -3057,7 +3185,7 @@ impl App {
                     self.execute_pair_hit(PairHit::FetchIssueFromInput, 0.0, 0.0);
                     true
                 }
-                PairFieldId::CommitMessage if modal.is_none() => {
+                PairFieldId::DeliveryBranch | PairFieldId::CommitMessage if modal.is_none() => {
                     self.execute_pair_hit(PairHit::DeliveryCommit, 0.0, 0.0);
                     true
                 }
@@ -3092,7 +3220,7 @@ impl App {
             return true;
         }
 
-        // 3. 底部 Agent 结对面板三栏独立滚动。
+        // 3. 右侧 Agent 结对面板内局部滚动（多行框 -> 时间线粘底滚动 -> 文件列表 / 验证输出 -> 整列正文）。
         if self.in_pair_panel(x, y) {
             if self.pair.requirement_rect.contains(x, y)
                 && let Some(tab) = self.pair.active_tab_mut()
@@ -3104,20 +3232,34 @@ impl App {
             }
             if self.pair.composer_rect.contains(x, y)
                 && let Some(tab) = self.pair.active_tab_mut()
-                && tab.composer.line_count() > 3
+                && tab.composer.line_count() > 5
             {
                 tab.composer.scroll_vertical(dy);
                 self.request_redraw();
                 return true;
             }
             if let Some(tab) = self.pair.active_tab_mut() {
-                for col in 0..3 {
-                    if tab.col_viewport[col].contains(x, y) {
-                        let max = (tab.col_content_h[col] - tab.col_viewport[col].h).max(0.0);
-                        tab.col_scroll[col] = (tab.col_scroll[col] + dy).clamp(0.0, max);
-                        self.request_redraw();
-                        return true;
-                    }
+                if tab.timeline_viewport.contains(x, y) {
+                    let next = tab.timeline_state().scroll + dy;
+                    tab.set_timeline_scroll(next);
+                    self.request_redraw();
+                    return true;
+                }
+                if tab.files_viewport.contains(x, y)
+                    && tab.files_content_h > tab.files_viewport.h + 0.5
+                {
+                    let max = (tab.files_content_h - tab.files_viewport.h).max(0.0);
+                    tab.files_scroll = (tab.files_scroll + dy).clamp(0.0, max);
+                    self.request_redraw();
+                    return true;
+                }
+                if tab.output_viewport.contains(x, y)
+                    && tab.output_content_h > tab.output_viewport.h + 0.5
+                {
+                    let max = (tab.output_content_h - tab.output_viewport.h).max(0.0);
+                    tab.output_scroll = (tab.output_scroll + dy).clamp(0.0, max);
+                    self.request_redraw();
+                    return true;
                 }
                 if tab.body_viewport.contains(x, y) {
                     let max = (tab.body_content_h - tab.body_viewport.h).max(0.0);

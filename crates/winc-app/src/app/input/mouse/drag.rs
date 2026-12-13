@@ -235,7 +235,7 @@ impl App {
                 self.request_redraw();
             }
             Drag::GitPanelDivider { start, size } => self.drag_git_panel(size - (y - start)),
-            Drag::PairPanelDivider { start, size } => self.drag_pair_panel(size - (y - start)),
+            Drag::PairPanelDivider { start, size } => self.drag_pair_panel(size - (x - start)),
             Drag::TerminalDivider { dock, start, size } => {
                 // 向上（面板在右侧时向左）拖动使面板变大；按排版允许的范围限制后再记录，
                 // 使记录的尺寸等于绘制的尺寸。拖过编辑区最小尺寸的一半时吸附为最大化，往回拖
@@ -373,7 +373,7 @@ impl App {
                 self.request_redraw();
             }
             Drag::Scrollbar {
-                bar: bar @ (Scrollbar::Picker | Scrollbar::SearchResults),
+                bar: bar @ (Scrollbar::Picker | Scrollbar::SearchResults | Scrollbar::PairTimeline),
                 grab,
             } => self.drag_list_scrollbar(bar, y, grab),
             Drag::Scrollbar {
@@ -593,6 +593,10 @@ impl App {
                 self.overlays.picker.scroll = (scroll / PICKER_ROW).round() * PICKER_ROW;
             }
             Scrollbar::Picker => self.overlays.picker.scroll = scroll,
+            Scrollbar::PairTimeline => {
+                self.scroll_pair_timeline_to(scroll);
+                return;
+            }
             _ => self.search_dialog.scroll = scroll,
         }
         self.request_redraw();

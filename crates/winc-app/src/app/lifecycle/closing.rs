@@ -569,6 +569,13 @@ impl App {
             if closing && self.editor.workspace.is_none() && self.editor.documents.is_empty() {
                 self.remember_session();
             }
+            if closing {
+                for doc in &taken {
+                    if let Some(path) = doc.path.as_deref() {
+                        self.pair_on_editor_tab_closed(path);
+                    }
+                }
+            }
             self.relayout();
             self.request_redraw();
         }

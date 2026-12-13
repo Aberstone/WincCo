@@ -6,9 +6,11 @@
 pub(in crate::view) mod editor_overlay;
 pub(in crate::view) mod modal;
 pub(in crate::view) mod panel;
+#[cfg(test)]
+pub(crate) use panel::steering_card_height;
 pub(crate) mod top_bar;
 
-use cpui_render::{Color, Font, Frame, Rect, Stroke};
+use cpui_render::{Color, Font, Frame, Rect};
 use wincco_pair::PairPeer;
 
 use super::*;
@@ -85,30 +87,6 @@ pub(in crate::view) fn draw_inset_separator(
 ) {
     let line = Rect::new(group_rect.x + 14.0, y, (group_rect.w - 28.0).max(0.0), 1.0);
     frame.rect_clipped(line, 0.0, p.separator, clip);
-}
-
-/// 绘制「Agent 结对」16px 线性图标（双 Agent 协同轮廓，用于状态栏开关、设置分类栏与首次引导）。
-pub(in crate::view) fn draw_pair_tab_icon(
-    frame: &mut Frame<'_>,
-    center: (f32, f32),
-    scale: f32,
-    color: Color,
-    clip: Rect,
-) {
-    let (cx, cy) = center;
-    let s = scale;
-    let stroke = 1.25 * s;
-    let shapes = [
-        Stroke::Circle(cx - 2.9 * s, cy - 2.4 * s, 2.0 * s),
-        Stroke::Circle(cx + 2.9 * s, cy - 2.4 * s, 2.0 * s),
-        Stroke::Line(cx - 5.6 * s, cy + 4.4 * s, cx - 4.6 * s, cy + 1.4 * s),
-        Stroke::Line(cx - 4.6 * s, cy + 1.4 * s, cx - 1.2 * s, cy + 1.4 * s),
-        Stroke::Line(cx - 1.2 * s, cy + 1.4 * s, cx - 0.3 * s, cy + 4.4 * s),
-        Stroke::Line(cx + 0.3 * s, cy + 4.4 * s, cx + 1.2 * s, cy + 1.4 * s),
-        Stroke::Line(cx + 1.2 * s, cy + 1.4 * s, cx + 4.6 * s, cy + 1.4 * s),
-        Stroke::Line(cx + 4.6 * s, cy + 1.4 * s, cx + 5.6 * s, cy + 4.4 * s),
-    ];
-    frame.stroke(&shapes, stroke, color, clip);
 }
 
 /// 绘制主按钮或次按钮并记录点击命中。
@@ -221,6 +199,85 @@ pub(in crate::view) fn draw_pair_input(
     }
     record_hit(app, layer, rect.intersect(clip), PairHit::Field(field_id));
     caret
+}
+
+/// 绘制轻量化等宽单行输入值（对齐 `view/settings.rs::draw_field`）：
+/// - 常态：透明背景无独立深色框，右对齐等宽文字使用 `p.text_muted`（占位使用 `p.text_dim`）；
+/// - 悬停：值区铺 `R6` `p.editor_bg`，文字切换为 `p.text`；
+/// - 编辑：保留 `p.editor_bg`，外扩 `1.5px` 绘制 `p.accent` 焦点环（外圆角 `7.5`、内圆角 `6.0`），显示完整光标与选区。
+#[allow(clippy::too_many_arguments)]
+pub(in crate::view) fn draw_resting_mono_field(
+    app: &mut App,
+    frame: &mut Frame<'_>,
+    rect: Rect,
+    field_id: PairFieldId,
+    placeholder: &str,
+    inset_x: f32,
+    clip: Rect,
+    layer: HitLayer,
+) -> Option<Rect> {
+    let focused = app.focus == crate::app::Focus::Pair && app.pair.active_field == field_id;
+    let (mx, my) = app.pair_mouse_position();
+    let hovered = rect.contains(mx, my);
+    let accent = app.palette.accent;
+    let editor_bg = app.palette.editor_bg;
+    let text_col = app.palette.text;
+    let muted_col = app.palette.text_muted;
+    let dim_col = app.palette.text_dim;
+
+    if focused {
+        let ring = rect.inset(-1.5, -1.5);
+        frame.rect_clipped(ring, RADIUS_ROW + 1.5, accent, clip);
+        frame.rect_clipped(rect, RADIUS_ROW, editor_bg, clip);
+        let inner = rect.inset(inset_x, 2.0).intersect(clip);
+        let slot = app.pair.field_mut(field_id)?;
+        let mut field = std::mem::take(slot);
+        let caret = draw_bar_field(app, frame, inner, &mut field, placeholder, true);
+        if let Some(slot) = app.pair.field_mut(field_id) {
+            *slot = field;
+        }
+        if let Some(caret) = caret {
+            app.ime.cursor = Some(caret);
+        }
+        record_hit(app, layer, rect.intersect(clip), PairHit::Field(field_id));
+        return caret;
+    }
+
+    if hovered {
+        frame.rect_clipped(rect, RADIUS_ROW, editor_bg, clip);
+    }
+    let inner = rect.inset(inset_x, 0.0);
+    let value = app
+        .pair
+        .field_mut(field_id)
+        .map(|f| f.text().to_owned())
+        .unwrap_or_default();
+    let is_empty = value.is_empty();
+    let display = if is_empty { placeholder } else { &value };
+    let color = if is_empty {
+        dim_col
+    } else if hovered {
+        text_col
+    } else {
+        muted_col
+    };
+    let size = app.fonts.ui_small;
+    let shown = ellipsize(frame, display, size, inner.w.max(0.0));
+    let w = frame
+        .measure(Font::mono(size), &shown)
+        .min(inner.w.max(0.0));
+    let tx = (inner.right() - w).max(inner.x);
+    mono_label(
+        frame,
+        app,
+        size,
+        (tx, rect),
+        &shown,
+        color,
+        inner.intersect(clip),
+    );
+    record_hit(app, layer, rect.intersect(clip), PairHit::Field(field_id));
+    None
 }
 
 /// 绘制设置行内嵌输入框（未聚焦时贴合 `group_bg`，悬停或聚焦时切换为 `editor_bg` + `accent` 焦点圈）。

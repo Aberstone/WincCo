@@ -99,6 +99,8 @@ impl App {
         let l = &self.layout;
         let mut client = vec![
             l.sidebar_button,
+            l.pair_button,
+            l.pair_divider,
             l.terminal_divider,
             l.other_terminal_divider,
             l.split_divider,
@@ -111,8 +113,11 @@ impl App {
             client.extend(self.window_control_areas().map(|(r, _)| r));
         }
         client.extend(self.tab_bar_controls());
-        if self.pair_active() && !self.pair.panel_full {
+        if self.pair_active() {
             client.extend(self.pair.top_bar_pills.iter().map(|(r, _)| *r));
+        }
+        if self.pair_panel_shown() {
+            client.extend(self.pair.panel_hits.iter().map(|(r, _)| *r));
         }
         client.extend(self.background_tab_controls());
         client.extend(self.pane_divider_grips());
@@ -229,6 +234,7 @@ impl App {
                 | Target::MarkdownHandle(_)
                 | Target::Minimap
                 | Target::Splitter
+                | Target::PairDivider
                 | Target::TerminalDivider(_)
                 | Target::GitPanel(crate::app::git::panel::PanelHit::Divider)
                 | Target::OutlineDivider
@@ -302,6 +308,8 @@ impl App {
             Target::TreeTool(tool) => Hover::TreeTool(tool),
             Target::ProjectName => Hover::ProjectName,
             Target::SidebarButton => Hover::SidebarButton,
+            Target::PairButton => Hover::PairButton,
+            Target::PairDivider => Hover::PairDivider,
             Target::NewTab => Hover::NewTab,
             Target::TabList => Hover::TabList,
             Target::Preview(mode) => Hover::Preview(mode),
@@ -431,10 +439,20 @@ impl App {
         if let Some(control) = self.window_control_at(x, y) {
             return Target::WindowControl(control);
         }
+        if self.pair_enabled() && l.pair_button.contains(x, y) {
+            return Target::PairButton;
+        }
+        if self.pair_panel_shown() && !self.pair.workspace_modal_open() {
+            if l.pair_divider.contains(x, y) {
+                return Target::PairDivider;
+            }
+            if let Some(bar) = self.list_scrollbar_at(Scrollbar::PairTimeline, x, y) {
+                return bar;
+            }
+        }
         // 最大化的 Git 面板盖住了编辑区：编辑区里的补全、选区工具、改动卡片和冲突按钮在面板下面，
         // 不响应；提示条、快速打开面板和查找对话框仍在面板上面。
-        let under_panel = (self.git.panel.full && self.in_git_panel(x, y))
-            || (self.pair.panel_full && self.in_pair_panel(x, y));
+        let under_panel = self.git.panel.full && self.in_git_panel(x, y);
         // 链接地址的补全列表浮在文字上。
         if let Some(card) = self.hits.suggest_card
             && card.contains(x, y)
@@ -1168,6 +1186,10 @@ pub(super) enum Target {
     TreeTool(crate::layout::TreeTool),
     ProjectName,
     SidebarButton,
+    /// 窗口右上角固定的 Agent 结对开关按钮。
+    PairButton,
+    /// 右侧 Agent 结对面板左边缘的 6px 竖向分隔条。
+    PairDivider,
     NewTab,
     /// 标签栏无法容纳全部标签时显示在最右端的「⌄」。
     TabList,

@@ -49,8 +49,6 @@ pub enum StatusItem {
     ReadOnly,
     /// 有未经查看即收起的警告或出错时的提醒：点击列出最近的提示。
     Notices,
-    /// Agent 结对底部面板开关。
-    PairPanel,
 }
 
 /// 返回状态栏上显示的缩进文案，例如「空格: 4」「制表符长度: 4」。
@@ -77,9 +75,6 @@ impl App {
         }
         if item == StatusItem::GitPanel {
             return self.click_git_panel_button();
-        }
-        if item == StatusItem::PairPanel {
-            return self.click_pair_panel_button();
         }
         if item == StatusItem::Remote {
             return self.open_remote_status();
@@ -130,7 +125,6 @@ impl App {
                 | StatusItem::Terminal
                 | StatusItem::OtherTerminal
                 | StatusItem::GitPanel
-                | StatusItem::PairPanel
                 | StatusItem::Remote
                 | StatusItem::Notices
                 | StatusItem::Settings
