@@ -220,6 +220,8 @@ struct LiveWatcher {
 pub struct SyncEngine {
     roots: [PathBuf; 3],
     gitignore: Option<Gitignore>,
+    /// 当基线仓库本身未包含根目录 `CO-SOUL.md` 时，将该文件视为按员工注入的隔离设定文件并排除同步。
+    ignore_root_co_soul: bool,
     files: BTreeMap<PathBuf, TrackedFile>,
     pending_conflicts: BTreeMap<PathBuf, SyncConflict>,
     expected_deletions: HashMap<(ReplicaSite, PathBuf), bool>,
@@ -240,10 +242,12 @@ impl SyncEngine {
             sandbox.agent_b_dir().to_path_buf(),
         ];
         let gitignore = build_gitignore(&roots[0]);
+        let ignore_root_co_soul = !roots[0].join("CO-SOUL.md").exists();
 
         let mut engine = Self {
             roots,
             gitignore,
+            ignore_root_co_soul,
             files: BTreeMap::new(),
             pending_conflicts: BTreeMap::new(),
             expected_deletions: HashMap::new(),
@@ -252,6 +256,12 @@ impl SyncEngine {
         };
         engine.scan_initial_files()?;
         Ok(engine)
+    }
+
+    /// 返回基线仓库是否原本就在根目录跟踪了 `CO-SOUL.md`。
+    #[must_use]
+    pub const fn repo_has_root_co_soul(&self) -> bool {
+        !self.ignore_root_co_soul
     }
 
     /// 返回同步引擎的累计观测指标（回声抑制数、写回次数、冲突次数）。
@@ -292,6 +302,7 @@ impl SyncEngine {
         }
         let (tx, rx) = mpsc::channel();
         let watch_roots = self.roots.clone();
+        let ignore_root_co_soul = self.ignore_root_co_soul;
 
         let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
             let Ok(event) = res else {
@@ -309,6 +320,7 @@ impl SyncEngine {
                     if let Ok(rel) = path.strip_prefix(root)
                         && !rel.as_os_str().is_empty()
                         && !has_excluded_component(rel)
+                        && !(ignore_root_co_soul && is_root_co_soul(rel))
                     {
                         let _ = tx.send((site, rel.to_path_buf()));
                         break;
@@ -1050,9 +1062,12 @@ impl SyncEngine {
         None
     }
 
-    /// 判断相对路径是否属于应排除组件或命中 `.gitignore` 规则。
+    /// 判断相对路径是否属于应排除组件、按员工注入的 `CO-SOUL.md` 或命中 `.gitignore` 规则。
     fn is_ignored_rel_path(&self, rel: &Path) -> bool {
         if rel.as_os_str().is_empty() || has_excluded_component(rel) {
+            return true;
+        }
+        if self.ignore_root_co_soul && is_root_co_soul(rel) {
             return true;
         }
         if let Some(gi) = &self.gitignore {
@@ -1071,6 +1086,16 @@ impl SyncEngine {
     fn abs_path(&self, site: ReplicaSite, rel: &Path) -> PathBuf {
         self.roots[site_index(site)].join(rel)
     }
+}
+
+/// 判断规范化后的相对路径是否为仓库根目录下的 `CO-SOUL.md`（不区分大小写以兼容 Windows NTFS）。
+fn is_root_co_soul(rel: &Path) -> bool {
+    let mut components = rel.components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(name)), None)
+            if name.to_str().is_some_and(|s| s.eq_ignore_ascii_case("CO-SOUL.md"))
+    )
 }
 
 /// 为新创建的整个文件构造默认编辑范围与末尾光标位置。

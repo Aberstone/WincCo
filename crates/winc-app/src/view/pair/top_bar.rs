@@ -59,10 +59,9 @@ pub(in crate::view) fn draw_pair_top_bar_pills(app: &mut App, frame: &mut Frame<
     let following = app.pair.follow.following();
     let presences = app.pair.snapshot.as_ref().map(|s| s.presences.clone());
     let clip = app.layout.top_bar;
-    let p = &*app.palette;
-
     for (pill, label) in pills.pills.into_iter().zip([label_a, label_b]) {
-        let (peer_bg, _) = peer_colors(p, pill.peer);
+        let (peer_bg, _) = peer_colors(app, pill.peer);
+        let p = &*app.palette;
         let is_following = following == Some(pill.peer);
         let hovered = pill.rect.contains(mx, my);
         let active_dot = presences.as_ref().is_some_and(|ps| {

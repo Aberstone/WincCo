@@ -35,6 +35,9 @@ pub enum Pick {
     ImportSettings,
     /// 导入 VS Code 的 JSON 或 JSONC 主题文件。
     ImportTheme,
+    /// Agent 结对任务工作台：浏览并关联本地参考文档或代码文件。
+    #[allow(dead_code, reason = "供即将接入的新版 Agent 结对多来源需求工作台调用")]
+    PairAttachment,
 }
 
 impl Pick {

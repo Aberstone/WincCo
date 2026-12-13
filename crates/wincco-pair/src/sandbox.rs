@@ -40,8 +40,9 @@ const REPOSITORY_ENV: [&str; 13] = [
 ];
 
 /// 复制副本和实时同步时始终排除的目录或特殊文件名。
-pub(crate) const EXCLUDED_NAMES: [&str; 7] = [
+pub(crate) const EXCLUDED_NAMES: [&str; 8] = [
     ".git",
+    ".wincco",
     "target",
     "node_modules",
     ".venv",

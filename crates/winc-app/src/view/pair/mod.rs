@@ -14,18 +14,11 @@ use wincco_pair::PairPeer;
 use super::*;
 use crate::app::pair::{PairFieldId, PairHit};
 
-/// Agent A 在 `Palette::badges` 中的蓝色索引（深浅 16 套主题自适应）。
-const AGENT_A_BADGE_INDEX: usize = 5;
-/// Agent B 在 `Palette::badges` 中的青绿/翡翠色索引（深浅 16 套主题自适应）。
-const AGENT_B_BADGE_INDEX: usize = 4;
-
-/// 返回指定伙伴在当前主题 [`Palette`] 下的 `(胶囊底色/强调色, 胶囊文字色)`。
+/// 返回指定伙伴在当前主题 [`Palette`] 下的 `(胶囊底色/强调色, 胶囊文字色)`（优先采用员工自定义徽章色）。
 #[must_use]
-pub(in crate::view) fn peer_colors(p: &Palette, peer: PairPeer) -> (Color, Color) {
-    let idx = match peer {
-        PairPeer::AgentA => AGENT_A_BADGE_INDEX,
-        PairPeer::AgentB => AGENT_B_BADGE_INDEX,
-    };
+pub(in crate::view) fn peer_colors(app: &App, peer: PairPeer) -> (Color, Color) {
+    let p = &*app.palette;
+    let idx = app.pair.peer_badge_index(peer);
     p.badges[idx % p.badges.len()]
 }
 
@@ -122,7 +115,13 @@ pub(in crate::view) fn draw_pair_input(
 
     let inner = rect.inset(8.0, 2.0).intersect(clip);
     let mut field = std::mem::take(app.pair.field_mut(field_id));
-    let caret = draw_bar_field(app, frame, inner, &mut field, placeholder, focused);
+    let caret = if field.is_multiline() {
+        let area = rect.inset(8.0, 6.0).intersect(clip);
+        let wrap = wrap_area_field(app, frame, area.w.max(16.0), &mut field, focused);
+        draw_area_field(app, frame, area, &mut field, wrap, placeholder, focused)
+    } else {
+        draw_bar_field(app, frame, inner, &mut field, placeholder, focused)
+    };
     *app.pair.field_mut(field_id) = field;
     if let Some(caret) = caret {
         app.ime.cursor = Some(caret);

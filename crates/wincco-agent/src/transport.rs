@@ -289,6 +289,84 @@ pub(crate) fn run_command_with_timeout(
     Ok((status, String::from_utf8_lossy(&combined).into_owned()))
 }
 
+/// 为短命遥测命令（如 `agy usage --json`、`agy models`）执行带超时的分流输出采集，
+/// 分别返回 `(exit_status, stdout, stderr)`。
+///
+/// # Errors
+///
+/// 当命令无法启动、等待超时或管道读取失败时返回错误。
+pub(crate) fn run_command_capture_streams(
+    program: &Path,
+    args: &[String],
+    cwd: Option<&Path>,
+    env_overrides: &[(String, String)],
+    timeout: Duration,
+) -> Result<(ExitStatus, String, String), AgentError> {
+    let mut cmd = build_command(program, args, cwd, env_overrides);
+    configure_background_process(&mut cmd);
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    #[cfg(windows)]
+    let job = job_for(&child);
+
+    let stdout_handle = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            kill_child_and_job(&mut child, {
+                #[cfg(windows)]
+                {
+                    job.as_ref()
+                }
+                #[cfg(not(windows))]
+                {
+                    ()
+                }
+            });
+            let _ = child.wait();
+            return Err(AgentError::Timeout(format!(
+                "命令 {:?} {:?} 执行超过 {}s",
+                program,
+                args,
+                timeout.as_secs()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    };
+
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
+
+    Ok((status, stdout, stderr))
+}
+
 #[cfg(windows)]
 #[allow(unsafe_code, reason = "超时后通过作业对象终止探测子进程树")]
 fn kill_child_and_job(child: &mut Child, job: Option<&std::os::windows::io::OwnedHandle>) {

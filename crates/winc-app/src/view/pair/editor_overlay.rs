@@ -27,12 +27,11 @@ pub(in crate::view) fn draw_pair_editor_overlay(app: &App, frame: &mut Frame<'_>
         return;
     }
 
-    let p = &*app.palette;
     let layout = app.layout;
 
     // 1. 若开启了「Follow Peer」跟随模式，先在编辑区卡片外缘绘制 1.5px 伙伴色圆角环。
     if let Some(followed) = app.pair.follow.following() {
-        let (ring_color, _) = peer_colors(p, followed);
+        let (ring_color, _) = peer_colors(app, followed);
         draw_follow_ring(frame, layout.editor, ring_color);
     }
 
@@ -65,7 +64,7 @@ pub(in crate::view) fn draw_pair_editor_overlay(app: &App, frame: &mut Frame<'_>
         if presence.active_file.as_deref() != Some(rel_path.as_path()) {
             continue;
         }
-        let (peer_bg, _) = peer_colors(p, presence.peer);
+        let (peer_bg, _) = peer_colors(app, presence.peer);
         let opacity = app.pair.follow.opacity_for(presence, now);
 
         // 2. 活跃编辑行半透明底色跨度 + 装订线左缘 3px 彩色竖条。
@@ -141,7 +140,7 @@ pub(in crate::view) fn draw_pair_editor_overlay(app: &App, frame: &mut Frame<'_>
     // 4. 统一排布并绘制不重叠的悬浮圆角名牌胶囊。
     let placements = layout_peer_flags(&anchors, layout.text);
     for (placement, (presence, opacity, label)) in placements.into_iter().zip(anchor_meta) {
-        let (peer_bg, peer_fg) = peer_colors(p, presence.peer);
+        let (peer_bg, peer_fg) = peer_colors(app, presence.peer);
         let bg = peer_bg.alpha(opacity);
         let fg = peer_fg.alpha(opacity);
         frame.rect_clipped(placement.rect, RADIUS_ROW, bg, layout.text);
@@ -180,7 +179,6 @@ pub(in crate::view) fn draw_pair_scrollbar_ticks(
         return;
     }
 
-    let p = &*app.palette;
     for presence in presences {
         if presence.active_file.as_deref() != Some(rel_path.as_path()) {
             continue;
@@ -190,7 +188,7 @@ pub(in crate::view) fn draw_pair_scrollbar_ticks(
         };
         let line = line_1.saturating_sub(1).min(line_count.saturating_sub(1));
         let row = doc.row_of(line);
-        let (color, _) = peer_colors(p, presence.peer);
+        let (color, _) = peer_colors(app, presence.peer);
         ruler.line(frame, row, color);
     }
 }

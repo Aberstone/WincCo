@@ -11,12 +11,19 @@ use std::thread;
 use std::time::Duration;
 
 use super::adapter::{AgentPreset, AgentSessionPairAdapter};
+use super::roster::{
+    AgentEmployee, CO_SOUL_FILE_NAME, build_employee_system_prompt, inject_workspace_files,
+};
+use super::sources::{
+    GitHubIssueDetail, GitHubIssueSummary, fetch_github_issue, list_github_issues,
+};
 use crate::app::UserEvent;
 use crate::winc::WindowProxy;
+use wincco_agent::{HarnessTelemetry, query_all_telemetry};
 use wincco_pair::{
-    DeliveredBranch, DeliveryPreview, DualTrackState, PairPeer, PairSandbox, PairSession,
-    PairSessionConfig, PairSessionState, PeerPresence, ReplicaSite, SelectionContext, SyncOutcome,
-    TargetPeer, TimelineEntry,
+    DeliveredBranch, DeliveryPreview, DualTrackState, PairSandbox, PairSession, PairSessionConfig,
+    PairSessionState, PeerPresence, ReplicaSite, SelectionContext, SyncOutcome, TargetPeer,
+    TimelineEntry,
 };
 
 /// 活跃会话期间后台轮询文件监视器与事件流的周期（毫秒）。
@@ -24,13 +31,22 @@ const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// 界面线程下发给结对后台线程的指令。
 pub(crate) enum PairCommand {
-    /// 创建三目录沙盒、启动双智能体并开启结对会话。
+    /// 后台刷新本机 Codex 与 Antigravity 的实时订阅、配额与模型遥测。
+    RefreshTelemetry,
+    /// 后台列出当前 GitHub 仓库的开放 Issue 列表。
+    ListGitHubIssues { repo_root: PathBuf },
+    /// 后台拉取指定 GitHub Issue 的完整正文与评论。
+    FetchGitHubIssue {
+        repo_root: PathBuf,
+        reference: String,
+    },
+    /// 创建三目录沙盒、注入两位员工的 `CO-SOUL.md` 与任务书，启动双智能体并开启结对会话。
     Start {
         repo_root: PathBuf,
         target_branch: String,
         requirement: String,
-        agent_a: AgentPreset,
-        agent_b: AgentPreset,
+        employee_a: Box<AgentEmployee>,
+        employee_b: Box<AgentEmployee>,
         verify_command: Option<String>,
     },
     /// 用户在 Winc 编辑器中保存了 `dev-worktree/` 下的文件，立即触发 `ReplicaSite::Dev` 同步。
@@ -69,9 +85,21 @@ pub(crate) struct PairSnapshot {
     pub(crate) base_oid: String,
     /// 目标本地分支名。
     pub(crate) target_branch: String,
-    /// 两位伙伴的预设类型。
+    /// 两位伙伴的员工档案展示元数据。
+    pub(crate) agent_a_name: String,
+    #[allow(dead_code, reason = "供即将接入的新版 Agent 结对视图展示员工角色定位")]
+    pub(crate) agent_a_role: String,
+    pub(crate) agent_a_badge: usize,
     pub(crate) agent_a_preset: AgentPreset,
+    #[allow(dead_code, reason = "供即将接入的新版 Agent 结对视图展示员工固定模型")]
+    pub(crate) agent_a_model: Option<String>,
+    pub(crate) agent_b_name: String,
+    #[allow(dead_code, reason = "供即将接入的新版 Agent 结对视图展示员工角色定位")]
+    pub(crate) agent_b_role: String,
+    pub(crate) agent_b_badge: usize,
     pub(crate) agent_b_preset: AgentPreset,
+    #[allow(dead_code, reason = "供即将接入的新版 Agent 结对视图展示员工固定模型")]
+    pub(crate) agent_b_model: Option<String>,
     /// 当前会话生命周期状态。
     pub(crate) state: PairSessionState,
     /// 双轨实时状态（思考主导 + 实际编辑）。
@@ -86,6 +114,15 @@ pub(crate) struct PairSnapshot {
 
 /// 后台线程发回界面线程的通知消息。
 pub(crate) enum PairUiMessage {
+    /// 本机 Codex 与 Antigravity 实时订阅/配额/模型遥测结果已就绪。
+    TelemetryReady {
+        codex: Box<HarnessTelemetry>,
+        agy: Box<HarnessTelemetry>,
+    },
+    /// 当前仓库开放 GitHub Issue 列表已拉取。
+    GitHubIssuesListed(Result<Vec<GitHubIssueSummary>, String>),
+    /// 单个 GitHub Issue 详情已拉取。
+    GitHubIssueFetched(Result<GitHubIssueDetail, String>),
     /// 结对会话已成功启动，附带初始快照。
     Started(Box<PairSnapshot>),
     /// 会话状态、时间线、双轨或在场状态更新，附带新同步写入 `dev-worktree/` 的绝对路径列表。
@@ -157,8 +194,8 @@ impl Drop for PairRuntimeHandle {
 /// 后台运行中的活动会话包装。
 struct RunningPair {
     session: PairSession,
-    agent_a_preset: AgentPreset,
-    agent_b_preset: AgentPreset,
+    employee_a: AgentEmployee,
+    employee_b: AgentEmployee,
     last_timeline_len: usize,
     last_presences: [PeerPresence; 2],
     last_dual_track: DualTrackState,
@@ -172,8 +209,16 @@ impl RunningPair {
             dev_worktree: self.session.sandbox().dev_worktree().to_path_buf(),
             base_oid: self.session.sandbox().base_oid().to_owned(),
             target_branch: self.session.sandbox().target_branch().to_owned(),
-            agent_a_preset: self.agent_a_preset,
-            agent_b_preset: self.agent_b_preset,
+            agent_a_name: self.employee_a.display_name().to_owned(),
+            agent_a_role: self.employee_a.role_title.clone(),
+            agent_a_badge: self.employee_a.badge_index,
+            agent_a_preset: self.employee_a.harness,
+            agent_a_model: self.employee_a.model.clone(),
+            agent_b_name: self.employee_b.display_name().to_owned(),
+            agent_b_role: self.employee_b.role_title.clone(),
+            agent_b_badge: self.employee_b.badge_index,
+            agent_b_preset: self.employee_b.harness,
+            agent_b_model: self.employee_b.model.clone(),
             state: self.session.state(),
             dual_track: self.session.dual_track().clone(),
             presences: [pa.clone(), pb.clone()],
@@ -243,12 +288,52 @@ fn run_worker(
                     }
                     break;
                 }
+                PairCommand::RefreshTelemetry => {
+                    let ui_tx = ui_tx.clone();
+                    let proxy = proxy.clone();
+                    let _ = thread::Builder::new()
+                        .name("wincco-telemetry".to_owned())
+                        .spawn(move || {
+                            let (codex, agy) = query_all_telemetry(&[]);
+                            emit_ui(
+                                &ui_tx,
+                                &proxy,
+                                PairUiMessage::TelemetryReady {
+                                    codex: Box::new(codex),
+                                    agy: Box::new(agy),
+                                },
+                            );
+                        });
+                }
+                PairCommand::ListGitHubIssues { repo_root } => {
+                    let ui_tx = ui_tx.clone();
+                    let proxy = proxy.clone();
+                    let _ = thread::Builder::new()
+                        .name("wincco-gh-list".to_owned())
+                        .spawn(move || {
+                            let res = list_github_issues(&repo_root);
+                            emit_ui(&ui_tx, &proxy, PairUiMessage::GitHubIssuesListed(res));
+                        });
+                }
+                PairCommand::FetchGitHubIssue {
+                    repo_root,
+                    reference,
+                } => {
+                    let ui_tx = ui_tx.clone();
+                    let proxy = proxy.clone();
+                    let _ = thread::Builder::new()
+                        .name("wincco-gh-view".to_owned())
+                        .spawn(move || {
+                            let res = fetch_github_issue(&repo_root, &reference);
+                            emit_ui(&ui_tx, &proxy, PairUiMessage::GitHubIssueFetched(res));
+                        });
+                }
                 PairCommand::Start {
                     repo_root,
                     target_branch,
                     requirement,
-                    agent_a,
-                    agent_b,
+                    employee_a,
+                    employee_b,
                     verify_command,
                 } => {
                     if let Some(old) = running.take() {
@@ -258,8 +343,8 @@ fn run_worker(
                         &repo_root,
                         &target_branch,
                         requirement,
-                        agent_a,
-                        agent_b,
+                        *employee_a,
+                        *employee_b,
                         verify_command,
                         &wake_tx,
                         &proxy,
@@ -447,19 +532,45 @@ fn run_worker(
     }
 }
 
-/// 创建沙盒、启动双智能体并启动三向实时监视。
-#[allow(clippy::too_many_arguments)]
+/// 创建沙盒、物理注入两位员工的 `CO-SOUL.md` 与任务书、启动双智能体并开启三向实时监视。
+#[allow(
+    clippy::too_many_arguments,
+    clippy::disallowed_methods,
+    reason = "结对沙盒目录位于本机临时/工作区外侧，需在启动子进程前检查基线 CO-SOUL.md 并写入隔离设定"
+)]
 fn start_pair_session(
     repo_root: &Path,
     target_branch: &str,
     requirement: String,
-    agent_a_preset: AgentPreset,
-    agent_b_preset: AgentPreset,
+    employee_a: AgentEmployee,
+    employee_b: AgentEmployee,
     verify_command: Option<String>,
     wake_tx: &Sender<PairCommand>,
     proxy: &Option<WindowProxy>,
 ) -> Result<RunningPair, wincco_pair::PairError> {
     let sandbox = PairSandbox::create(repo_root, None, target_branch, None)?;
+    let repo_has_root_co_soul = sandbox.dev_worktree().join(CO_SOUL_FILE_NAME).exists();
+
+    if let Err(err) = inject_workspace_files(
+        sandbox.agent_a_dir(),
+        &employee_a,
+        &requirement,
+        repo_has_root_co_soul,
+    )
+    .and_then(|()| {
+        inject_workspace_files(
+            sandbox.agent_b_dir(),
+            &employee_b,
+            &requirement,
+            repo_has_root_co_soul,
+        )
+    }) {
+        let _ = sandbox.cleanup();
+        return Err(wincco_pair::PairError::Io {
+            context: "注入员工 CO-SOUL.md 失败".to_owned(),
+            source: err,
+        });
+    }
 
     let make_wake = |wake_tx: Sender<PairCommand>, proxy: Option<WindowProxy>| {
         Arc::new(move || {
@@ -476,10 +587,13 @@ fn start_pair_session(
         })
     };
 
+    let prompt_a = build_employee_system_prompt(&employee_a, repo_has_root_co_soul);
+    let prompt_b = build_employee_system_prompt(&employee_b, repo_has_root_co_soul);
+
     let agent_a = match AgentSessionPairAdapter::spawn(
-        PairPeer::AgentA,
-        agent_a_preset,
+        &employee_a,
         sandbox.agent_a_dir().to_path_buf(),
+        Some(prompt_a),
         Some(make_wake(wake_tx.clone(), proxy.clone())),
         Some(make_file_cb(wake_tx.clone())),
     ) {
@@ -491,9 +605,9 @@ fn start_pair_session(
     };
 
     let agent_b = match AgentSessionPairAdapter::spawn(
-        PairPeer::AgentB,
-        agent_b_preset,
+        &employee_b,
         sandbox.agent_b_dir().to_path_buf(),
+        Some(prompt_b),
         Some(make_wake(wake_tx.clone(), proxy.clone())),
         Some(make_file_cb(wake_tx.clone())),
     ) {
@@ -506,8 +620,8 @@ fn start_pair_session(
     };
 
     let mut config = PairSessionConfig::new(requirement);
-    config.agent_a_label = agent_a_preset.peer_badge_label(PairPeer::AgentA);
-    config.agent_b_label = agent_b_preset.peer_badge_label(PairPeer::AgentB);
+    config.agent_a_label = employee_a.full_label();
+    config.agent_b_label = employee_b.full_label();
     config.test_command = verify_command.filter(|cmd| !cmd.trim().is_empty());
 
     let mut session = PairSession::start(sandbox, Box::new(agent_a), Box::new(agent_b), config)?;
@@ -520,8 +634,8 @@ fn start_pair_session(
     let conflict_len = session.conflicts().len();
     Ok(RunningPair {
         session,
-        agent_a_preset,
-        agent_b_preset,
+        employee_a,
+        employee_b,
         last_timeline_len: timeline_len,
         last_presences: presences,
         last_dual_track: dual_track,

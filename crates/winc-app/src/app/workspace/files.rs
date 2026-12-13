@@ -1116,6 +1116,7 @@ impl App {
             | Pick::OpenProject
             | Pick::ImportSettings
             | Pick::ImportTheme
+            | Pick::PairAttachment
             | Pick::Download(_) => (String::new(), None),
         };
 
@@ -1141,6 +1142,11 @@ impl App {
                     files: true,
                     dir: None,
                     types: SETTINGS_EXTENSIONS,
+                },
+                Pick::PairAttachment => Panel::Open {
+                    files: true,
+                    dir: None,
+                    types: &[],
                 },
                 Pick::OpenFolder
                 | Pick::FolderOf(_)
@@ -1173,7 +1179,7 @@ impl App {
             use crate::portal::Choose;
             // 门户的面板只能选文件或者只能选目录：「打开…」选文件，目录从「打开目录…」选。
             let (choose, title) = match &kind {
-                Pick::Open | Pick::BackgroundImage => {
+                Pick::Open | Pick::BackgroundImage | Pick::PairAttachment => {
                     let choose = Choose::Open {
                         directory: false,
                         dir: None,
@@ -1283,6 +1289,7 @@ impl App {
                 Pick::ExportSettings => t!("cmd-export-settings"),
                 Pick::ImportTheme => t!("theme-import-file"),
                 Pick::ImportSettings => t!("cmd-import-settings"),
+                Pick::PairAttachment => t!("cmd-open-file"),
                 Pick::Download(_) => t!("menu-download"),
             };
             // 对话框的标题不带省略号；打开期间窗口不响应（`DialogOwner`）。
@@ -1322,7 +1329,8 @@ impl App {
                     | Pick::KeyFile
                     | Pick::OpenProject
                     | Pick::ImportTheme
-                    | Pick::ImportSettings => dialog.pick_file(),
+                    | Pick::ImportSettings
+                    | Pick::PairAttachment => dialog.pick_file(),
                     Pick::OpenFolder
                     | Pick::FolderOf(_)
                     | Pick::WslFolder(_)
@@ -1383,7 +1391,8 @@ impl App {
             | Pick::OpenProject
             | Pick::ExportSettings
             | Pick::ImportTheme
-            | Pick::ImportSettings => None,
+            | Pick::ImportSettings
+            | Pick::PairAttachment => None,
         };
 
         let Some(path) = path else { return };
@@ -1401,6 +1410,7 @@ impl App {
             Pick::ExportSettings => self.export_settings(&path),
             Pick::ImportTheme => self.preview_theme_import(&path, None),
             Pick::ImportSettings => self.import_settings(&path),
+            Pick::PairAttachment => self.pair_attach_file(&path),
             Pick::SaveAs(id) => {
                 if self.save_picked(id, path)
                     && let Some(prompt) = continuation

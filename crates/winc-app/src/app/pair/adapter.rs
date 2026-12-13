@@ -12,6 +12,8 @@ use wincco_agent::{
 };
 use wincco_pair::{PairAgent, PairAgentEvent, PairError, PairPeer};
 
+use super::roster::AgentEmployee;
+
 /// 结对创建界面中可选的原生智能体预设。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AgentPreset {
@@ -151,16 +153,19 @@ pub(crate) struct AgentSessionPairAdapter {
 }
 
 impl AgentSessionPairAdapter {
-    /// 启动指定预设的底层智能体会话，绑定到 `cwd` 目录并挂载唤醒与文件写入回调。
+    /// 启动指定员工配置的底层智能体会话，绑定到 `cwd` 目录并挂载唤醒、文件写入与系统指令。
     pub(crate) fn spawn(
-        peer: PairPeer,
-        preset: AgentPreset,
+        employee: &AgentEmployee,
         cwd: PathBuf,
+        system_prompt: Option<String>,
         on_wake: Option<WakeCallback>,
         on_file_written: Option<FileWrittenCallback>,
     ) -> Result<Self, PairError> {
-        let peer_label = preset.peer_badge_label(peer);
-        let mut config = SessionConfig::new(preset.to_agent_kind(), cwd);
+        let peer_label = employee.full_label();
+        let mut config = SessionConfig::new(employee.harness.to_agent_kind(), cwd);
+        config.model = employee.model.clone();
+        config.effort = employee.effort.clone();
+        config.system_prompt = system_prompt;
         config.on_wake = on_wake;
         config.on_file_written = on_file_written;
         let session = AgentSession::spawn(config).map_err(|e| map_agent_error(&peer_label, e))?;

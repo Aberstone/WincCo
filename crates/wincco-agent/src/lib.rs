@@ -14,6 +14,7 @@
 pub mod agy;
 pub mod codex;
 pub mod rpc;
+pub mod telemetry;
 pub mod transport;
 pub mod types;
 
@@ -24,6 +25,10 @@ use std::time::Duration;
 pub use agy::{AgyDriver, AgyLaunchTarget, MINIMUM_AGY_CLI_ACP_VERSION, split_model_variant};
 pub use codex::{CodexDriver, MINIMUM_CODEX_VERSION};
 pub use rpc::{RpcConnection, RpcMode, RpcNotification, RpcNotificationReceiver, RpcServerRequest};
+pub use telemetry::{
+    DiscoveredModel, HarnessTelemetry, QuotaWindow, query_agy_telemetry, query_all_telemetry,
+    query_codex_telemetry,
+};
 pub use transport::{SemVer, resolve_confined_path};
 pub use types::{
     AgentError, AgentEvent, AgentKind, FileWrittenCallback, PlanEntry, PlanEntryStatus,

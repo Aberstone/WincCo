@@ -1327,3 +1327,91 @@ fn watcher_synced_disk_edit_populates_poll_report_synced_dev_files() {
 
     session.cancel().unwrap();
 }
+
+#[test]
+fn sync_engine_isolates_dot_wincco_and_injected_root_co_soul_from_sync_and_delivery() {
+    let tmp = TempDirGuard::new("co-soul-isolation");
+    let repo = tmp.path().join("repo");
+    let storage = tmp.path().join("storage");
+
+    init_temp_repo(&repo, &[("src/app.rs", b"pub fn run() {}\n")]);
+    let sandbox = PairSandbox::create(&repo, None, "feat/co-soul-iso", Some(&storage)).unwrap();
+    let mut engine = SyncEngine::new(&sandbox).unwrap();
+    assert!(!engine.repo_has_root_co_soul());
+
+    // 分别在 agent-a 和 agent-b 中注入完全不同的员工 CO-SOUL.md 与 .wincco/ 设定文件。
+    let soul_a = "# Agent Employee: 凌风\n你是架构专家。\n";
+    let soul_b = "# Agent Employee: 织雾\n你是测试与实现专家。\n";
+    fs::create_dir_all(sandbox.agent_a_dir().join(".wincco")).unwrap();
+    fs::create_dir_all(sandbox.agent_b_dir().join(".wincco")).unwrap();
+    fs::write(sandbox.agent_a_dir().join(".wincco/CO-SOUL.md"), soul_a).unwrap();
+    fs::write(sandbox.agent_a_dir().join(".wincco/TASK.md"), "# Task A\n").unwrap();
+    fs::write(sandbox.agent_a_dir().join("CO-SOUL.md"), soul_a).unwrap();
+    fs::write(sandbox.agent_b_dir().join(".wincco/CO-SOUL.md"), soul_b).unwrap();
+    fs::write(sandbox.agent_b_dir().join(".wincco/TASK.md"), "# Task B\n").unwrap();
+    fs::write(sandbox.agent_b_dir().join("CO-SOUL.md"), soul_b).unwrap();
+
+    // 显式触发同步必须返回 Skipped，且双方文件互不覆盖，dev-worktree 保持干净。
+    assert_eq!(
+        engine
+            .sync_file_from(ReplicaSite::AgentA, Path::new(".wincco/CO-SOUL.md"))
+            .unwrap(),
+        SyncOutcome::Skipped
+    );
+    assert_eq!(
+        engine
+            .sync_file_from(ReplicaSite::AgentA, Path::new("CO-SOUL.md"))
+            .unwrap(),
+        SyncOutcome::Skipped
+    );
+    assert_eq!(
+        engine
+            .sync_file_from(ReplicaSite::AgentB, Path::new("CO-SOUL.md"))
+            .unwrap(),
+        SyncOutcome::Skipped
+    );
+
+    // 正常业务文件修改仍正常同步收敛。
+    fs::write(
+        sandbox.agent_a_dir().join("src/app.rs"),
+        "pub fn run() { println!(\"ok\"); }\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        engine
+            .sync_file_from(ReplicaSite::AgentA, Path::new("src/app.rs"))
+            .unwrap(),
+        SyncOutcome::Synced { .. }
+    ));
+
+    // 收尾一致性检查必须返回 true，且不产生冲突。
+    assert!(engine.flush_and_check_converged().unwrap());
+    assert!(engine.conflicts().is_empty());
+
+    // 两位员工的 CO-SOUL.md 互不干扰，dev-worktree 不含任何注入文件。
+    assert_eq!(
+        fs::read_to_string(sandbox.agent_a_dir().join("CO-SOUL.md")).unwrap(),
+        soul_a
+    );
+    assert_eq!(
+        fs::read_to_string(sandbox.agent_b_dir().join("CO-SOUL.md")).unwrap(),
+        soul_b
+    );
+    assert!(!sandbox.dev_worktree().join("CO-SOUL.md").exists());
+    assert!(!sandbox.dev_worktree().join(".wincco").exists());
+
+    // 交付分支预览与提交中不包含任何 .wincco/ 或注入的 CO-SOUL.md。
+    let preview = sandbox.verify(None).unwrap();
+    assert_eq!(preview.changed_files.len(), 1);
+    assert_eq!(preview.changed_files[0].path, PathBuf::from("src/app.rs"));
+
+    let delivered = sandbox
+        .deliver_local_branch("feat: clean delivery without co-soul")
+        .unwrap();
+    assert_eq!(delivered.target_branch, "feat/co-soul-iso");
+    let committed_files = run_git(
+        &repo,
+        &["show", "--name-only", "--format=", &delivered.commit_oid],
+    );
+    assert_eq!(committed_files.trim(), "src/app.rs");
+}

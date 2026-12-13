@@ -330,7 +330,7 @@ fn draw_dual_track_strip(app: &App, frame: &mut Frame<'_>, rect: Rect, clip: Rec
     let mut any_thought = false;
     for act in snap.dual_track.thought_track.iter().filter(|a| a.active) {
         any_thought = true;
-        let (bg, fg) = peer_colors(p, act.peer);
+        let (bg, fg) = peer_colors(app, act.peer);
         let tag = app.pair.peer_pill_label(act.peer);
         tx = draw_pill_tag(
             app,
@@ -370,7 +370,7 @@ fn draw_dual_track_strip(app: &App, frame: &mut Frame<'_>, rect: Rect, clip: Rec
     let mut any_edit = false;
     for act in snap.dual_track.edit_track.iter().filter(|a| a.active) {
         any_edit = true;
-        let (bg, fg) = peer_colors(p, act.peer);
+        let (bg, fg) = peer_colors(app, act.peer);
         let short = match act.peer {
             PairPeer::AgentA => "A",
             PairPeer::AgentB => "B",
