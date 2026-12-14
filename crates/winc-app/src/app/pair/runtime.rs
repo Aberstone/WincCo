@@ -964,6 +964,18 @@ fn poll_active_session(
         }
     };
 
+    for message in &report.watcher_errors {
+        emit_ui(
+            ui_tx,
+            proxy,
+            PairUiMessage::Error {
+                task_id: Some(task_id),
+                context: "poll",
+                message: message.clone(),
+            },
+        );
+    }
+
     let dev_root = active.session.sandbox().dev_worktree();
     let mut dev_paths_changed: Vec<PathBuf> = Vec::new();
     for rel in &report.synced_dev_files {

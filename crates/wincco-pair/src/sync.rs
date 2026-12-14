@@ -11,7 +11,7 @@
 //! - 内置基于 `notify` 的实时文件系统监视器，同时支持显式触发 [`SyncEngine::sync_file_from`]
 //!   与收尾一致性检查 [`SyncEngine::flush_and_check_converged`]。
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -111,6 +111,18 @@ pub enum SyncOutcome {
     },
 }
 
+/// 单次实时监视器轮询批处理的聚合结果。
+///
+/// 即使个别路径的目录扫描或磁盘写回失败，引擎仍会继续处理批内其余路径并保留失败路径待重试，
+/// 从而避免单个只读文件阻塞无关保存或结对智能体事件轮询。
+#[derive(Debug, Default)]
+pub struct WatcherPollBatch {
+    /// 本轮成功完成处理或跳过的路径同步结果。
+    pub outcomes: Vec<(PathBuf, SyncOutcome)>,
+    /// 本轮目录扫描或磁盘写回期间遇到的错误（对应路径已自动留待下轮重试）。
+    pub errors: Vec<PairError>,
+}
+
 /// 同步引擎的运行期观测计数，可用于诊断与测试验证零回声循环。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SyncMetrics {
@@ -188,7 +200,7 @@ enum DiskSnapshot {
 }
 
 /// 监视器后台回调传递到轮询线程的增量信号。
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 enum WatchSignal {
     /// 单个副本内发生变更的相对路径（可能是文件或目录）。
     Path { site: ReplicaSite, rel: PathBuf },
@@ -363,17 +375,11 @@ impl SyncEngine {
         self.watcher.is_some()
     }
 
-    /// 排空当前已到达的实时监视器事件并立即执行三向同步，返回每个已处理路径的结果。
+    /// 排空当前已到达的实时监视器事件并立即执行三向同步，同时返回成功结果与非致命错误。
     ///
-    /// - 若事件命中目录（如 Linux `inotify` 在 `create_dir_all` 后立即写文件或整体移入目录时仅上报
-    ///   外层目录创建事件），会递归扫描该子树并将所有非忽略文件加入本轮同步队列，避免漏报；
-    /// - 若目录已被删除或移走，同时展开其下曾受跟踪的文件路径以传播删除；
-    /// - 若监视器触发 `need_rescan()`，自动回退全量重扫三副本目录。
-    ///
-    /// # Errors
-    ///
-    /// 当读取或写回同步文件发生不可恢复的 I/O 错误时返回 [`PairError`]。
-    pub fn poll_watcher(&mut self) -> Result<Vec<(PathBuf, SyncOutcome)>, PairError> {
+    /// 与 [`Self::poll_watcher`] 不同，本方法在单路径扫描或写回失败时不会中止批内剩余路径，
+    /// 而是将失败路径保留在重试队列中继续同步其余文件，供会话协调器在回报错误的同时继续轮询智能体。
+    pub fn poll_watcher_batch(&mut self) -> WatcherPollBatch {
         let mut rescan_all = false;
         let mut raw_paths = Vec::new();
         if let Some(w) = self.watcher.as_mut() {
@@ -395,34 +401,29 @@ impl SyncEngine {
         }
 
         let mut retry_signals = Vec::new();
-        let mut pending_events = Vec::new();
-        let mut first_scan_err: Option<PairError> = None;
+        let mut worklist = VecDeque::new();
+        let mut errors = Vec::new();
 
         if rescan_all {
             // 先恢复三副本递归 watch，避免队列溢出窗口内新建的子目录在后续会话中持续失聪，再执行全量对账。
             if let Err(err) = self.restore_recursive_watches() {
+                errors.push(err);
                 retry_signals.push(WatchSignal::RescanAll);
-                retry_signals.extend(
-                    raw_paths
-                        .into_iter()
-                        .map(|(site, rel)| WatchSignal::Path { site, rel }),
-                );
-                self.stash_deferred_signals(retry_signals);
-                return Err(err);
-            }
-            let mut candidates: BTreeSet<PathBuf> = self.files.keys().cloned().collect();
-            for site in ReplicaSite::all() {
-                match self.discover_replica_files(site) {
-                    Ok(paths) => candidates.extend(paths),
-                    Err(err) => {
-                        first_scan_err.get_or_insert(err);
-                        retry_signals.push(WatchSignal::RescanAll);
+            } else {
+                let mut candidates: BTreeSet<PathBuf> = self.files.keys().cloned().collect();
+                for site in ReplicaSite::all() {
+                    match self.discover_replica_files(site) {
+                        Ok(paths) => candidates.extend(paths),
+                        Err(err) => {
+                            errors.push(err);
+                            retry_signals.push(WatchSignal::RescanAll);
+                        }
                     }
                 }
-            }
-            for rel in candidates {
-                let trigger = self.pick_dirty_site(&rel).unwrap_or(ReplicaSite::Dev);
-                pending_events.push((trigger, rel));
+                for rel in candidates {
+                    let trigger = self.pick_dirty_site(&rel).unwrap_or(ReplicaSite::Dev);
+                    worklist.push_back((trigger, rel));
+                }
             }
         }
 
@@ -444,10 +445,10 @@ impl SyncEngine {
                     };
                     match self.discover_files_in_dir(site, &contained_dir) {
                         Ok(children) => {
-                            pending_events.extend(children.into_iter().map(|c| (site, c)));
+                            worklist.extend(children.into_iter().map(|c| (site, c)));
                         }
                         Err(err) => {
-                            first_scan_err.get_or_insert(err);
+                            errors.push(err);
                             retry_signals.push(WatchSignal::Path {
                                 site,
                                 rel: norm_rel.clone(),
@@ -458,20 +459,20 @@ impl SyncEngine {
                         if !self.has_symlink_component_within(site, &child_rel)
                             && fs::symlink_metadata(self.abs_path(site, &child_rel)).is_err()
                         {
-                            pending_events.push((site, child_rel));
+                            worklist.push_back((site, child_rel));
                         }
                     }
                 }
-                Ok(_) => pending_events.push((site, norm_rel)),
+                Ok(_) => worklist.push_back((site, norm_rel)),
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
                     if self.files.contains_key(&norm_rel) {
-                        pending_events.push((site, norm_rel));
+                        worklist.push_back((site, norm_rel));
                     } else {
                         let removed_children = self.tracked_descendants(&norm_rel);
                         if !removed_children.is_empty() {
-                            pending_events.extend(removed_children.into_iter().map(|c| (site, c)));
+                            worklist.extend(removed_children.into_iter().map(|c| (site, c)));
                         } else if !self.is_dir_on_any_replica(&norm_rel) {
-                            pending_events.push((site, norm_rel));
+                            worklist.push_back((site, norm_rel));
                         }
                     }
                 }
@@ -481,32 +482,121 @@ impl SyncEngine {
 
         let mut seen = BTreeSet::new();
         let mut outcomes = Vec::new();
-        let mut iter = pending_events.into_iter();
-        while let Some((site, rel)) = iter.next() {
-            if seen.insert((site, rel.clone())) {
-                match self.sync_file_from(site, &rel) {
-                    Ok(outcome) => outcomes.push((rel, outcome)),
-                    Err(err) => {
-                        retry_signals.push(WatchSignal::Path { site, rel });
-                        retry_signals
-                            .extend(iter.map(|(s, r)| WatchSignal::Path { site: s, rel: r }));
-                        self.stash_deferred_signals(retry_signals);
-                        return Err(err);
+        while let Some((site, rel)) = worklist.pop_front() {
+            if !seen.insert((site, rel.clone())) {
+                continue;
+            }
+            match self.sync_file_from(site, &rel) {
+                Ok(outcome) => {
+                    if is_gitignore_path(&rel)
+                        && matches!(
+                            outcome,
+                            SyncOutcome::Synced { .. } | SyncOutcome::Deleted { .. }
+                        )
+                    {
+                        self.enqueue_gitignore_subtree_reconcile(
+                            &rel,
+                            &mut worklist,
+                            &mut seen,
+                            &mut retry_signals,
+                            &mut errors,
+                        );
+                    }
+                    outcomes.push((rel, outcome));
+                }
+                Err(err) => {
+                    retry_signals.push(WatchSignal::Path { site, rel });
+                    errors.push(err);
+                }
+            }
+        }
+
+        if !retry_signals.is_empty() {
+            self.stash_deferred_signals(retry_signals);
+        }
+        WatcherPollBatch { outcomes, errors }
+    }
+
+    /// 排空当前已到达的实时监视器事件并立即执行三向同步，返回每个已处理路径的结果。
+    ///
+    /// 批内单路径失败不会阻断同批其余路径同步，失败路径仍会保留待后续重试；若本批存在任何错误，
+    /// 则返回首条 [`PairError`]。需要同时获取成功结果与错误时请调用 [`Self::poll_watcher_batch`]。
+    ///
+    /// # Errors
+    ///
+    /// 当读取、扫描或写回同步文件发生不可恢复的 I/O 错误时返回 [`PairError`]。
+    pub fn poll_watcher(&mut self) -> Result<Vec<(PathBuf, SyncOutcome)>, PairError> {
+        let batch = self.poll_watcher_batch();
+        if let Some(err) = batch.errors.into_iter().next() {
+            return Err(err);
+        }
+        Ok(batch.outcomes)
+    }
+
+    /// 当 `.gitignore` 规则在实时会话中发生变更或删除后，立即扫描受影响子树并把新纳入且存在差异的文件
+    /// 加入当前批处理队列，同时挂起新转为忽略的已跟踪文件。
+    fn enqueue_gitignore_subtree_reconcile(
+        &mut self,
+        gitignore_rel: &Path,
+        worklist: &mut VecDeque<(ReplicaSite, PathBuf)>,
+        seen: &mut BTreeSet<(ReplicaSite, PathBuf)>,
+        retry_signals: &mut Vec<WatchSignal>,
+        errors: &mut Vec<PairError>,
+    ) {
+        self.suspend_ignored_tracked_files();
+        let scope_dir = gitignore_rel.parent().unwrap_or_else(|| Path::new(""));
+        let mut candidates = BTreeSet::new();
+
+        for site in ReplicaSite::all() {
+            let scan_res = if scope_dir.as_os_str().is_empty() {
+                self.discover_replica_files(site)
+            } else if let Some(contained) = self.resolve_contained_dir(site, scope_dir) {
+                self.discover_files_in_dir(site, &contained)
+            } else {
+                continue;
+            };
+            match scan_res {
+                Ok(paths) => candidates.extend(paths),
+                Err(err) => {
+                    errors.push(err);
+                    if scope_dir.as_os_str().is_empty() {
+                        retry_signals.push(WatchSignal::RescanAll);
+                    } else {
+                        retry_signals.push(WatchSignal::Path {
+                            site,
+                            rel: scope_dir.to_path_buf(),
+                        });
                     }
                 }
             }
         }
-        if let Some(err) = first_scan_err {
-            self.stash_deferred_signals(retry_signals);
-            return Err(err);
+
+        let suspended_keys: Vec<PathBuf> = self.suspended_files.keys().cloned().collect();
+        for rel in suspended_keys {
+            let in_scope = scope_dir.as_os_str().is_empty() || rel.starts_with(scope_dir);
+            if in_scope && !self.is_ignored_rel_path_on_site(ReplicaSite::Dev, &rel) {
+                candidates.insert(rel);
+            }
         }
-        Ok(outcomes)
+
+        for cand in candidates {
+            if let Some(trigger) = self.pick_dirty_site(&cand) {
+                if !is_gitignore_path(&cand) {
+                    seen.remove(&(trigger, cand.clone()));
+                }
+                worklist.push_back((trigger, cand));
+            }
+        }
     }
 
-    /// 将尚未处理成功的监视器信号放回重试队列，待下次 `poll_watcher` 继续处理。
+    /// 将尚未处理成功的监视器信号去重后放回重试队列，待下次 `poll_watcher` 继续处理。
     fn stash_deferred_signals(&mut self, signals: Vec<WatchSignal>) {
         if let Some(w) = self.watcher.as_mut() {
-            w.deferred.extend(signals);
+            for sig in signals {
+                if !w.deferred.contains(&sig) {
+                    w.deferred.push(sig);
+                }
+            }
         }
     }
 

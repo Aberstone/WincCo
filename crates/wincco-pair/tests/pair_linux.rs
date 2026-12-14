@@ -3,15 +3,20 @@
 
 #![cfg(target_os = "linux")]
 
+use std::collections::VecDeque;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use wincco_pair::{PairSandbox, ReplicaSite, SyncEngine, SyncOutcome};
+use wincco_pair::{
+    PairAgent, PairAgentEvent, PairError, PairSandbox, PairSession, PairSessionConfig, ReplicaSite,
+    SyncEngine, SyncOutcome, TimelineEventKind,
+};
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -945,4 +950,267 @@ fn temporary_gitignore_preserves_baseline_and_nested_exception_overrides_root_pa
         "未命中白名单的 fixtures/ignored.json 不得同步到 Agent B"
     );
     sandbox.cleanup().unwrap();
+}
+
+#[test]
+fn live_gitignore_removal_reconciles_edited_file_without_flush_or_reedit() {
+    let tmp = TempDirGuard::new("live-gitignore-reconcile");
+    let repo = tmp.path().join("repo");
+    let storage = tmp.path().join("storage");
+    init_temp_repo(
+        &repo,
+        &[
+            ("packages/.gitignore", b""),
+            ("packages/generated.txt", b"header\nshared-body\n"),
+        ],
+    );
+
+    let sandbox =
+        PairSandbox::create(&repo, None, "feature/live-gitignore", Some(&storage)).unwrap();
+    let mut engine = SyncEngine::new(&sandbox).unwrap();
+    engine.start_watcher().unwrap();
+
+    // 1. 通过实时监视器将 `generated.txt` 加入 `packages/.gitignore`。
+    fs::write(
+        sandbox.dev_worktree().join("packages/.gitignore"),
+        "generated.txt\n",
+    )
+    .unwrap();
+    assert!(
+        wait_until_synced(
+            &mut engine,
+            || {
+                fs::read_to_string(sandbox.agent_a_dir().join("packages/.gitignore"))
+                    .ok()
+                    .as_deref()
+                    == Some("generated.txt\n")
+            },
+            Duration::from_secs(6),
+        ),
+        "packages/.gitignore 应通过实时监视器同步到 Agent A"
+    );
+
+    // 2. 忽略期间仅修改 Agent A 上的 `packages/generated.txt`，Dev 与 Agent B 保持原内容。
+    fs::write(
+        sandbox.agent_a_dir().join("packages/generated.txt"),
+        "header\nshared-body\nfrom-a\n",
+    )
+    .unwrap();
+    thread::sleep(Duration::from_millis(120));
+    let _ = engine.poll_watcher().unwrap();
+    assert_eq!(
+        fs::read_to_string(sandbox.dev_worktree().join("packages/generated.txt")).unwrap(),
+        "header\nshared-body\n"
+    );
+
+    // 3. 仅修改 `packages/.gitignore` 移除忽略规则，绝不再触碰 `packages/generated.txt` 也不调用全量 flush；
+    // 实时监视器必须在 `.gitignore` 生效后立即自动扫描受影响子树并复用原共享基线完成同步。
+    fs::write(sandbox.agent_a_dir().join("packages/.gitignore"), "").unwrap();
+    let expected = "header\nshared-body\nfrom-a\n";
+    let reconciled = wait_until_synced(
+        &mut engine,
+        || {
+            fs::read_to_string(sandbox.dev_worktree().join("packages/generated.txt"))
+                .ok()
+                .as_deref()
+                == Some(expected)
+                && fs::read_to_string(sandbox.agent_b_dir().join("packages/generated.txt"))
+                    .ok()
+                    .as_deref()
+                    == Some(expected)
+        },
+        Duration::from_secs(6),
+    );
+    engine.stop_watcher();
+
+    assert!(
+        reconciled,
+        "移除 .gitignore 规则后，实时监视器应自动对账受影响子树并将修改无重复地同步到 Dev 与 Agent B"
+    );
+    assert_eq!(
+        fs::read_to_string(sandbox.agent_a_dir().join("packages/generated.txt")).unwrap(),
+        expected
+    );
+    sandbox.cleanup().unwrap();
+}
+
+#[derive(Default)]
+struct StubAgentState {
+    turn_active: bool,
+    events: VecDeque<PairAgentEvent>,
+}
+
+struct StubPairAgent(Arc<Mutex<StubAgentState>>);
+
+impl PairAgent for StubPairAgent {
+    fn prompt(&mut self, _text: &str) -> Result<(), PairError> {
+        self.0.lock().unwrap().turn_active = true;
+        Ok(())
+    }
+
+    fn steer(&mut self, _text: &str, _interrupt: bool) -> Result<(), PairError> {
+        Ok(())
+    }
+
+    fn cancel(&mut self) -> Result<(), PairError> {
+        self.0.lock().unwrap().turn_active = false;
+        Ok(())
+    }
+
+    fn try_recv(&mut self) -> Option<PairAgentEvent> {
+        self.0.lock().unwrap().events.pop_front()
+    }
+
+    fn is_turn_active(&self) -> bool {
+        self.0.lock().unwrap().turn_active
+    }
+
+    fn shutdown(&mut self) {
+        self.0.lock().unwrap().turn_active = false;
+    }
+}
+
+#[test]
+fn readonly_file_writeback_error_does_not_stall_unrelated_saves_or_agent_polling() {
+    let tmp = TempDirGuard::new("readonly-no-stall-session");
+    let repo = tmp.path().join("repo");
+    let storage = tmp.path().join("storage");
+    init_temp_repo(
+        &repo,
+        &[
+            ("src/locked.rs", b"pub fn locked() {}\n"),
+            ("src/unrelated.rs", b"pub fn ok() {}\n"),
+        ],
+    );
+
+    let sandbox = PairSandbox::create(&repo, None, "feature/no-stall", Some(&storage)).unwrap();
+    let locked_dev = sandbox.dev_worktree().join("src/locked.rs");
+    fs::set_permissions(&locked_dev, fs::Permissions::from_mode(0o444)).unwrap();
+
+    // 兼容以 root / CAP_DAC_OVERRIDE 运行的容器：确认只读权限位生效后再运行此测试。
+    if fs::OpenOptions::new().write(true).open(&locked_dev).is_ok() {
+        fs::set_permissions(&locked_dev, fs::Permissions::from_mode(0o644)).unwrap();
+        sandbox.cleanup().unwrap();
+        return;
+    }
+
+    let state_a = Arc::new(Mutex::new(StubAgentState::default()));
+    let state_b = Arc::new(Mutex::new(StubAgentState::default()));
+    let mut session = PairSession::start(
+        sandbox,
+        Box::new(StubPairAgent(Arc::clone(&state_a))),
+        Box::new(StubPairAgent(Arc::clone(&state_b))),
+        PairSessionConfig::new("验证单个只读文件写回失败不阻塞其余文件与智能体事件轮询"),
+    )
+    .unwrap();
+    session.sync_engine_mut().start_watcher().unwrap();
+
+    // Agent A 同时修改只读目标 `src/locked.rs` 与无关文件 `src/unrelated.rs`，并上报消息与回合结束事件。
+    fs::write(
+        session.sandbox().agent_a_dir().join("src/locked.rs"),
+        "pub fn locked() {}\npub fn added_once() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        session.sandbox().agent_a_dir().join("src/unrelated.rs"),
+        "pub fn ok() { /* saved */ }\n",
+    )
+    .unwrap();
+    {
+        let mut guard = state_a.lock().unwrap();
+        guard
+            .events
+            .push_back(PairAgentEvent::MessageChunk("done with batch\n".into()));
+        guard.events.push_back(PairAgentEvent::TurnFinished {
+            stop_reason: "end_turn".into(),
+        });
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut saw_watcher_error = false;
+    let mut unrelated_synced = false;
+    let mut events_drained = 0usize;
+    while Instant::now() < deadline {
+        let report = session.poll().unwrap();
+        if !report.watcher_errors.is_empty() {
+            saw_watcher_error = true;
+        }
+        events_drained += report.events_processed;
+        unrelated_synced =
+            fs::read_to_string(session.sandbox().dev_worktree().join("src/unrelated.rs"))
+                .ok()
+                .as_deref()
+                == Some("pub fn ok() { /* saved */ }\n")
+                && fs::read_to_string(session.sandbox().agent_b_dir().join("src/unrelated.rs"))
+                    .ok()
+                    .as_deref()
+                    == Some("pub fn ok() { /* saved */ }\n");
+        if saw_watcher_error && unrelated_synced && events_drained >= 2 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+
+    assert!(
+        saw_watcher_error,
+        "只读文件写回失败应通过 watcher_errors 上报"
+    );
+    assert!(
+        unrelated_synced,
+        "单个只读文件失败绝不可阻断同批或后续无关文件同步"
+    );
+    assert!(
+        events_drained >= 2
+            && session
+                .timeline()
+                .iter()
+                .any(|entry| matches!(entry.kind, TimelineEventKind::TurnFinished { .. })),
+        "单个只读文件失败绝不可阻断智能体消息与回合结束事件消费"
+    );
+
+    // 在 `src/locked.rs` 仍处于重试队列头部且依旧只读期间，新的无关保存也必须立即同步。
+    fs::write(
+        session.sandbox().agent_a_dir().join("src/unrelated.rs"),
+        "pub fn ok() { /* saved-2 */ }\n",
+    )
+    .unwrap();
+    let second_deadline = Instant::now() + Duration::from_secs(6);
+    let mut second_synced = false;
+    while Instant::now() < second_deadline {
+        let _ = session.poll().unwrap();
+        if fs::read_to_string(session.sandbox().dev_worktree().join("src/unrelated.rs"))
+            .ok()
+            .as_deref()
+            == Some("pub fn ok() { /* saved-2 */ }\n")
+        {
+            second_synced = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    assert!(
+        second_synced,
+        "重试队列中的失败路径不得卡死后续轮询中的新保存"
+    );
+
+    // 恢复 Dev 写权限后无需再次编辑 `src/locked.rs`，下一次 `poll()` 即应完成写回且不重复插入。
+    fs::set_permissions(&locked_dev, fs::Permissions::from_mode(0o644)).unwrap();
+    let final_report = session.poll().unwrap();
+    assert!(
+        final_report.watcher_errors.is_empty(),
+        "恢复写权限后重试应成功且不再产生监视器错误"
+    );
+    let expected_locked = "pub fn locked() {}\npub fn added_once() {}\n";
+    assert_eq!(fs::read_to_string(&locked_dev).unwrap(), expected_locked);
+    assert_eq!(
+        fs::read_to_string(session.sandbox().agent_a_dir().join("src/locked.rs")).unwrap(),
+        expected_locked
+    );
+    assert_eq!(
+        fs::read_to_string(session.sandbox().agent_b_dir().join("src/locked.rs")).unwrap(),
+        expected_locked
+    );
+
+    session.sync_engine_mut().stop_watcher();
+    session.cancel().unwrap();
 }

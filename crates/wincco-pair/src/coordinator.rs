@@ -598,6 +598,9 @@ pub struct PollReport {
     /// 本次同步或删除操作实际更新了 `dev-worktree/` 的相对文件路径列表（已去重），
     /// 包括通过 `notify` 文件监视器直接落盘同步的文件，供编辑器即时重读已打开缓冲区。
     pub synced_dev_files: Vec<PathBuf>,
+    /// 本次实时文件监视器轮询期间遇到的非致命同步/扫描错误（失败路径已自动保留待后续重试，
+    /// 不会阻断本轮其余文件同步或智能体事件轮询）。
+    pub watcher_errors: Vec<String>,
 }
 
 /// 每个伙伴的流式缓冲与防乒乓局部状态。
@@ -786,9 +789,13 @@ impl PairSession {
     pub fn poll(&mut self) -> Result<PollReport, PairError> {
         let mut report = PollReport::default();
 
-        // 1. 先消费实时文件监视器事件（如已启用）。
-        for (rel, outcome) in self.sync_engine.poll_watcher()? {
+        // 1. 先消费实时文件监视器事件（如已启用）；单路径错误随报告一并上报，不阻断后续智能体轮询。
+        let watcher_batch = self.sync_engine.poll_watcher_batch();
+        for (rel, outcome) in watcher_batch.outcomes {
             self.record_sync_outcome(None, &rel, outcome, &mut report);
+        }
+        for err in watcher_batch.errors {
+            report.watcher_errors.push(err.to_string());
         }
 
         // 2. 交替排空 Agent A 与 Agent B 的事件流，保持双轨响应公平。

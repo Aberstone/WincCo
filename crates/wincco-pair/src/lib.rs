@@ -34,4 +34,6 @@ pub use sandbox::{
     ChangedFile, ChangedFileKind, CommandCheckResult, DEFAULT_VERIFY_TIMEOUT, DeliveredBranch,
     DeliveryPreview, PairSandbox, RETIRED_MARKER_FILE,
 };
-pub use sync::{FileLineEnding, SiteEditSpan, SyncEngine, SyncMetrics, SyncOutcome};
+pub use sync::{
+    FileLineEnding, SiteEditSpan, SyncEngine, SyncMetrics, SyncOutcome, WatcherPollBatch,
+};
