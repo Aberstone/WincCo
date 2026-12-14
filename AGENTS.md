@@ -21,8 +21,8 @@ Prefer Winc's proven native layout and control patterns; avoid hardcoded `px` la
    - Compute control rectangles once in `App` layout passes and store them on `crate::layout::Layout` (shared by `view` rendering, mouse hit-testing, and `App::tab_bar_controls()` / `App::caption_controls()` title-bar drag exclusion).
    - Never recompute layout coordinates independently inside `view` draw functions.
 2. **Two-stage top-bar placement**:
-   - Place window-level chrome (window controls, `pair_button`, left traffic-light / CSD spacing via `traffic_lights_end` and `left_controls_end`) in `App::place_window_controls` (`app/lifecycle/title_bar.rs`).
-   - Place per-pane tab-bar controls (`terminal_return`, `preview`, `browser`, `run_file`, `pair_pills`) right-to-left out of `self.layout.tabs` in `App::place_editor_parts` / `take_tab_button` (`app/lifecycle/window.rs`), guarding front-focused-pane-only controls with `self.panes.front.is_none_or(|f| f == self.editor.panes.focused) && !self.panes.drawing_background`.
+   - Place window-level chrome (window controls, `Layout::pair.button`, left traffic-light / CSD spacing via `traffic_lights_end` and `left_controls_end`) in `App::place_window_controls` (`app/lifecycle/title_bar.rs`).
+   - Place per-pane tab-bar controls (`terminal_return`, `preview`, `browser`, `run_file`, `Layout::pair.pills`) right-to-left out of `self.layout.tabs` in `App::place_editor_parts` / `take_tab_button` (`app/lifecycle/window.rs`), guarding front-focused-pane-only controls with `self.panes.front.is_none_or(|f| f == self.editor.panes.focused) && !self.panes.drawing_background`.
    - Register every interactive tab-bar control in `App::tab_bar_controls()` (`app/input/mouse/target.rs`) so macOS, Windows, and Linux title-bar dragging never hijacks clicks on it.
 3. **Theme tokens, real glyph measurement, and native controls**:
    - Reuse constants from `crate::theme` (`BUTTON`, `TAB_GAP`, `TOP_BAR`, `RADIUS_TAB`, `RADIUS_ROW`, `SETTINGS_GLYPH_PAD`, etc.) instead of ad-hoc magic pixel offsets or arbitrary width clamps.
@@ -40,17 +40,20 @@ Prefer Winc's proven native layout and control patterns; avoid hardcoded `px` la
 
 WincCo maintains a clean, layered downstream fork on top of upstream Winc release tags:
 
-- **Repository & Branch Topology**:
-  - `upstream` (`https://github.com/DEEIX-AI/Winc.git`): read-only upstream source. Stable release tags (`v<version>`, e.g. `v0.3.539`) live on `upstream/main`, while `upstream/dev` is upstream's daily trunk.
-  - `origin` (`https://github.com/Aberstone/WincCo.git`): WincCo fork repository, with **`co-main`** configured as the GitHub Default Branch (upstream release tag + WincCo layered feature stack). Never use GitHub Web UI "Sync fork" onto `co-main`.
-  - **Daily development (`feat/*`, `fix/*`, `perf/*`, `docs/*`)**: cut short-lived topic branches from `co-main` and squash-merge them back into `co-main` via PR (triggering native GitHub `Closes #N` / `Fixes #N` issue closure, with zero force-push during in-cycle iterations).
+- **Repository & Dual-Branch Topology**:
+  - `upstream` (`https://github.com/DEEIX-AI/Winc.git`): read-only upstream source. Upstream's daily development runs on `upstream/dev`, while official stable releases and `v<version>` tags (e.g. `v0.3.539`) land on `upstream/main`.
+  - `origin` (`https://github.com/Aberstone/WincCo.git`): maintains **only two long-lived branches** (`dev` is intentionally omitted):
+    1. **`co-main` (GitHub Default Branch)**: WincCo's active integration trunk (`origin/main` release tag baseline + WincCo linear feature stack). **Never click GitHub Web UI "Sync fork" while viewing `co-main`** (because `co-main` has no same-named upstream branch, GitHub's web infobar displays a cosmetic comparison against upstream's default `dev` branch — ignore it; `co-main` tracks upstream `main` release tags only).
+    2. **`main` (Upstream Release Mirror Branch)**: 100% unmodified mirror of `DEEIX-AI/Winc:main` (zero WincCo commits; natively tracks `DEEIX-AI/Winc:main` on GitHub).
+  - **Daily development (`feat/*`, `fix/*`, `perf/*`, `docs/*`)**: cut short-lived topic branches from `co-main` and merge them back into `co-main` via PR **linearly** (`--rebase` for clean commits, `--squash` only when collapsing noisy WIP commits; **never `--merge`** so `main..co-main` stays 100% linear with zero merge commits, while natively triggering GitHub `Closes #N` / `Fixes #N` issue closure and deleting merged topic branches).
 - **Pluginized Boundary Rule**:
   - Keep custom WincCo logic isolated inside `crates/wincco-agent`, `crates/wincco-pair`, `crates/winc-app/src/{app,view,layout}/pair/`, `crates/winc-app/src/view/settings/pair.rs`, and `crates/winc-i18n/locales/*/pair.ftl`, keeping edits to upstream host files thin and surgical.
-- **Upstream Release Rebase SOP (`v<old>` -> `v<new>`)**:
-  1. Tag and push an immutable annotated archive tag on current `co-main` (`wincco-v<old>`) before rebasing, preserving full historical PR commits.
-  2. Fetch `upstream main --tags` and rebase/fold WincCo's delta onto `v<new>^{}` as a clean 3-layer commit stack (`wincco-agent` -> `wincco-pair` -> `winc-app`/`winc-config`/`winc-i18n` pair integration), avoiding replaying obsolete intermediate commits across large upstream jumps.
-  3. Pass all verification commands (`cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test`, `cargo test -p xtask`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`).
-  4. Update `origin/co-main` via `git push --force-with-lease origin co-main` (performed ONLY at upstream release upgrade milestones) and sync multi-platform release builds.
+- **Upstream Tag-Release Rebase SOP (`v<old>` -> `v<new>`, executed ONLY when upstream publishes a new release tag on `DEEIX-AI/Winc:main`)**:
+  1. **Archive current `co-main`**: Tag and push an immutable annotated archive tag `wincco-v<old>` on current `co-main` before rebasing, preserving full historical PR commits.
+  2. **Sync `origin/main` to the new upstream tag**: Fetch `git fetch upstream main --tags`, verify `v<new>^{}` on `upstream/main`, and fast-forward `origin/main` to match `DEEIX-AI/Winc:main` (`git push origin v<new>^{}:refs/heads/main` or `gh repo sync Aberstone/WincCo -b main`).
+  3. **Fold & rebase layered stack onto `v<new>` (`origin/main`)**: Rebase/fold WincCo's delta onto `v<new>^{}` as a clean linear commit stack (`wincco-agent` -> `wincco-pair` -> `winc-app`/`winc-config`/`winc-i18n` pair integration), avoiding replaying obsolete intermediate commits across large upstream jumps.
+  4. **Verify all quality gates**: Pass `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test`, `cargo test -p xtask`, and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`.
+  5. **Controlled trunk update**: Update `origin/co-main` via `git push --force-with-lease origin co-main` (performed ONLY at upstream release-tag upgrade milestones) and build multi-platform release packages.
 
 ### Thin Host Hook Rules
 
