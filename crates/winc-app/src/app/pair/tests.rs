@@ -31,8 +31,8 @@ use super::follow::FollowController;
 use super::panel::{PAIR_PANEL_DEFAULT_WIDTH, PAIR_PANEL_MIN_WIDTH, PairTaskStage, PairTaskTab};
 use super::roster::{AgentEmployee, load_roster_existing, save_employee};
 use super::{
-    EmployeeDraft, PairFieldId, PairHit, PairModal, PairSnapshot, PairState, PairTimelineFilter,
-    PairUiMessage, SettingsAgentView,
+    EmployeeDraft, PairFieldId, PairHit, PairModal, PairSessionDelta, PairSnapshot, PairState,
+    PairTimelineFilter, PairUiMessage, SettingsAgentView,
 };
 use crate::app::App;
 use crate::layout::pair::{PEER_FLAG_GAP, PeerCaretAnchor, layout_peer_flags};
@@ -598,53 +598,58 @@ fn timeline_sticky_autoscroll_and_native_fast_scrollbar_grab_jump_work() {
         snapshot: Box::new(snap.clone()),
     });
 
-    // 模拟本帧排版结果：视口 200px，20 条每条 50px（总高 1000px）。
+    // 模拟本帧排版结果：视口 200px，20 条单行事件每条 53px（总高 4 + 20*53 + 4 = 1068px）。
     let viewport = Rect::new(1218.0, 220.0, 360.0, 200.0);
     {
         let tab = app.pair.active_tab_mut().unwrap();
         tab.timeline_viewport = viewport;
-        tab.timeline_content_h = 1000.0;
-        tab.timeline_rows = (1..=20)
-            .map(|seq| (seq, (seq - 1) as f32 * 50.0, 50.0))
-            .collect();
+        tab.sync_timeline_layout(300.0, 13.0, |s| s.chars().count() as f32 * 8.0);
         tab.reconcile_timeline_scroll();
         assert!(tab.timeline_state().pinned_to_bottom);
-        assert_eq!(tab.timeline_state().scroll, 800.0);
+        assert_eq!(tab.timeline_content_h(), 1068.0);
+        assert_eq!(tab.timeline_state().scroll, 868.0);
         assert_eq!(tab.timeline_state().unread, 0);
     }
 
-    // 1. 向上滚动一小步：立即解除粘底并记录首条可见锚点。
+    // 1. 向上滚动一小步：立即解除粘底并记录首条可见锚点（seq 6 覆盖 269..322）。
     app.scroll_pair_timeline_to(320.0);
     {
         let tab = app.pair.active_tab().unwrap();
         assert!(!tab.timeline_state().pinned_to_bottom);
         assert_eq!(tab.timeline_state().scroll, 320.0);
-        assert_eq!(tab.timeline_state().anchor_seq, Some(7));
+        assert_eq!(tab.timeline_state().anchor_seq, Some(6));
     }
 
-    // 2. 暂停跟随期间到达 2 条新事件：累加未读为 2，重排后原阅读锚点位置不变！
-    snap.timeline.push(make_timeline_entry(
-        21,
-        TimelineEventKind::ThoughtUpdate { intent: None },
-        "New event 21",
-    ));
-    snap.timeline.push(make_timeline_entry(
-        22,
-        TimelineEventKind::ThoughtUpdate { intent: None },
-        "New event 22",
-    ));
+    // 2. 暂停跟随期间增量到达 2 条新事件：累加未读为 2，重排后原阅读锚点位置不变！
     app.pair_apply_ui_message(PairUiMessage::Updated {
         task_id: tab_id,
-        snapshot: Box::new(snap),
+        delta: Box::new(PairSessionDelta {
+            state: snap.state,
+            dual_track: snap.dual_track.clone(),
+            presences: snap.presences.clone(),
+            new_entries: vec![
+                make_timeline_entry(
+                    21,
+                    TimelineEventKind::ThoughtUpdate { intent: None },
+                    "New event 21",
+                ),
+                make_timeline_entry(
+                    22,
+                    TimelineEventKind::ThoughtUpdate { intent: None },
+                    "New event 22",
+                ),
+            ],
+        }),
         dev_paths_changed: Vec::new(),
     });
     {
         let tab = app.pair.active_tab_mut().unwrap();
-        tab.timeline_content_h = 1100.0;
-        tab.timeline_rows = (1..=22)
-            .map(|seq| (seq, (seq - 1) as f32 * 50.0, 50.0))
-            .collect();
+        assert_eq!(
+            tab.sync_timeline_layout(300.0, 13.0, |s| s.chars().count() as f32 * 8.0),
+            2
+        );
         tab.reconcile_timeline_scroll();
+        assert_eq!(tab.timeline_content_h(), 1174.0);
         assert_eq!(tab.timeline_state().unread, 2);
         assert!((tab.timeline_state().scroll - 320.0).abs() < 0.5);
     }
@@ -666,7 +671,7 @@ fn timeline_sticky_autoscroll_and_native_fast_scrollbar_grab_jump_work() {
     let st = app.pair.active_tab().unwrap().timeline_state();
     assert!(st.pinned_to_bottom);
     assert_eq!(st.unread, 0);
-    assert_eq!(st.scroll, 900.0);
+    assert_eq!(st.scroll, 974.0);
 }
 
 #[test]

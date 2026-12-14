@@ -8,6 +8,7 @@ pub(in crate::view) mod modal;
 pub(in crate::view) mod panel;
 #[cfg(test)]
 pub(crate) use panel::steering_card_height;
+mod timeline;
 pub(crate) mod top_bar;
 
 use cpui_render::{Color, Font, Frame, Rect};

@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::Duration;
@@ -147,6 +148,19 @@ pub(crate) struct PairSnapshot {
     pub(crate) preview: Option<DeliveryPreview>,
 }
 
+/// 后台活跃会话向界面线程推送的增量状态更新（仅携带新增时间线条目，绝不整表克隆历史）。
+#[derive(Debug, Clone)]
+pub(crate) struct PairSessionDelta {
+    /// 当前会话生命周期状态。
+    pub(crate) state: PairSessionState,
+    /// 最新双轨实时状态（思考主导 + 实际编辑）。
+    pub(crate) dual_track: DualTrackState,
+    /// 最新两位伙伴在 `dev-worktree/` 坐标系中的实时协同在场状态。
+    pub(crate) presences: [PeerPresence; 2],
+    /// 自上次同步位置之后新追加的时间线条目（严格按 `seq` 单调递增）。
+    pub(crate) new_entries: Vec<TimelineEntry>,
+}
+
 /// 后台线程发回界面线程的通知消息。
 pub(crate) enum PairUiMessage {
     /// 本机 Codex 与/或 Antigravity 实时订阅/配额/模型遥测结果已就绪。
@@ -176,10 +190,10 @@ pub(crate) enum PairUiMessage {
         task_id: u64,
         snapshot: Box<PairSnapshot>,
     },
-    /// 指定任务的状态、时间线、双轨或在场状态更新，附带新同步写入 `dev-worktree/` 的绝对路径列表。
+    /// 指定任务的状态、双轨、在场状态与新增时间线条目增量更新，附带新同步写入 `dev-worktree/` 的绝对路径列表。
     Updated {
         task_id: u64,
-        snapshot: Box<PairSnapshot>,
+        delta: Box<PairSessionDelta>,
         dev_paths_changed: Vec<PathBuf>,
     },
     /// 指定任务的收尾验证完成，交付预览已就绪。
@@ -234,14 +248,48 @@ impl PairRuntimeHandle {
         let _ = self.tx.send(cmd);
     }
 
-    /// 非阻塞排空所有来自后台线程的消息。
+    /// 非阻塞排空所有来自后台线程的消息，并合并同一任务连续到达的增量更新。
     pub(crate) fn drain(&self) -> Vec<PairUiMessage> {
         let mut out = Vec::new();
         while let Ok(msg) = self.rx.try_recv() {
             out.push(msg);
         }
-        out
+        coalesce_ui_messages(out)
     }
+}
+
+/// 合并同一任务连续到达的 [`PairUiMessage::Updated`] 增量消息：
+/// 保留最新状态、双轨与在场信息，按序拼接新增时间线条目并去重同步文件路径。
+pub(crate) fn coalesce_ui_messages(messages: Vec<PairUiMessage>) -> Vec<PairUiMessage> {
+    let mut out: Vec<PairUiMessage> = Vec::with_capacity(messages.len());
+    for msg in messages {
+        match (out.last_mut(), msg) {
+            (
+                Some(PairUiMessage::Updated {
+                    task_id: prev_id,
+                    delta: prev_delta,
+                    dev_paths_changed: prev_paths,
+                }),
+                PairUiMessage::Updated {
+                    task_id,
+                    delta,
+                    dev_paths_changed,
+                },
+            ) if *prev_id == task_id => {
+                prev_delta.state = delta.state;
+                prev_delta.dual_track = delta.dual_track;
+                prev_delta.presences = delta.presences;
+                prev_delta.new_entries.extend(delta.new_entries);
+                for path in dev_paths_changed {
+                    if !prev_paths.contains(&path) {
+                        prev_paths.push(path);
+                    }
+                }
+            }
+            (_, other) => out.push(other),
+        }
+    }
+    out
 }
 
 impl Drop for PairRuntimeHandle {
@@ -251,7 +299,7 @@ impl Drop for PairRuntimeHandle {
 }
 
 /// 后台运行中的单个活动会话包装。
-struct RunningPair {
+pub(super) struct RunningPair {
     session: PairSession,
     employee_a: AgentEmployee,
     employee_b: AgentEmployee,
@@ -260,10 +308,40 @@ struct RunningPair {
     last_timeline_len: usize,
     last_presences: [PeerPresence; 2],
     last_dual_track: DualTrackState,
+    last_state: PairSessionState,
 }
 
 impl RunningPair {
-    fn snapshot(&self) -> PairSnapshot {
+    #[cfg(test)]
+    pub(super) fn from_session_for_test(
+        session: PairSession,
+        employee_a: AgentEmployee,
+        employee_b: AgentEmployee,
+    ) -> Self {
+        let [pa, pb] = session.all_peer_presences();
+        let presences = [pa.clone(), pb.clone()];
+        let dual_track = session.dual_track().clone();
+        let state = session.state();
+        let timeline_len = session.timeline().len();
+        let effective_badge_b = employee_b.badge_index % winc_config::BADGE_COLORS;
+        Self {
+            session,
+            employee_a,
+            employee_b,
+            effective_badge_b,
+            last_timeline_len: timeline_len,
+            last_presences: presences,
+            last_dual_track: dual_track,
+            last_state: state,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn session_state(&self) -> PairSessionState {
+        self.session.state()
+    }
+
+    pub(super) fn snapshot(&self) -> PairSnapshot {
         let [pa, pb] = self.session.all_peer_presences();
         PairSnapshot {
             dev_worktree: self.session.sandbox().dev_worktree().to_path_buf(),
@@ -283,21 +361,43 @@ impl RunningPair {
         }
     }
 
-    /// 记录当前状态摘要，返回是否有可见变化需要通知界面线程。
-    fn take_changed(&mut self) -> bool {
+    /// 在发送完整 [`PairSnapshot`] 后同步本地追踪水位，避免后续增量重复发送已有时间线条目。
+    fn sync_tracking(&mut self) {
+        let [pa, pb] = self.session.all_peer_presences();
+        self.last_timeline_len = self.session.timeline().len();
+        self.last_presences = [pa.clone(), pb.clone()];
+        self.last_dual_track = self.session.dual_track().clone();
+        self.last_state = self.session.state();
+    }
+
+    /// 计算自上次发送以来的增量状态与新增时间线条目；若无可见变化且 `force == false` 则返回 `None`。
+    fn take_delta(&mut self, force: bool) -> Option<PairSessionDelta> {
         let [pa, pb] = self.session.all_peer_presences();
         let presences = [pa.clone(), pb.clone()];
         let dual_track = self.session.dual_track().clone();
-        let timeline_len = self.session.timeline().len();
-        let changed = timeline_len != self.last_timeline_len
+        let state = self.session.state();
+        let timeline = self.session.timeline();
+        let timeline_len = timeline.len();
+        let changed = force
+            || timeline_len != self.last_timeline_len
             || presences != self.last_presences
-            || dual_track != self.last_dual_track;
-        if changed {
-            self.last_timeline_len = timeline_len;
-            self.last_presences = presences;
-            self.last_dual_track = dual_track;
+            || dual_track != self.last_dual_track
+            || state != self.last_state;
+        if !changed {
+            return None;
         }
-        changed
+        let start = self.last_timeline_len.min(timeline_len);
+        let new_entries = timeline[start..].to_vec();
+        self.last_timeline_len = timeline_len;
+        self.last_presences = presences.clone();
+        self.last_dual_track = dual_track.clone();
+        self.last_state = state;
+        Some(PairSessionDelta {
+            state,
+            dual_track,
+            presences,
+            new_entries,
+        })
     }
 }
 
@@ -320,17 +420,13 @@ fn run_worker(
 ) {
     let mut running: HashMap<u64, RunningPair> = HashMap::new();
     let mut known_repo_roots: Vec<PathBuf> = Vec::new();
-    let mut remember_repo = |root: &Path| {
-        if !known_repo_roots.iter().any(|p| p == root) {
-            known_repo_roots.push(root.to_path_buf());
-        }
-    };
+    let wake_pending = Arc::new(AtomicBool::new(false));
 
     loop {
         let has_active = running
             .values()
             .any(|active| active.session.state() == PairSessionState::Active);
-        let cmd = if has_active {
+        let first_cmd = if has_active {
             match cmd_rx.recv_timeout(ACTIVE_POLL_INTERVAL) {
                 Ok(cmd) => Some(cmd),
                 Err(RecvTimeoutError::Timeout) => None,
@@ -343,416 +439,551 @@ fn run_worker(
             }
         };
 
-        if let Some(cmd) = cmd {
-            match cmd {
-                PairCommand::Shutdown => {
-                    for (_, active) in running.drain() {
-                        remember_repo(active.session.sandbox().repo_root());
-                        let _ = active.session.cancel();
-                    }
-                    let env = shell.env_vars();
-                    for repo_root in &known_repo_roots {
-                        let _ = PairSandbox::sweep_retired_sandboxes_with_env(
-                            repo_root,
-                            None,
-                            &[],
-                            &env,
+        if drain_worker_batch(
+            first_cmd,
+            &cmd_rx,
+            &wake_tx,
+            &ui_tx,
+            &mut proxy,
+            &shell,
+            &mut running,
+            &mut known_repo_roots,
+            &wake_pending,
+        ) {
+            break;
+        }
+    }
+}
+
+/// 轮询所有处于 `Active` 状态的会话（可跳过即将进入收尾或中止的目标任务），
+/// 并在轮询前清除合并唤醒标志以避免丢失轮询期间新到达的事件。
+fn poll_all_active(
+    running: &mut HashMap<u64, RunningPair>,
+    exclude_task_id: Option<u64>,
+    wake_pending: &AtomicBool,
+    ui_tx: &Sender<PairUiMessage>,
+    proxy: &Option<WindowProxy>,
+) {
+    wake_pending.swap(false, Ordering::AcqRel);
+    let active_ids: Vec<u64> = running
+        .iter()
+        .filter(|(id, a)| {
+            a.session.state() == PairSessionState::Active && exclude_task_id != Some(**id)
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    for task_id in active_ids {
+        if let Some(active) = running.get_mut(&task_id) {
+            poll_active_session(task_id, active, ui_tx, proxy);
+        }
+    }
+}
+
+/// 排空通道中所有已就绪指令：合并连续 `WakePoll`，在非 `WakePoll` 状态指令执行前冲刷
+/// 其他任务的挂起轮询；对即将执行 `RequestFinish` / `Abort` 的目标任务不执行 `Active` 态预轮询，
+/// 防止在收尾前向对端转发待处理 `[PROPOSAL]` Steering，同时由 `request_finish` 在 `Finishing` 态
+/// 排空并回传所有 `dev_paths_changed`。
+///
+/// 返回 `true` 表示收到 `PairCommand::Shutdown`，调用方应退出工作循环。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn drain_worker_batch(
+    first_cmd: Option<PairCommand>,
+    cmd_rx: &Receiver<PairCommand>,
+    wake_tx: &Sender<PairCommand>,
+    ui_tx: &Sender<PairUiMessage>,
+    proxy: &mut Option<WindowProxy>,
+    shell: &winc_editor::shell::Shell,
+    running: &mut HashMap<u64, RunningPair>,
+    known_repo_roots: &mut Vec<PathBuf>,
+    wake_pending: &Arc<AtomicBool>,
+) -> bool {
+    let mut remember_repo = |root: &Path| {
+        if !known_repo_roots.iter().any(|p| p == root) {
+            known_repo_roots.push(root.to_path_buf());
+        }
+    };
+
+    let mut pending_poll = false;
+    let mut next_cmd = first_cmd;
+    while let Some(cmd) = next_cmd {
+        if matches!(cmd, PairCommand::WakePoll) {
+            pending_poll = true;
+            next_cmd = cmd_rx.try_recv().ok();
+            continue;
+        }
+        if pending_poll && !matches!(cmd, PairCommand::Shutdown) {
+            let exclude_task_id = match &cmd {
+                PairCommand::RequestFinish { task_id, .. } | PairCommand::Abort { task_id, .. } => {
+                    Some(*task_id)
+                }
+                _ => None,
+            };
+            poll_all_active(running, exclude_task_id, wake_pending, ui_tx, proxy);
+            pending_poll = false;
+        }
+        match cmd {
+            PairCommand::Shutdown => {
+                for (_, active) in running.drain() {
+                    remember_repo(active.session.sandbox().repo_root());
+                    let _ = active.session.cancel();
+                }
+                let env = shell.env_vars();
+                for repo_root in known_repo_roots.iter() {
+                    let _ =
+                        PairSandbox::sweep_retired_sandboxes_with_env(repo_root, None, &[], &env);
+                }
+                return true;
+            }
+            PairCommand::RefreshTelemetry {
+                proxy: fresh_proxy,
+                usage_only,
+                target,
+                cached_codex_models,
+                cached_agy_models,
+            } => {
+                if proxy.is_none() && fresh_proxy.is_some() {
+                    *proxy = fresh_proxy.clone();
+                }
+                let ui_tx = ui_tx.clone();
+                let wake_proxy = fresh_proxy.or_else(|| proxy.clone());
+                let probe_shell = shell.clone();
+                let _ = thread::Builder::new()
+                    .name("wincco-telemetry-guard".to_owned())
+                    .spawn(move || {
+                        let (done_tx, done_rx) = mpsc::sync_channel(1);
+                        let spawned = thread::Builder::new()
+                            .name("wincco-telemetry".to_owned())
+                            .spawn(move || {
+                                let env = probe_shell.env_vars();
+                                let res = run_telemetry_probe(
+                                    usage_only,
+                                    target,
+                                    &cached_codex_models,
+                                    &cached_agy_models,
+                                    &env,
+                                );
+                                let _ = done_tx.send(res);
+                            });
+                        if spawned.is_err() {
+                            emit_ui(
+                                &ui_tx,
+                                &wake_proxy,
+                                PairUiMessage::TelemetryRefreshFailed { target },
+                            );
+                            return;
+                        }
+                        match done_rx.recv_timeout(TELEMETRY_REFRESH_TIMEOUT) {
+                            Ok((codex, agy)) => emit_ui(
+                                &ui_tx,
+                                &wake_proxy,
+                                PairUiMessage::TelemetryReady {
+                                    codex: codex.map(Box::new),
+                                    agy: agy.map(Box::new),
+                                },
+                            ),
+                            Err(_) => emit_ui(
+                                &ui_tx,
+                                &wake_proxy,
+                                PairUiMessage::TelemetryRefreshFailed { target },
+                            ),
+                        }
+                    });
+            }
+            PairCommand::ListGitHubIssues { task_id, repo_root } => {
+                let ui_tx = ui_tx.clone();
+                let proxy = proxy.clone();
+                let gh_shell = shell.clone();
+                let _ = thread::Builder::new()
+                    .name("wincco-gh-list".to_owned())
+                    .spawn(move || {
+                        let env = gh_shell.env_vars();
+                        let result = list_github_issues(&repo_root, &env);
+                        emit_ui(
+                            &ui_tx,
+                            &proxy,
+                            PairUiMessage::GitHubIssuesListed { task_id, result },
+                        );
+                    });
+            }
+            PairCommand::FetchGitHubIssue {
+                task_id,
+                repo_root,
+                reference,
+            } => {
+                let ui_tx = ui_tx.clone();
+                let proxy = proxy.clone();
+                let gh_shell = shell.clone();
+                let _ = thread::Builder::new()
+                    .name("wincco-gh-view".to_owned())
+                    .spawn(move || {
+                        let env = gh_shell.env_vars();
+                        let result = fetch_github_issue(&repo_root, &reference, &env);
+                        emit_ui(
+                            &ui_tx,
+                            &proxy,
+                            PairUiMessage::GitHubIssueFetched { task_id, result },
+                        );
+                    });
+            }
+            PairCommand::ListBaseBranches { repo_root } => {
+                let ui_tx = ui_tx.clone();
+                let proxy = proxy.clone();
+                let git_shell = shell.clone();
+                let _ = thread::Builder::new()
+                    .name("wincco-git-branches".to_owned())
+                    .spawn(move || {
+                        let env = git_shell.env_vars();
+                        let result = discover_repo_branches(&repo_root, &env);
+                        emit_ui(
+                            &ui_tx,
+                            &proxy,
+                            PairUiMessage::BaseBranchesListed { repo_root, result },
+                        );
+                    });
+            }
+            PairCommand::Start {
+                task_id,
+                repo_root,
+                base_ref,
+                target_branch,
+                requirement,
+                employee_a,
+                employee_b,
+                verify_command,
+                protected_paths,
+            } => {
+                remember_repo(&repo_root);
+                let env = shell.env_vars();
+                let _ = PairSandbox::sweep_retired_sandboxes_with_env(
+                    &repo_root,
+                    None,
+                    &protected_paths,
+                    &env,
+                );
+                if let Some(old) = running.remove(&task_id) {
+                    let _ = old.session.cancel();
+                }
+                match start_pair_session(
+                    &repo_root,
+                    base_ref.as_deref(),
+                    &target_branch,
+                    requirement,
+                    *employee_a,
+                    *employee_b,
+                    verify_command,
+                    &env,
+                    wake_tx,
+                    wake_pending,
+                ) {
+                    Ok(mut active) => {
+                        let snap = active.snapshot();
+                        active.sync_tracking();
+                        running.insert(task_id, active);
+                        emit_ui(
+                            ui_tx,
+                            proxy,
+                            PairUiMessage::Started {
+                                task_id,
+                                snapshot: Box::new(snap),
+                            },
                         );
                     }
-                    break;
-                }
-                PairCommand::RefreshTelemetry {
-                    proxy: fresh_proxy,
-                    usage_only,
-                    target,
-                    cached_codex_models,
-                    cached_agy_models,
-                } => {
-                    if proxy.is_none() && fresh_proxy.is_some() {
-                        proxy = fresh_proxy.clone();
+                    Err(err) => {
+                        emit_ui(
+                            ui_tx,
+                            proxy,
+                            PairUiMessage::Error {
+                                task_id: Some(task_id),
+                                context: "start",
+                                message: err.to_string(),
+                            },
+                        );
                     }
-                    let ui_tx = ui_tx.clone();
-                    let wake_proxy = fresh_proxy.or_else(|| proxy.clone());
-                    let probe_shell = shell.clone();
-                    let _ = thread::Builder::new()
-                        .name("wincco-telemetry-guard".to_owned())
-                        .spawn(move || {
-                            let (done_tx, done_rx) = mpsc::sync_channel(1);
-                            let spawned = thread::Builder::new()
-                                .name("wincco-telemetry".to_owned())
-                                .spawn(move || {
-                                    let env = probe_shell.env_vars();
-                                    let res = run_telemetry_probe(
-                                        usage_only,
-                                        target,
-                                        &cached_codex_models,
-                                        &cached_agy_models,
-                                        &env,
-                                    );
-                                    let _ = done_tx.send(res);
-                                });
-                            if spawned.is_err() {
+                }
+            }
+            PairCommand::NotifyDevSaved { task_id, path } => {
+                if let Some(active) = running.get_mut(&task_id) {
+                    sync_dev_saved(task_id, active, &path, ui_tx, proxy);
+                }
+            }
+            PairCommand::SendPrompt {
+                task_id,
+                instruction,
+                target,
+            } => {
+                if let Some(active) = running.get_mut(&task_id) {
+                    match active.session.send_user_prompt(&instruction, target) {
+                        Ok(()) => {
+                            if let Some(delta) = active.take_delta(true) {
                                 emit_ui(
-                                    &ui_tx,
-                                    &wake_proxy,
-                                    PairUiMessage::TelemetryRefreshFailed { target },
-                                );
-                                return;
-                            }
-                            match done_rx.recv_timeout(TELEMETRY_REFRESH_TIMEOUT) {
-                                Ok((codex, agy)) => emit_ui(
-                                    &ui_tx,
-                                    &wake_proxy,
-                                    PairUiMessage::TelemetryReady {
-                                        codex: codex.map(Box::new),
-                                        agy: agy.map(Box::new),
+                                    ui_tx,
+                                    proxy,
+                                    PairUiMessage::Updated {
+                                        task_id,
+                                        delta: Box::new(delta),
+                                        dev_paths_changed: Vec::new(),
                                     },
-                                ),
-                                Err(_) => emit_ui(
-                                    &ui_tx,
-                                    &wake_proxy,
-                                    PairUiMessage::TelemetryRefreshFailed { target },
-                                ),
+                                );
                             }
-                        });
-                }
-                PairCommand::ListGitHubIssues { task_id, repo_root } => {
-                    let ui_tx = ui_tx.clone();
-                    let proxy = proxy.clone();
-                    let gh_shell = shell.clone();
-                    let _ = thread::Builder::new()
-                        .name("wincco-gh-list".to_owned())
-                        .spawn(move || {
-                            let env = gh_shell.env_vars();
-                            let result = list_github_issues(&repo_root, &env);
-                            emit_ui(
-                                &ui_tx,
-                                &proxy,
-                                PairUiMessage::GitHubIssuesListed { task_id, result },
-                            );
-                        });
-                }
-                PairCommand::FetchGitHubIssue {
-                    task_id,
-                    repo_root,
-                    reference,
-                } => {
-                    let ui_tx = ui_tx.clone();
-                    let proxy = proxy.clone();
-                    let gh_shell = shell.clone();
-                    let _ = thread::Builder::new()
-                        .name("wincco-gh-view".to_owned())
-                        .spawn(move || {
-                            let env = gh_shell.env_vars();
-                            let result = fetch_github_issue(&repo_root, &reference, &env);
-                            emit_ui(
-                                &ui_tx,
-                                &proxy,
-                                PairUiMessage::GitHubIssueFetched { task_id, result },
-                            );
-                        });
-                }
-                PairCommand::ListBaseBranches { repo_root } => {
-                    let ui_tx = ui_tx.clone();
-                    let proxy = proxy.clone();
-                    let git_shell = shell.clone();
-                    let _ = thread::Builder::new()
-                        .name("wincco-git-branches".to_owned())
-                        .spawn(move || {
-                            let env = git_shell.env_vars();
-                            let result = discover_repo_branches(&repo_root, &env);
-                            emit_ui(
-                                &ui_tx,
-                                &proxy,
-                                PairUiMessage::BaseBranchesListed { repo_root, result },
-                            );
-                        });
-                }
-                PairCommand::Start {
-                    task_id,
-                    repo_root,
-                    base_ref,
-                    target_branch,
-                    requirement,
-                    employee_a,
-                    employee_b,
-                    verify_command,
-                    protected_paths,
-                } => {
-                    remember_repo(&repo_root);
-                    let env = shell.env_vars();
-                    let _ = PairSandbox::sweep_retired_sandboxes_with_env(
-                        &repo_root,
-                        None,
-                        &protected_paths,
-                        &env,
-                    );
-                    if let Some(old) = running.remove(&task_id) {
-                        let _ = old.session.cancel();
+                        }
+                        Err(err) => emit_ui(
+                            ui_tx,
+                            proxy,
+                            PairUiMessage::Error {
+                                task_id: Some(task_id),
+                                context: "prompt",
+                                message: err.to_string(),
+                            },
+                        ),
                     }
-                    match start_pair_session(
-                        &repo_root,
-                        base_ref.as_deref(),
-                        &target_branch,
-                        requirement,
-                        *employee_a,
-                        *employee_b,
-                        verify_command,
-                        &env,
-                        &wake_tx,
-                        &proxy,
-                    ) {
-                        Ok(mut active) => {
-                            let snap = active.snapshot();
-                            active.take_changed();
-                            running.insert(task_id, active);
+                }
+            }
+            PairCommand::SendSelection {
+                task_id,
+                selection,
+                instruction,
+                target,
+            } => {
+                if let Some(active) = running.get_mut(&task_id) {
+                    match active
+                        .session
+                        .send_selection_supplement(selection, &instruction, target)
+                    {
+                        Ok(()) => {
+                            if let Some(delta) = active.take_delta(true) {
+                                emit_ui(
+                                    ui_tx,
+                                    proxy,
+                                    PairUiMessage::Updated {
+                                        task_id,
+                                        delta: Box::new(delta),
+                                        dev_paths_changed: Vec::new(),
+                                    },
+                                );
+                            }
+                        }
+                        Err(err) => emit_ui(
+                            ui_tx,
+                            proxy,
+                            PairUiMessage::Error {
+                                task_id: Some(task_id),
+                                context: "selection",
+                                message: err.to_string(),
+                            },
+                        ),
+                    }
+                }
+            }
+            PairCommand::WakePoll => {}
+            PairCommand::RequestFinish {
+                task_id,
+                test_command,
+            } => {
+                if let Some(active) = running.get_mut(&task_id) {
+                    handle_request_finish(task_id, test_command.as_deref(), active, ui_tx, proxy);
+                }
+            }
+            PairCommand::ResumeDevelopment {
+                task_id,
+                extra_prompt,
+            } => {
+                if let Some(active) = running.get_mut(&task_id) {
+                    match active.session.resume_development(extra_prompt.as_deref()) {
+                        Ok(()) => {
+                            active.sync_tracking();
                             emit_ui(
-                                &ui_tx,
-                                &proxy,
-                                PairUiMessage::Started {
+                                ui_tx,
+                                proxy,
+                                PairUiMessage::Resumed {
                                     task_id,
-                                    snapshot: Box::new(snap),
+                                    snapshot: Box::new(active.snapshot()),
+                                },
+                            );
+                        }
+                        Err(err) => emit_ui(
+                            ui_tx,
+                            proxy,
+                            PairUiMessage::Error {
+                                task_id: Some(task_id),
+                                context: "resume",
+                                message: err.to_string(),
+                            },
+                        ),
+                    }
+                }
+            }
+            PairCommand::DeliverBranch {
+                task_id,
+                target_branch,
+                commit_message,
+                keep_dev_worktree,
+            } => {
+                let outcome = running.get_mut(&task_id).map(|active| {
+                    active.session.try_deliver_branch_with_options(
+                        target_branch.as_deref(),
+                        &commit_message,
+                        keep_dev_worktree,
+                    )
+                });
+                if let Some(result) = outcome {
+                    match result {
+                        Ok(delivered) => {
+                            remember_repo(&delivered.repo_root);
+                            let _ = running.remove(&task_id);
+                            emit_ui(
+                                ui_tx,
+                                proxy,
+                                PairUiMessage::Delivered {
+                                    task_id,
+                                    delivered: Box::new(delivered),
                                 },
                             );
                         }
                         Err(err) => {
+                            let context =
+                                if matches!(err, wincco_pair::PairError::BranchAlreadyExists(_)) {
+                                    "deliver-branch-exists"
+                                } else {
+                                    "deliver"
+                                };
                             emit_ui(
-                                &ui_tx,
-                                &proxy,
+                                ui_tx,
+                                proxy,
                                 PairUiMessage::Error {
                                     task_id: Some(task_id),
-                                    context: "start",
+                                    context,
                                     message: err.to_string(),
                                 },
                             );
                         }
                     }
                 }
-                PairCommand::NotifyDevSaved { task_id, path } => {
-                    if let Some(active) = running.get_mut(&task_id) {
-                        sync_dev_saved(task_id, active, &path, &ui_tx, &proxy);
-                    }
-                }
-                PairCommand::SendPrompt {
-                    task_id,
-                    instruction,
-                    target,
-                } => {
-                    if let Some(active) = running.get_mut(&task_id) {
-                        match active.session.send_user_prompt(&instruction, target) {
-                            Ok(()) => {
-                                active.take_changed();
-                                emit_ui(
-                                    &ui_tx,
-                                    &proxy,
-                                    PairUiMessage::Updated {
-                                        task_id,
-                                        snapshot: Box::new(active.snapshot()),
-                                        dev_paths_changed: Vec::new(),
-                                    },
-                                );
-                            }
-                            Err(err) => emit_ui(
-                                &ui_tx,
-                                &proxy,
-                                PairUiMessage::Error {
-                                    task_id: Some(task_id),
-                                    context: "prompt",
-                                    message: err.to_string(),
-                                },
-                            ),
-                        }
-                    }
-                }
-                PairCommand::SendSelection {
-                    task_id,
-                    selection,
-                    instruction,
-                    target,
-                } => {
-                    if let Some(active) = running.get_mut(&task_id) {
-                        match active.session.send_selection_supplement(
-                            selection,
-                            &instruction,
-                            target,
-                        ) {
-                            Ok(()) => {
-                                active.take_changed();
-                                emit_ui(
-                                    &ui_tx,
-                                    &proxy,
-                                    PairUiMessage::Updated {
-                                        task_id,
-                                        snapshot: Box::new(active.snapshot()),
-                                        dev_paths_changed: Vec::new(),
-                                    },
-                                );
-                            }
-                            Err(err) => emit_ui(
-                                &ui_tx,
-                                &proxy,
-                                PairUiMessage::Error {
-                                    task_id: Some(task_id),
-                                    context: "selection",
-                                    message: err.to_string(),
-                                },
-                            ),
-                        }
-                    }
-                }
-                PairCommand::WakePoll => {}
-                PairCommand::RequestFinish {
-                    task_id,
-                    test_command,
-                } => {
-                    if let Some(active) = running.get_mut(&task_id) {
-                        match active.session.request_finish(test_command.as_deref()) {
-                            Ok(preview) => {
-                                active.take_changed();
-                                let snap = active.snapshot();
-                                emit_ui(
-                                    &ui_tx,
-                                    &proxy,
-                                    PairUiMessage::FinishReady {
-                                        task_id,
-                                        snapshot: Box::new(snap),
-                                        preview: Box::new(preview),
-                                    },
-                                );
-                            }
-                            Err(err) => {
-                                active.take_changed();
-                                emit_ui(
-                                    &ui_tx,
-                                    &proxy,
-                                    PairUiMessage::Error {
-                                        task_id: Some(task_id),
-                                        context: "finish",
-                                        message: err.to_string(),
-                                    },
-                                );
-                            }
-                        }
-                    }
-                }
-                PairCommand::ResumeDevelopment {
-                    task_id,
-                    extra_prompt,
-                } => {
-                    if let Some(active) = running.get_mut(&task_id) {
-                        match active.session.resume_development(extra_prompt.as_deref()) {
-                            Ok(()) => {
-                                active.take_changed();
-                                emit_ui(
-                                    &ui_tx,
-                                    &proxy,
-                                    PairUiMessage::Resumed {
-                                        task_id,
-                                        snapshot: Box::new(active.snapshot()),
-                                    },
-                                );
-                            }
-                            Err(err) => emit_ui(
-                                &ui_tx,
-                                &proxy,
-                                PairUiMessage::Error {
-                                    task_id: Some(task_id),
-                                    context: "resume",
-                                    message: err.to_string(),
-                                },
-                            ),
-                        }
-                    }
-                }
-                PairCommand::DeliverBranch {
-                    task_id,
-                    target_branch,
-                    commit_message,
-                    keep_dev_worktree,
-                } => {
-                    let outcome = running.get_mut(&task_id).map(|active| {
-                        active.session.try_deliver_branch_with_options(
-                            target_branch.as_deref(),
-                            &commit_message,
-                            keep_dev_worktree,
-                        )
-                    });
-                    if let Some(result) = outcome {
-                        match result {
-                            Ok(delivered) => {
-                                remember_repo(&delivered.repo_root);
-                                let _ = running.remove(&task_id);
-                                emit_ui(
-                                    &ui_tx,
-                                    &proxy,
-                                    PairUiMessage::Delivered {
-                                        task_id,
-                                        delivered: Box::new(delivered),
-                                    },
-                                );
-                            }
-                            Err(err) => {
-                                let context = if matches!(
-                                    err,
-                                    wincco_pair::PairError::BranchAlreadyExists(_)
-                                ) {
-                                    "deliver-branch-exists"
-                                } else {
-                                    "deliver"
-                                };
-                                emit_ui(
-                                    &ui_tx,
-                                    &proxy,
-                                    PairUiMessage::Error {
-                                        task_id: Some(task_id),
-                                        context,
-                                        message: err.to_string(),
-                                    },
-                                );
-                            }
-                        }
-                    }
-                }
-                PairCommand::Abort {
-                    task_id,
-                    keep_dev_worktree,
-                } => {
-                    if let Some(active) = running.remove(&task_id) {
-                        let repo_root = active.session.sandbox().repo_root().to_path_buf();
-                        remember_repo(&repo_root);
-                        let _ = active.session.cancel_with_options(keep_dev_worktree);
-                        emit_ui(
-                            &ui_tx,
-                            &proxy,
-                            PairUiMessage::Aborted { task_id, repo_root },
-                        );
-                    }
-                }
-                PairCommand::SweepRetired {
-                    repo_root,
-                    protected_paths,
-                } => {
+            }
+            PairCommand::Abort {
+                task_id,
+                keep_dev_worktree,
+            } => {
+                if let Some(active) = running.remove(&task_id) {
+                    let repo_root = active.session.sandbox().repo_root().to_path_buf();
                     remember_repo(&repo_root);
-                    let env = shell.env_vars();
-                    let _ = PairSandbox::sweep_retired_sandboxes_with_env(
-                        &repo_root,
-                        None,
-                        &protected_paths,
-                        &env,
-                    );
+                    let _ = active.session.cancel_with_options(keep_dev_worktree);
+                    emit_ui(ui_tx, proxy, PairUiMessage::Aborted { task_id, repo_root });
                 }
+            }
+            PairCommand::SweepRetired {
+                repo_root,
+                protected_paths,
+            } => {
+                remember_repo(&repo_root);
+                let env = shell.env_vars();
+                let _ = PairSandbox::sweep_retired_sandboxes_with_env(
+                    &repo_root,
+                    None,
+                    &protected_paths,
+                    &env,
+                );
             }
         }
+        next_cmd = cmd_rx.try_recv().ok();
+    }
 
-        let active_ids: Vec<u64> = running
-            .iter()
-            .filter(|(_, a)| a.session.state() == PairSessionState::Active)
-            .map(|(id, _)| *id)
-            .collect();
-        for task_id in active_ids {
-            if let Some(active) = running.get_mut(&task_id) {
-                poll_active_session(task_id, active, &ui_tx, &proxy);
+    poll_all_active(running, None, wake_pending, ui_tx, proxy);
+    false
+}
+
+/// 收集一次 `request_finish` 期间同步写入或删除 `dev-worktree/` 的全部绝对路径（去重）。
+fn collect_finish_dev_paths(active: &mut RunningPair, prev_timeline: usize) -> Vec<PathBuf> {
+    let synced_rels = active.session.take_finish_synced_dev_files();
+    let dev_root = active.session.sandbox().dev_worktree();
+    let mut dev_paths_changed: Vec<PathBuf> = Vec::new();
+    for rel in synced_rels {
+        let abs = dev_root.join(rel);
+        if !dev_paths_changed.contains(&abs) {
+            dev_paths_changed.push(abs);
+        }
+    }
+    for entry in &active.session.timeline()[prev_timeline..] {
+        if let wincco_pair::TimelineEventKind::CodeEdit { ref rel_path } = entry.kind {
+            let abs = dev_root.join(rel_path);
+            if !dev_paths_changed.contains(&abs) {
+                dev_paths_changed.push(abs);
             }
+        }
+    }
+    dev_paths_changed
+}
+
+/// 处理 `PairCommand::RequestFinish`：直接进入 `PairSession::request_finish`（立即切入 `Finishing`
+/// 以禁止对端转发，随后取消回合、排空事件并收敛三目录），并将所有实际写入/删除 `dev-worktree/` 的路径
+/// 回传给编辑器重读；失败时一律回退至 `Active` 并清除陈旧预览。
+fn handle_request_finish(
+    task_id: u64,
+    test_command: Option<&str>,
+    active: &mut RunningPair,
+    ui_tx: &Sender<PairUiMessage>,
+    proxy: &Option<WindowProxy>,
+) {
+    let prev_state = active.session.state();
+    let prev_timeline = active.session.timeline().len();
+    match active.session.request_finish(test_command) {
+        Ok(preview) => {
+            let finish_dev_paths = collect_finish_dev_paths(active, prev_timeline);
+            if !finish_dev_paths.is_empty()
+                && let Some(mut delta) = active.take_delta(true)
+            {
+                // 保持进入收尾前的稳定状态，待紧随其后的 `FinishReady` 原子写入 `preview` 并切入交付态。
+                delta.state = prev_state;
+                emit_ui(
+                    ui_tx,
+                    proxy,
+                    PairUiMessage::Updated {
+                        task_id,
+                        delta: Box::new(delta),
+                        dev_paths_changed: finish_dev_paths,
+                    },
+                );
+            }
+            active.sync_tracking();
+            let snap = active.snapshot();
+            emit_ui(
+                ui_tx,
+                proxy,
+                PairUiMessage::FinishReady {
+                    task_id,
+                    snapshot: Box::new(snap),
+                    preview: Box::new(preview),
+                },
+            );
+        }
+        Err(err) => {
+            let finish_dev_paths = collect_finish_dev_paths(active, prev_timeline);
+            let force_delta =
+                !finish_dev_paths.is_empty() || prev_state != PairSessionState::Active;
+            if let Some(mut delta) = active.take_delta(force_delta) {
+                // 防御性保护：失败的 `RequestFinish` 一律回退至 `Active`，绝不发布 `Finishing` 或陈旧 `ReadyForDelivery`。
+                if delta.state != PairSessionState::Active {
+                    delta.state = PairSessionState::Active;
+                    active.last_state = PairSessionState::Active;
+                }
+                emit_ui(
+                    ui_tx,
+                    proxy,
+                    PairUiMessage::Updated {
+                        task_id,
+                        delta: Box::new(delta),
+                        dev_paths_changed: finish_dev_paths,
+                    },
+                );
+            }
+            emit_ui(
+                ui_tx,
+                proxy,
+                PairUiMessage::Error {
+                    task_id: Some(task_id),
+                    context: "finish",
+                    message: err.to_string(),
+                },
+            );
         }
     }
 }
@@ -804,7 +1035,7 @@ fn start_pair_session(
     verify_command: Option<String>,
     env: &[(String, String)],
     wake_tx: &Sender<PairCommand>,
-    proxy: &Option<WindowProxy>,
+    wake_pending: &Arc<AtomicBool>,
 ) -> Result<RunningPair, wincco_pair::PairError> {
     let sandbox = PairSandbox::create_with_env(repo_root, base_ref, target_branch, None, env)?;
     let repo_has_root_co_soul = sandbox.dev_worktree().join(CO_SOUL_FILE_NAME).exists();
@@ -830,18 +1061,19 @@ fn start_pair_session(
         });
     }
 
-    let make_wake = |wake_tx: Sender<PairCommand>, proxy: Option<WindowProxy>| {
+    let make_wake = |wake_tx: Sender<PairCommand>, wake_pending: Arc<AtomicBool>| {
         Arc::new(move || {
-            let _ = wake_tx.send(PairCommand::WakePoll);
-            if let Some(ref proxy) = proxy {
-                let _ = proxy.send_event(UserEvent::Pair);
+            if !wake_pending.swap(true, Ordering::AcqRel) {
+                let _ = wake_tx.send(PairCommand::WakePoll);
             }
         })
     };
 
-    let make_file_cb = |wake_tx: Sender<PairCommand>| {
+    let make_file_cb = |wake_tx: Sender<PairCommand>, wake_pending: Arc<AtomicBool>| {
         Arc::new(move |_path: &Path| {
-            let _ = wake_tx.send(PairCommand::WakePoll);
+            if !wake_pending.swap(true, Ordering::AcqRel) {
+                let _ = wake_tx.send(PairCommand::WakePoll);
+            }
         })
     };
 
@@ -853,8 +1085,8 @@ fn start_pair_session(
         sandbox.agent_a_dir().to_path_buf(),
         env.to_vec(),
         Some(prompt_a),
-        Some(make_wake(wake_tx.clone(), proxy.clone())),
-        Some(make_file_cb(wake_tx.clone())),
+        Some(make_wake(wake_tx.clone(), Arc::clone(wake_pending))),
+        Some(make_file_cb(wake_tx.clone(), Arc::clone(wake_pending))),
     ) {
         Ok(agent) => agent,
         Err(err) => {
@@ -868,8 +1100,8 @@ fn start_pair_session(
         sandbox.agent_b_dir().to_path_buf(),
         env.to_vec(),
         Some(prompt_b),
-        Some(make_wake(wake_tx.clone(), proxy.clone())),
-        Some(make_file_cb(wake_tx.clone())),
+        Some(make_wake(wake_tx.clone(), Arc::clone(wake_pending))),
+        Some(make_file_cb(wake_tx.clone(), Arc::clone(wake_pending))),
     ) {
         Ok(agent) => agent,
         Err(err) => {
@@ -898,6 +1130,7 @@ fn start_pair_session(
     let [pa, pb] = session.all_peer_presences();
     let presences = [pa.clone(), pb.clone()];
     let dual_track = session.dual_track().clone();
+    let state = session.state();
     let timeline_len = session.timeline().len();
     Ok(RunningPair {
         session,
@@ -907,6 +1140,7 @@ fn start_pair_session(
         last_timeline_len: timeline_len,
         last_presences: presences,
         last_dual_track: dual_track,
+        last_state: state,
     })
 }
 
@@ -942,13 +1176,13 @@ fn sync_dev_saved(
             } else {
                 Vec::new()
             };
-            if active.take_changed() || !dev_paths_changed.is_empty() {
+            if let Some(delta) = active.take_delta(!dev_paths_changed.is_empty()) {
                 emit_ui(
                     ui_tx,
                     proxy,
                     PairUiMessage::Updated {
                         task_id,
-                        snapshot: Box::new(active.snapshot()),
+                        delta: Box::new(delta),
                         dev_paths_changed,
                     },
                 );
@@ -1021,13 +1255,13 @@ fn poll_active_session(
         }
     }
 
-    if active.take_changed() || !dev_paths_changed.is_empty() {
+    if let Some(delta) = active.take_delta(!dev_paths_changed.is_empty()) {
         emit_ui(
             ui_tx,
             proxy,
             PairUiMessage::Updated {
                 task_id,
-                snapshot: Box::new(active.snapshot()),
+                delta: Box::new(delta),
                 dev_paths_changed,
             },
         );

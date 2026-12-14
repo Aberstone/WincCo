@@ -849,7 +849,30 @@ impl SyncEngine {
     ///
     /// 当扫描目录或读写文件失败时返回 [`PairError`]。
     pub fn flush_and_check_converged(&mut self) -> Result<bool, PairError> {
-        let _ = self.poll_watcher()?;
+        self.flush_and_check_converged_with_dev_paths()
+            .map(|(converged, _)| converged)
+    }
+
+    /// 排空全部待处理改动并校验三目录收敛，同时返回本次实际写入或删除 `dev-worktree/` 的相对路径列表。
+    pub(crate) fn flush_and_check_converged_with_dev_paths(
+        &mut self,
+    ) -> Result<(bool, Vec<PathBuf>), PairError> {
+        let mut synced_dev = Vec::new();
+        let mut record_dev = |rel: &Path, outcome: &SyncOutcome| {
+            let touched = match outcome {
+                SyncOutcome::Synced { written_sites, .. } => {
+                    written_sites.contains(&ReplicaSite::Dev)
+                }
+                SyncOutcome::Deleted { deleted_sites } => deleted_sites.contains(&ReplicaSite::Dev),
+                SyncOutcome::NoChange | SyncOutcome::EchoSuppressed | SyncOutcome::Skipped => false,
+            };
+            if touched && !synced_dev.iter().any(|p| p == rel) {
+                synced_dev.push(rel.to_path_buf());
+            }
+        };
+        for (rel, outcome) in self.poll_watcher()? {
+            record_dev(&rel, &outcome);
+        }
         self.refresh_ignore_rules();
 
         // 收集所有已知跟踪文件与三目录中当前存在的非忽略文件，优先同步 `.gitignore` 以统一三方忽略规则。
@@ -863,7 +886,8 @@ impl SyncEngine {
         let mut gitignore_synced = false;
         for rel in candidates.iter().filter(|rel| is_gitignore_path(rel)) {
             let trigger = self.pick_dirty_site(rel).unwrap_or(ReplicaSite::Dev);
-            let _ = self.sync_file_from(trigger, rel)?;
+            let outcome = self.sync_file_from(trigger, rel)?;
+            record_dev(rel, &outcome);
             gitignore_synced = true;
         }
         if gitignore_synced {
@@ -887,7 +911,8 @@ impl SyncEngine {
                 continue;
             }
             let trigger = self.pick_dirty_site(rel).unwrap_or(ReplicaSite::Dev);
-            let _ = self.sync_file_from(trigger, rel)?;
+            let outcome = self.sync_file_from(trigger, rel)?;
+            record_dev(rel, &outcome);
         }
         self.suspend_ignored_tracked_files();
         self.pending_gitignore_scopes.clear();
@@ -917,14 +942,14 @@ impl SyncEngine {
             // 普通文件与目录/符号链接/FIFO 等碰撞，或已跟踪文件变为非普通文件，均属未解决冲突，绝不误判为收敛。
             if has_conflict {
                 if tracked || has_regular {
-                    return Ok(false);
+                    return Ok((false, synced_dev));
                 }
                 continue;
             }
 
             if has_missing {
                 if tracked {
-                    return Ok(false);
+                    return Ok((false, synced_dev));
                 }
                 // 仅当全部已存在的普通文件均为未跟踪二进制文件时跳过；只要存在任一普通文本文件未收敛就返回 false。
                 let mut any_text = false;
@@ -938,7 +963,7 @@ impl SyncEngine {
                     }
                 }
                 if any_text {
-                    return Ok(false);
+                    return Ok((false, synced_dev));
                 }
                 continue;
             }
@@ -957,11 +982,11 @@ impl SyncEngine {
                 continue;
             }
             if !(hashes[0] == hashes[1] && hashes[1] == hashes[2]) {
-                return Ok(false);
+                return Ok((false, synced_dev));
             }
         }
 
-        Ok(true)
+        Ok((true, synced_dev))
     }
 
     /// 扫描初始 `dev-worktree/` 文件建立三方一致基线。
