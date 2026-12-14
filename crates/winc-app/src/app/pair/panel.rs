@@ -17,7 +17,7 @@ use wincco_pair::{DeliveredBranch, PairSessionState, TargetPeer, TimelineEntry};
 
 use super::{
     AgentPreset, PairBusy, PairCreateForm, PairFieldId, PairModal, PairMultilineField,
-    PairSnapshot, PairTimelineFilter,
+    PairSessionDelta, PairSnapshot, PairTimelineFilter, TimelineLayoutCache,
 };
 use crate::app::{App, Focus};
 use crate::field::TextField;
@@ -96,10 +96,9 @@ pub(crate) struct PairTaskTab {
     pub(crate) timeline_filter: PairTimelineFilter,
     /// 按三个筛选项（全部 / 思考主导 / 实际编辑）独立保存的时间线滚动、锚点与未读状态。
     pub(crate) timeline_views: [TimelineScrollState; 3],
-    /// 时间线事件视口、总内容高及本帧测量出的 `(seq, top_y, height)` 行表（供滚动条与锚点计算）。
+    /// 时间线事件视口与增量折行排版/三筛选前缀和缓存（供虚拟化绘制、滚动条与 `O(log N)` 锚点查询共用）。
     pub(crate) timeline_viewport: Rect,
-    pub(crate) timeline_content_h: f32,
-    pub(crate) timeline_rows: Vec<(u64, f32, f32)>,
+    pub(crate) timeline_cache: TimelineLayoutCache,
     /// 实时结对底部紧凑输入卡（`Enter` 换行、`Ctrl+Enter` 发送）。
     pub(crate) composer: PairMultilineField,
     /// 补充要求接收人（双方 / Agent A / Agent B）。
@@ -167,8 +166,7 @@ impl PairTaskTab {
             timeline_filter: PairTimelineFilter::All,
             timeline_views: std::array::from_fn(|_| TimelineScrollState::default()),
             timeline_viewport: Rect::default(),
-            timeline_content_h: 0.0,
-            timeline_rows: Vec::new(),
+            timeline_cache: TimelineLayoutCache::default(),
             composer: PairMultilineField::default(),
             composer_target: TargetPeer::Both,
             dismissed_selection_key: None,
@@ -247,46 +245,104 @@ impl PairTaskTab {
         &mut self.timeline_views[Self::filter_index(self.timeline_filter)]
     }
 
-    /// 收到新的时间线快照时，按三个筛选视图分别统计新增未读事件（不重复计数已有 `seq`）。
-    pub(crate) fn note_timeline_entries(&mut self, entries: &[TimelineEntry]) {
-        let filters = [
-            PairTimelineFilter::All,
-            PairTimelineFilter::Thought,
-            PairTimelineFilter::Edit,
-        ];
-        for (idx, filter) in filters.into_iter().enumerate() {
-            let state = &mut self.timeline_views[idx];
-            let mut max_seq = state.last_seen_seq;
-            let mut added = 0usize;
-            for entry in entries {
-                if entry.seq > state.last_seen_seq
-                    && super::PairState::matches_timeline_filter(filter, &entry.kind)
-                {
-                    added += 1;
-                }
-                if entry.seq > max_seq {
-                    max_seq = entry.seq;
-                }
+    /// 返回当前筛选视图下时间线的总内容高度（逻辑像素，直接读取缓存前缀和）。
+    #[must_use]
+    pub(crate) fn timeline_content_h(&self) -> f32 {
+        self.timeline_cache.content_h(self.timeline_filter)
+    }
+
+    /// 增量同步时间线折行排版与三筛选前缀和缓存（零克隆，稳态 `O(1)`，追加 `O(ΔN)`）。
+    pub(crate) fn sync_timeline_layout(
+        &mut self,
+        text_w: f32,
+        ui_font_size: f32,
+        measure: impl FnMut(&str) -> f32,
+    ) -> usize {
+        let Some(snap) = self.snapshot.as_ref() else {
+            self.timeline_cache.clear();
+            return 0;
+        };
+        self.timeline_cache
+            .sync(&snap.timeline, text_w, ui_font_size, measure)
+    }
+
+    /// 应用完整会话快照（`Started` 重置缓存与滚动状态；`FinishReady`/`Resumed` 保留匹配前缀缓存）。
+    pub(crate) fn apply_full_snapshot(&mut self, snap: PairSnapshot, reset_session: bool) {
+        if reset_session {
+            self.timeline_filter = PairTimelineFilter::All;
+            self.timeline_views = std::array::from_fn(|_| TimelineScrollState::default());
+            self.timeline_cache.clear();
+            self.note_timeline_entries(&snap.timeline);
+            self.snapshot = Some(snap);
+            return;
+        }
+        let matching_prefix_len = self.snapshot.as_ref().and_then(|prev| {
+            let prev_len = prev.timeline.len();
+            if prev_len > snap.timeline.len() {
+                return None;
             }
-            if state.last_seen_seq > 0 && !state.pinned_to_bottom && added > 0 {
-                state.unread = state.unread.saturating_add(added);
+            if prev_len == 0
+                || (prev.timeline[0].seq == snap.timeline[0].seq
+                    && prev.timeline[prev_len - 1].seq == snap.timeline[prev_len - 1].seq)
+            {
+                Some(prev_len)
+            } else {
+                None
             }
-            state.last_seen_seq = max_seq;
+        });
+        if let Some(prev_len) = matching_prefix_len {
+            self.note_timeline_entries(&snap.timeline[prev_len..]);
+        } else {
+            self.timeline_cache.clear();
+            self.note_timeline_entries(&snap.timeline);
+        }
+        self.snapshot = Some(snap);
+    }
+
+    /// 增量应用后台推送的 [`PairSessionDelta`]，仅追加严格单调递增的新时间线条目并在 `O(ΔN)` 内更新未读数。
+    pub(crate) fn apply_delta(&mut self, delta: PairSessionDelta) {
+        let Some(snap) = self.snapshot.as_mut() else {
+            return;
+        };
+        snap.state = delta.state;
+        if delta.state == PairSessionState::Active {
+            snap.preview = None;
+        }
+        snap.dual_track = delta.dual_track;
+        snap.presences = delta.presences;
+        if delta.new_entries.is_empty() {
+            return;
+        }
+        let prev_len = snap.timeline.len();
+        let mut last_seq = snap.timeline.last().map_or(0, |e| e.seq);
+        for entry in delta.new_entries {
+            if entry.seq > last_seq {
+                last_seq = entry.seq;
+                snap.timeline.push(entry);
+            }
+        }
+        if snap.timeline.len() > prev_len {
+            note_timeline_views(&mut self.timeline_views, &snap.timeline[prev_len..]);
         }
     }
 
-    /// 将当前筛选视图手动滚动至目标像素偏移 `target_scroll`（自动更新粘底标记、锚点与未读数）。
+    /// 收到新追加的时间线条目切片时，单趟 `O(ΔN)` 更新三个筛选视图的未读计数（按 `seq` 去重）。
+    pub(crate) fn note_timeline_entries(&mut self, new_entries: &[TimelineEntry]) {
+        note_timeline_views(&mut self.timeline_views, new_entries);
+    }
+
+    /// 将当前筛选视图手动滚动至目标像素偏移 `target_scroll`（`O(log N)` 更新粘底标记、锚点与未读数）。
     pub(crate) fn set_timeline_scroll(&mut self, target_scroll: f32) {
-        let max_scroll = (self.timeline_content_h - self.timeline_viewport.h).max(0.0);
+        let content_h = self.timeline_content_h();
+        let max_scroll = (content_h - self.timeline_viewport.h).max(0.0);
         let clamped = target_scroll.clamp(0.0, max_scroll);
         let pinned = max_scroll <= 0.5 || clamped >= max_scroll - 0.5;
         let anchor = if pinned {
             None
         } else {
-            self.timeline_rows
-                .iter()
-                .find(|&&(_, top, h)| top + h > clamped)
-                .map(|&(seq, top, _)| (seq, top - clamped))
+            self.timeline_cache
+                .rows_for(self.timeline_filter)
+                .first_visible_anchor(clamped)
         };
         let state = self.timeline_state_mut();
         state.scroll = clamped;
@@ -303,7 +359,7 @@ impl PairTaskTab {
 
     /// 立即跳到当前筛选视图的最新事件并恢复粘底自动跟随。
     pub(crate) fn jump_timeline_latest(&mut self) {
-        let max_scroll = (self.timeline_content_h - self.timeline_viewport.h).max(0.0);
+        let max_scroll = (self.timeline_content_h() - self.timeline_viewport.h).max(0.0);
         let state = self.timeline_state_mut();
         state.scroll = max_scroll;
         state.pinned_to_bottom = true;
@@ -312,9 +368,10 @@ impl PairTaskTab {
         state.anchor_offset = 0.0;
     }
 
-    /// 根据本帧重新排版后的行表与内容高，同步或恢复当前筛选视图的滚动位置。
+    /// 根据增量排版缓存中的前缀和行表，以 `O(log N)` 同步或恢复当前筛选视图的滚动位置。
     pub(crate) fn reconcile_timeline_scroll(&mut self) {
-        let max_scroll = (self.timeline_content_h - self.timeline_viewport.h).max(0.0);
+        let content_h = self.timeline_content_h();
+        let max_scroll = (content_h - self.timeline_viewport.h).max(0.0);
         let idx = Self::filter_index(self.timeline_filter);
         if max_scroll <= 0.5 {
             let state = &mut self.timeline_views[idx];
@@ -333,13 +390,52 @@ impl PairTaskTab {
             state.scroll = max_scroll;
             state.unread = 0;
         } else if let Some(seq) = anchor_seq
-            && let Some(&(_, top, _)) = self.timeline_rows.iter().find(|&&(s, _, _)| s == seq)
+            && let Some(top) = self
+                .timeline_cache
+                .rows_for(self.timeline_filter)
+                .find_seq_top(seq)
         {
             self.timeline_views[idx].scroll = (top - anchor_offset).clamp(0.0, max_scroll);
         } else {
             self.timeline_views[idx].scroll =
                 self.timeline_views[idx].scroll.clamp(0.0, max_scroll);
         }
+    }
+}
+
+/// 单趟 `O(ΔN)` 按三个筛选视图分别统计新增未读事件（按单调 `seq` 自动去重）。
+fn note_timeline_views(views: &mut [TimelineScrollState; 3], new_entries: &[TimelineEntry]) {
+    if new_entries.is_empty() {
+        return;
+    }
+    const FILTERS: [PairTimelineFilter; 3] = [
+        PairTimelineFilter::All,
+        PairTimelineFilter::Thought,
+        PairTimelineFilter::Edit,
+    ];
+    let prev_seen = [
+        views[0].last_seen_seq,
+        views[1].last_seen_seq,
+        views[2].last_seen_seq,
+    ];
+    let mut max_seen = prev_seen;
+    let mut added = [0usize; 3];
+    for entry in new_entries {
+        for idx in 0..3 {
+            if entry.seq > max_seen[idx] {
+                if super::PairState::matches_timeline_filter(FILTERS[idx], &entry.kind) {
+                    added[idx] += 1;
+                }
+                max_seen[idx] = entry.seq;
+            }
+        }
+    }
+    for idx in 0..3 {
+        let state = &mut views[idx];
+        if prev_seen[idx] > 0 && !state.pinned_to_bottom && added[idx] > 0 {
+            state.unread = state.unread.saturating_add(added[idx]);
+        }
+        state.last_seen_seq = max_seen[idx];
     }
 }
 
@@ -498,10 +594,11 @@ impl App {
             return None;
         }
         let v = tab.timeline_viewport;
-        if v.w <= 0.0 || v.h <= 0.0 || tab.timeline_content_h <= v.h + 0.5 {
+        let content_h = tab.timeline_content_h();
+        if v.w <= 0.0 || v.h <= 0.0 || content_h <= v.h + 0.5 {
             return None;
         }
-        Some((v, tab.timeline_state().scroll, tab.timeline_content_h))
+        Some((v, tab.timeline_state().scroll, content_h))
     }
 
     /// 将当前活动任务的时间线滚动到像素偏移 `px`（由 Winc 原生滚动条点击/拖动调用）。

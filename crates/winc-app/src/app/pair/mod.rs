@@ -20,6 +20,9 @@ pub(crate) mod runtime;
 pub(crate) mod sources;
 #[cfg(test)]
 mod tests;
+pub(crate) mod timeline;
+#[cfg(test)]
+mod timeline_tests;
 
 use std::path::{Component, Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -45,10 +48,16 @@ pub(crate) use roster::{
     employee_soul_path, load_or_seed_roster, match_saved_employee_soul, normalize_model_and_effort,
     normalize_service_tier, save_employee,
 };
-pub(crate) use runtime::{PairCommand, PairRuntimeHandle, PairSnapshot, PairUiMessage};
+pub(crate) use runtime::{
+    PairCommand, PairRuntimeHandle, PairSessionDelta, PairSnapshot, PairUiMessage,
+};
 pub(crate) use sources::{
     AttachedFile, GitHubIssueDetail, GitHubIssueSummary, assemble_requirement_brief,
     load_attached_file, suggested_branch_for_issue,
+};
+pub(crate) use timeline::{
+    TIMELINE_HEADER_BODY_GAP, TIMELINE_HEADER_H, TIMELINE_LINE_H, TIMELINE_ROW_PAD_Y,
+    TimelineLayoutCache,
 };
 
 use super::animation::Clock;
@@ -2410,9 +2419,7 @@ impl App {
                 if let Some(tab) = self.pair.tab_by_id_mut(task_id) {
                     tab.busy = None;
                     tab.form.error = None;
-                    tab.timeline_filter = PairTimelineFilter::All;
-                    tab.note_timeline_entries(&snapshot.timeline);
-                    tab.snapshot = Some(*snapshot);
+                    tab.apply_full_snapshot(*snapshot, true);
                     tab.delivered = None;
                 }
                 // 设置浮层打开期间，后台启动完成绝不抢走设置焦点。
@@ -2422,13 +2429,12 @@ impl App {
             }
             PairUiMessage::Updated {
                 task_id,
-                snapshot,
+                delta,
                 dev_paths_changed,
             } => {
                 let is_active_tab = self.pair.active_tab_id == task_id;
                 if let Some(tab) = self.pair.tab_by_id_mut(task_id) {
-                    tab.note_timeline_entries(&snapshot.timeline);
-                    tab.snapshot = Some(*snapshot);
+                    tab.apply_delta(*delta);
                 }
                 if !dev_paths_changed.is_empty() {
                     self.pair_reload_synced_files(dev_paths_changed);
@@ -2452,7 +2458,7 @@ impl App {
                         tab.commit_message
                             .set_text(&format!("feat: complete {}", snap.target_branch));
                     }
-                    tab.snapshot = Some(snap);
+                    tab.apply_full_snapshot(snap, false);
                 }
                 // 严格遵循规范：后台验证结束不得切走前台编辑器文档，也不得抢走设置焦点。
             }
@@ -2460,8 +2466,7 @@ impl App {
                 if let Some(tab) = self.pair.tab_by_id_mut(task_id) {
                     tab.busy = None;
                     tab.delivery_error = None;
-                    tab.note_timeline_entries(&snapshot.timeline);
-                    tab.snapshot = Some(*snapshot);
+                    tab.apply_full_snapshot(*snapshot, false);
                 }
             }
             PairUiMessage::Delivered { task_id, delivered } => {
@@ -2476,6 +2481,7 @@ impl App {
                     tab.delivery_error = None;
                     tab.delivered = Some(*delivered);
                     tab.snapshot = None;
+                    tab.timeline_cache.clear();
                 }
                 if self.pair.active_tab_id == task_id {
                     self.pair.follow.reset();
@@ -2494,6 +2500,7 @@ impl App {
                 if let Some(tab) = self.pair.tab_by_id_mut(task_id) {
                     tab.busy = None;
                     tab.snapshot = None;
+                    tab.timeline_cache.clear();
                     tab.original_repo_root = None;
                     tab.delivery_error = None;
                 }
@@ -2997,6 +3004,7 @@ impl App {
             PairHit::SetTimelineFilter(filter) => {
                 if let Some(tab) = self.pair.active_tab_mut() {
                     tab.timeline_filter = filter;
+                    tab.reconcile_timeline_scroll();
                 }
             }
             PairHit::DismissSelectionChip => {
