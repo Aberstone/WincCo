@@ -336,20 +336,35 @@ fn augmented_unix_path(program: &Path, env_overrides: &[(String, String)]) -> Op
     augmented_unix_path_from(current_path.as_deref(), program, env_overrides)
 }
 
-/// 以显式传入的 `current_path`（[`OsStr`](std::ffi::OsStr)）计算尾部追加后的 Unix `PATH`，便于单元测试非 UTF-8 与空项保留。
+/// Unix `PATH` 未设置时 POSIX / glibc 默认的系统命令搜索路径。
+#[cfg(not(windows))]
+const DEFAULT_UNIX_SYSTEM_PATH: &str = "/usr/bin:/bin";
+
+/// 校验单个候选目录能否作为独立条目合法编码进 `PATH`（例如拒绝含 `:` 的 Unix 目录名）。
+#[cfg(not(windows))]
+fn is_valid_path_entry(dir: &Path) -> bool {
+    !dir.as_os_str().is_empty() && std::env::join_paths([dir]).is_ok()
+}
+
+/// 以显式传入的 `current_path`（[`OsStr`](std::ffi::OsStr)）计算尾部追加后的 Unix `PATH`。
+///
+/// - `Some("")` 保留原始单条空当前目录项（追加为 `:<extra>`）；
+/// - `None`（未设置 `PATH`）以系统默认路径 `/usr/bin:/bin` 作为前缀再追加，防止隐藏系统解释器；
+/// - 每个待追加目录先经 `std::env::join_paths` 校验，跳过无法编码的目录（如含 `:` 的路径）。
 #[cfg(not(windows))]
 fn augmented_unix_path_from(
     current_path: Option<&std::ffi::OsStr>,
     program: &Path,
     env_overrides: &[(String, String)],
 ) -> Option<OsString> {
-    let existing_dirs: Vec<PathBuf> = current_path
-        .map(|raw| std::env::split_paths(raw).collect())
-        .unwrap_or_default();
+    let base: &std::ffi::OsStr =
+        current_path.unwrap_or_else(|| std::ffi::OsStr::new(DEFAULT_UNIX_SYSTEM_PATH));
+    let existing_dirs: Vec<PathBuf> = std::env::split_paths(base).collect();
     let mut extras: Vec<PathBuf> = Vec::new();
 
     if let Some(parent) = program.parent()
         && parent.is_absolute()
+        && is_valid_path_entry(parent)
         && !existing_dirs.iter().any(|d| d == parent)
     {
         extras.push(parent.to_path_buf());
@@ -363,9 +378,14 @@ fn augmented_unix_path_from(
         let canon_parent = winc_config::files::canonicalize(program)
             .ok()
             .and_then(|p| p.parent().map(Path::to_path_buf))
-            .filter(|dir| dir.is_absolute() && is_executable_file(&dir.join("node")));
+            .filter(|dir| {
+                dir.is_absolute()
+                    && is_valid_path_entry(dir)
+                    && is_executable_file(&dir.join("node"))
+            });
         let node_dir = canon_parent.or_else(|| find_unix_node_bin_dir(env_overrides));
         if let Some(dir) = node_dir
+            && is_valid_path_entry(&dir)
             && !existing_dirs.iter().any(|d| d == &dir)
             && !extras.iter().any(|d| d == &dir)
         {
@@ -377,18 +397,12 @@ fn augmented_unix_path_from(
         return None;
     }
 
-    if let Some(orig) = current_path
-        && !orig.is_empty()
-    {
-        let mut out = orig.to_os_string();
-        for dir in extras {
-            out.push(":");
-            out.push(dir.as_os_str());
-        }
-        Some(out)
-    } else {
-        std::env::join_paths(&extras).ok()
+    let mut out = base.to_os_string();
+    for dir in extras {
+        out.push(":");
+        out.push(dir.as_os_str());
     }
+    Some(out)
 }
 
 /// 在常见 Unix Node 运行时目录中查找首个包含可执行 `node` 的目录。
@@ -1392,5 +1406,60 @@ mod unix_pgid_tests {
             out, custom_path,
             "普通终端命令（ACP terminal/create）不得被自动追加 `/bin` 等目录"
         );
+    }
+
+    #[test]
+    fn augmented_unix_path_distinguishes_empty_vs_unset_and_skips_colon_dirs() {
+        use std::ffi::OsStr;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("wincco-agent-path-edge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shim_dir = dir.join("shim-bin");
+        let colon_dir = dir.join("tools:v2/bin");
+        std::fs::create_dir_all(&shim_dir).expect("create shim dir");
+        std::fs::create_dir_all(&colon_dir).expect("create colon dir");
+        for bin_dir in [&shim_dir, &colon_dir] {
+            let node_bin = bin_dir.join("node");
+            std::fs::write(&node_bin, "#!/bin/sh\nexit 0\n").expect("write node");
+            std::fs::set_permissions(&node_bin, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod node");
+        }
+
+        let shim = shim_dir.join("codex");
+
+        // 1. `PATH=""`（已设置为空串）必须保留前导空当前目录项（`:<shim_dir>`）。
+        let from_empty = augmented_unix_path_from(Some(OsStr::new("")), &shim, &[])
+            .expect("empty PATH appends shim_dir");
+        let empty_parts: Vec<PathBuf> = std::env::split_paths(&from_empty).collect();
+        assert_eq!(empty_parts, vec![PathBuf::new(), shim_dir.clone()]);
+
+        // 2. 未设置 `PATH`（`None`）必须保留默认系统路径 `/usr/bin:/bin` 前缀，再追加 `shim_dir`。
+        let from_unset =
+            augmented_unix_path_from(None, &shim, &[]).expect("unset PATH appends shim_dir");
+        let unset_parts: Vec<PathBuf> = std::env::split_paths(&from_unset).collect();
+        assert_eq!(unset_parts[0], PathBuf::from("/usr/bin"));
+        assert_eq!(unset_parts[1], PathBuf::from("/bin"));
+        assert!(unset_parts.contains(&shim_dir));
+
+        // 3. 含 `:` 的合法 Unix 目录名无法作为单条 PATH 项表示，必须跳过而非被拆分成相对路径。
+        let colon_shim = colon_dir.join("codex");
+        let isolated_env = vec![
+            ("HOME".into(), dir.to_string_lossy().into_owned()),
+            ("NVM_BIN".into(), String::new()),
+            ("VOLTA_HOME".into(), String::new()),
+            ("FNM_DIR".into(), String::new()),
+            ("XDG_DATA_HOME".into(), String::new()),
+            ("NVM_DIR".into(), String::new()),
+        ];
+        let base_with_node = shim_dir.as_os_str();
+        assert_eq!(
+            augmented_unix_path_from(Some(base_with_node), &colon_shim, &isolated_env),
+            None,
+            "无法用 join_paths 编码的含冒号目录不得被拼入 PATH"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
