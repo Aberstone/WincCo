@@ -364,3 +364,136 @@ fn inotify_and_sync_skip_directory_and_file_symlinks_pointing_outside_replica() 
 
     sandbox.cleanup().unwrap();
 }
+
+#[test]
+fn inotify_propagates_tracked_directory_rename_without_eisdir_or_dropping_batch() {
+    let tmp = TempDirGuard::new("inotify-dir-rename");
+    let repo = tmp.path().join("repo");
+    let storage = tmp.path().join("storage");
+    init_temp_repo(
+        &repo,
+        &[
+            ("old_mod/a.rs", b"pub fn a() -> i32 { 1 }\n"),
+            ("old_mod/sub/b.rs", b"pub fn b() -> i32 { 2 }\n"),
+        ],
+    );
+
+    let sandbox = PairSandbox::create(&repo, None, "feature/dir-rename", Some(&storage)).unwrap();
+    let mut engine = SyncEngine::new(&sandbox).unwrap();
+    engine.start_watcher().unwrap();
+
+    // 重命名已跟踪目录 `old_mod` -> `new_mod` 并写入同批兄弟文件：`old_mod` 在对端仍是目录，
+    // `poll_watcher` 绝不可因读取对端目录触发 `EISDIR` 而中断批次。
+    fs::rename(
+        sandbox.agent_a_dir().join("old_mod"),
+        sandbox.agent_a_dir().join("new_mod"),
+    )
+    .unwrap();
+    fs::write(
+        sandbox.agent_a_dir().join("after_rename.rs"),
+        "pub const AFTER: bool = true;\n",
+    )
+    .unwrap();
+
+    let converged = wait_until_synced(
+        &mut engine,
+        || {
+            !sandbox.dev_worktree().join("old_mod/a.rs").exists()
+                && !sandbox.dev_worktree().join("old_mod/sub/b.rs").exists()
+                && !sandbox.agent_b_dir().join("old_mod/a.rs").exists()
+                && !sandbox.agent_b_dir().join("old_mod/sub/b.rs").exists()
+                && fs::read_to_string(sandbox.dev_worktree().join("new_mod/a.rs"))
+                    .ok()
+                    .as_deref()
+                    == Some("pub fn a() -> i32 { 1 }\n")
+                && fs::read_to_string(sandbox.agent_b_dir().join("new_mod/sub/b.rs"))
+                    .ok()
+                    .as_deref()
+                    == Some("pub fn b() -> i32 { 2 }\n")
+                && fs::read_to_string(sandbox.dev_worktree().join("after_rename.rs"))
+                    .ok()
+                    .as_deref()
+                    == Some("pub const AFTER: bool = true;\n")
+        },
+        Duration::from_secs(6),
+    );
+    engine.stop_watcher();
+
+    assert!(
+        converged,
+        "目录重命名应无 EISDIR 地传播旧后代删除、新目录文件与同批后续事件"
+    );
+    sandbox.cleanup().unwrap();
+}
+
+#[test]
+fn inotify_applies_ancestor_gitignore_when_moving_populated_subtree() {
+    let tmp = TempDirGuard::new("inotify-ancestor-gitignore");
+    let repo = tmp.path().join("repo");
+    let storage = tmp.path().join("storage");
+    init_temp_repo(
+        &repo,
+        &[
+            ("packages/.gitignore", b"*.local\n"),
+            ("packages/index.rs", b"pub fn pkg() {}\n"),
+        ],
+    );
+
+    let sandbox =
+        PairSandbox::create(&repo, None, "feature/ancestor-ignore", Some(&storage)).unwrap();
+    let mut engine = SyncEngine::new(&sandbox).unwrap();
+    engine.start_watcher().unwrap();
+
+    // 在沙盒外部准备包含正常源码与 `*.local` 忽略文件的目录树，整体移入 `packages/new_pkg/`。
+    let staged = tmp.path().join("staged-pkg");
+    fs::create_dir_all(staged.join("nested")).unwrap();
+    fs::write(staged.join("keep.rs"), "pub fn keep() {}\n").unwrap();
+    fs::write(staged.join("secret.local"), "ignored-by-parent\n").unwrap();
+    fs::write(staged.join("nested/deep.local"), "also-ignored\n").unwrap();
+    fs::rename(&staged, sandbox.agent_a_dir().join("packages/new_pkg")).unwrap();
+
+    let synced = wait_until_synced(
+        &mut engine,
+        || {
+            fs::read_to_string(sandbox.dev_worktree().join("packages/new_pkg/keep.rs"))
+                .ok()
+                .as_deref()
+                == Some("pub fn keep() {}\n")
+                && fs::read_to_string(sandbox.agent_b_dir().join("packages/new_pkg/keep.rs"))
+                    .ok()
+                    .as_deref()
+                    == Some("pub fn keep() {}\n")
+        },
+        Duration::from_secs(6),
+    );
+    engine.stop_watcher();
+
+    assert!(synced, "移入子树内的非忽略文件应正常同步");
+    assert!(
+        !sandbox
+            .dev_worktree()
+            .join("packages/new_pkg/secret.local")
+            .exists(),
+        "上层 packages/.gitignore 排除的 *.local 文件绝不可被同步到 dev-worktree"
+    );
+    assert!(
+        !sandbox
+            .agent_b_dir()
+            .join("packages/new_pkg/secret.local")
+            .exists(),
+        "上层 packages/.gitignore 排除的 *.local 文件绝不可被同步到 agent-b"
+    );
+    assert!(
+        !sandbox
+            .dev_worktree()
+            .join("packages/new_pkg/nested/deep.local")
+            .exists()
+    );
+    assert!(
+        !sandbox
+            .agent_b_dir()
+            .join("packages/new_pkg/nested/deep.local")
+            .exists()
+    );
+    sandbox.cleanup().unwrap();
+}

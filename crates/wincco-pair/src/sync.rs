@@ -197,7 +197,7 @@ enum WatchSignal {
 
 /// 基于 `notify` 的三目录实时文件监视器句柄。
 struct LiveWatcher {
-    _watcher: RecommendedWatcher,
+    watcher: RecommendedWatcher,
     rx: Receiver<WatchSignal>,
 }
 
@@ -315,10 +315,27 @@ impl SyncEngine {
             })?;
         }
 
-        self.watcher = Some(LiveWatcher {
-            _watcher: watcher,
-            rx,
-        });
+        self.watcher = Some(LiveWatcher { watcher, rx });
+        Ok(())
+    }
+
+    /// 在监视器报告队列溢出（`need_rescan`）后重新挂载三副本递归目录监视，补齐溢出窗口内漏挂的新建子目录 watch。
+    fn restore_recursive_watches(&mut self) -> Result<(), PairError> {
+        let Some(live) = self.watcher.as_mut() else {
+            return Ok(());
+        };
+        for root in &self.roots {
+            if fs::symlink_metadata(root).is_ok_and(|meta| meta.file_type().is_dir()) {
+                live.watcher
+                    .watch(root, RecursiveMode::Recursive)
+                    .map_err(|e| {
+                        PairError::WatchError(format!(
+                            "恢复递归监视目录 `{}` 失败：{e}",
+                            root.display()
+                        ))
+                    })?;
+            }
+        }
         Ok(())
     }
 
@@ -357,6 +374,8 @@ impl SyncEngine {
 
         let mut pending_events = Vec::new();
         if rescan_all {
+            // 先恢复三副本递归 watch，避免队列溢出窗口内新建的子目录在后续会话中持续失聪，再执行全量对账。
+            self.restore_recursive_watches()?;
             let mut candidates: BTreeSet<PathBuf> = self.files.keys().cloned().collect();
             for site in ReplicaSite::all() {
                 for rel in self.discover_replica_files(site)? {
@@ -373,7 +392,7 @@ impl SyncEngine {
             let Ok(norm_rel) = normalize_rel_path(&rel) else {
                 continue;
             };
-            if self.is_ignored_rel_path(&norm_rel)
+            if self.is_ignored_rel_path_on_site(site, &norm_rel)
                 || self.has_symlink_component_within(site, &norm_rel)
             {
                 continue;
@@ -388,33 +407,31 @@ impl SyncEngine {
                     for child_rel in self.discover_files_in_dir(site, &contained_dir)? {
                         pending_events.push((site, child_rel));
                     }
-                    let missing_tracked: Vec<PathBuf> = self
-                        .files
-                        .keys()
-                        .filter(|tracked| {
-                            tracked.starts_with(&norm_rel)
-                                && !self.has_symlink_component_within(site, tracked)
-                                && fs::symlink_metadata(self.abs_path(site, tracked)).is_err()
-                        })
-                        .cloned()
-                        .collect();
-                    for child_rel in missing_tracked {
-                        pending_events.push((site, child_rel));
+                    for child_rel in self.tracked_descendants(&norm_rel) {
+                        if !self.has_symlink_component_within(site, &child_rel)
+                            && fs::symlink_metadata(self.abs_path(site, &child_rel)).is_err()
+                        {
+                            pending_events.push((site, child_rel));
+                        }
                     }
                 }
                 Ok(_) => {
                     pending_events.push((site, norm_rel));
                 }
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    pending_events.push((site, norm_rel.clone()));
-                    let removed_children: Vec<PathBuf> = self
-                        .files
-                        .keys()
-                        .filter(|tracked| tracked.starts_with(&norm_rel) && *tracked != &norm_rel)
-                        .cloned()
-                        .collect();
-                    for child_rel in removed_children {
-                        pending_events.push((site, child_rel));
+                    if self.files.contains_key(&norm_rel) {
+                        // 已知受跟踪普通文件的删除，直接入队，跳过目录后代前缀查询。
+                        pending_events.push((site, norm_rel));
+                    } else {
+                        let removed_children = self.tracked_descendants(&norm_rel);
+                        if !removed_children.is_empty() {
+                            // 目录被重命名或移除时只传播其受跟踪子文件，绝不把目录自身送入 `sync_file_from` 触发对端 `EISDIR`。
+                            for child_rel in removed_children {
+                                pending_events.push((site, child_rel));
+                            }
+                        } else if !self.is_dir_on_any_replica(&norm_rel) {
+                            pending_events.push((site, norm_rel));
+                        }
                     }
                 }
                 Err(_) => continue,
@@ -447,7 +464,7 @@ impl SyncEngine {
         rel_path: &Path,
     ) -> Result<SyncOutcome, PairError> {
         let rel = normalize_rel_path(rel_path)?;
-        if self.is_ignored_rel_path(&rel) {
+        if self.is_ignored_rel_path_on_site(trigger_site, &rel) {
             return Ok(SyncOutcome::Skipped);
         }
 
@@ -459,13 +476,11 @@ impl SyncEngine {
             return Ok(SyncOutcome::Skipped);
         }
 
-        // 若目标只是目录创建/修改事件（例如 `notify` 对目录本身上报事件），跳过。
-        let trigger_abs = self.abs_path(trigger_site, &rel);
-        if fs::symlink_metadata(&trigger_abs)
-            .is_ok_and(|meta| meta.file_type().is_dir() || meta.file_type().is_symlink())
-        {
+        // 若目标在任一副本上是目录（例如目录重命名/移除事件在对端仍是目录），跳过以避免读取目录触发 `EISDIR`。
+        if self.is_dir_on_any_replica(&rel) {
             return Ok(SyncOutcome::Skipped);
         }
+        let trigger_abs = self.abs_path(trigger_site, &rel);
 
         // 检查是否为自身删除回声。
         if !trigger_abs.exists()
@@ -721,17 +736,19 @@ impl SyncEngine {
 
     /// 列出指定副本的某个目录子树 `dir` 中所有非排除、非忽略的常规文件（相对副本根路径）。
     ///
-    /// 调用前严格校验 `dir` 不经过符号链接且规范路径落在该副本根目录之内，并禁止遍历器跟随符号链接。
+    /// 调用前严格校验 `dir` 不经过符号链接且规范路径落在该副本根目录之内，禁止遍历器跟随符号链接，
+    /// 并预先加载从副本根到 `dir` 沿途所有祖先 `.gitignore` 规则，确保移入子目录同样遵守上层忽略配置。
     fn discover_files_in_dir(
         &self,
         site: ReplicaSite,
         dir: &Path,
     ) -> Result<Vec<PathBuf>, PairError> {
         let root = &self.roots[site_index(site)];
-        if dir == root {
+        let rel_dir = if dir == root {
             if !fs::symlink_metadata(root).is_ok_and(|meta| meta.file_type().is_dir()) {
                 return Ok(Vec::new());
             }
+            PathBuf::new()
         } else {
             let Ok(rel) = dir.strip_prefix(root) else {
                 return Ok(Vec::new());
@@ -739,7 +756,19 @@ impl SyncEngine {
             if self.resolve_contained_dir(site, rel).is_none() {
                 return Ok(Vec::new());
             }
-        }
+            rel.to_path_buf()
+        };
+
+        // 对子目录扫描加载从副本根到该目录的祖先 `.gitignore` 规则；若目录本身已被祖先忽略则直接跳过。
+        let ancestor_ignores = if rel_dir.as_os_str().is_empty() {
+            Vec::new()
+        } else {
+            let chain = build_ancestor_gitignores(root, &rel_dir);
+            if is_ignored_by_chain(&chain, dir, true) {
+                return Ok(Vec::new());
+            }
+            chain
+        };
 
         let dir_owned = dir.to_path_buf();
         let walker = WalkBuilder::new(dir)
@@ -774,14 +803,67 @@ impl SyncEngine {
             let Ok(rel) = entry.path().strip_prefix(root) else {
                 continue;
             };
-            if let Ok(norm) = normalize_rel_path(rel)
-                && !self.is_ignored_rel_path(&norm)
-                && !self.has_symlink_component_within(site, &norm)
-            {
-                out.push(norm);
+            let Ok(norm) = normalize_rel_path(rel) else {
+                continue;
+            };
+            if self.is_ignored_rel_path(&norm) || self.has_symlink_component_within(site, &norm) {
+                continue;
             }
+            if !ancestor_ignores.is_empty() {
+                let extra_parent = norm.parent().unwrap_or_else(|| Path::new(""));
+                let ignored = if extra_parent == rel_dir {
+                    is_ignored_by_chain(&ancestor_ignores, entry.path(), false)
+                } else {
+                    let full_chain = build_ancestor_gitignores(root, extra_parent);
+                    is_ignored_by_chain(&full_chain, entry.path(), false)
+                };
+                if ignored {
+                    continue;
+                }
+            }
+            out.push(norm);
         }
         Ok(out)
+    }
+
+    /// 利用 `BTreeMap` 按路径组件有序的特性，仅枚举位于 `dir_rel` 之下的受跟踪后代路径（`O(log N + K)`）。
+    fn tracked_descendants(&self, dir_rel: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for (tracked, _) in self.files.range(dir_rel.to_path_buf()..) {
+            if tracked == dir_rel {
+                continue;
+            }
+            if tracked.starts_with(dir_rel) {
+                out.push(tracked.clone());
+            } else {
+                break;
+            }
+        }
+        out
+    }
+
+    /// 判断相对路径 `rel` 在任意副本站点上是否为真实目录。
+    fn is_dir_on_any_replica(&self, rel: &Path) -> bool {
+        ReplicaSite::all().into_iter().any(|site| {
+            fs::symlink_metadata(self.abs_path(site, rel))
+                .is_ok_and(|meta| meta.file_type().is_dir())
+        })
+    }
+
+    /// 判断相对路径在指定站点上是否应排除、属于注入的 `CO-SOUL.md` 或命中从副本根到父目录的 `.gitignore` 规则。
+    fn is_ignored_rel_path_on_site(&self, site: ReplicaSite, rel: &Path) -> bool {
+        if self.is_ignored_rel_path(rel) {
+            return true;
+        }
+        let parent = rel.parent().unwrap_or_else(|| Path::new(""));
+        if parent.as_os_str().is_empty() {
+            return false;
+        }
+        let root = &self.roots[site_index(site)];
+        let abs = root.join(rel);
+        let is_dir = fs::symlink_metadata(&abs).is_ok_and(|meta| meta.file_type().is_dir());
+        let chain = build_ancestor_gitignores(root, parent);
+        is_ignored_by_chain(&chain, &abs, is_dir)
     }
 
     /// 检查副本 `site` 内相对路径 `rel` 的任一已存在路径组件是否为符号链接（无法读取非 `NotFound` 元数据时保守拒绝）。
@@ -1132,6 +1214,49 @@ fn build_gitignore(dev_root: &Path) -> Option<Gitignore> {
     let mut builder = GitignoreBuilder::new(dev_root);
     let _ = builder.add(gi_file);
     builder.build().ok()
+}
+
+/// 自顶向下加载从副本根目录 `root` 到相对目录 `rel_dir` 沿途各层的 `.gitignore` 规则。
+///
+/// 每层 `.gitignore` 以其所在目录为独立根构建 [`Gitignore`]，既保留相对/锚定模式语义，
+/// 也按由浅入深顺序支持深层白名单覆盖，且绝不越出副本根目录向上读取外部 `.gitignore`。
+fn build_ancestor_gitignores(root: &Path, rel_dir: &Path) -> Vec<Gitignore> {
+    let mut matchers = Vec::new();
+    let mut cur = root.to_path_buf();
+    let mut push_dir = |dir: &Path| {
+        let gi_path = dir.join(".gitignore");
+        if fs::symlink_metadata(&gi_path)
+            .is_ok_and(|meta| meta.file_type().is_file() && !meta.file_type().is_symlink())
+        {
+            let mut builder = GitignoreBuilder::new(dir);
+            let _ = builder.add(gi_path);
+            if let Ok(gi) = builder.build() {
+                matchers.push(gi);
+            }
+        }
+    };
+
+    push_dir(&cur);
+    for comp in rel_dir.components() {
+        if let Component::Normal(part) = comp {
+            cur.push(part);
+            push_dir(&cur);
+        }
+    }
+    matchers
+}
+
+/// 按由浅入深顺序评估 `.gitignore` 规则链，深层白名单可覆盖浅层忽略规则。
+fn is_ignored_by_chain(matchers: &[Gitignore], abs: &Path, is_dir: bool) -> bool {
+    let mut ignored = false;
+    for gi in matchers {
+        match gi.matched_path_or_any_parents(abs, is_dir) {
+            ignore::Match::Ignore(_) => ignored = true,
+            ignore::Match::Whitelist(_) => ignored = false,
+            ignore::Match::None => {}
+        }
+    }
+    ignored
 }
 
 /// 计算字节切片的 64 位 FNV-1a 确定性哈希。
