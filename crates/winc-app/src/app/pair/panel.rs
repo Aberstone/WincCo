@@ -305,6 +305,9 @@ impl PairTaskTab {
             return;
         };
         snap.state = delta.state;
+        if delta.state == PairSessionState::Active {
+            snap.preview = None;
+        }
         snap.dual_track = delta.dual_track;
         snap.presences = delta.presences;
         if delta.new_entries.is_empty() {

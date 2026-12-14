@@ -919,13 +919,8 @@ impl PairSession {
                 actual: self.state.as_str(),
             });
         }
-        let restore_state =
-            if self.state == PairSessionState::ReadyForDelivery && self.last_preview.is_some() {
-                PairSessionState::ReadyForDelivery
-            } else {
-                PairSessionState::Active
-            };
         self.state = PairSessionState::Finishing;
+        self.last_preview = None;
         self.last_finish_synced_dev_files.clear();
 
         if self.agent_a.is_turn_active() {
@@ -938,7 +933,8 @@ impl PairSession {
         let poll_report = match self.poll() {
             Ok(report) => report,
             Err(err) => {
-                self.state = restore_state;
+                self.state = PairSessionState::Active;
+                self.last_preview = None;
                 return Err(err);
             }
         };
@@ -952,7 +948,8 @@ impl PairSession {
             match self.sync_engine.flush_and_check_converged_with_dev_paths() {
                 Ok(res) => res,
                 Err(err) => {
-                    self.state = restore_state;
+                    self.state = PairSessionState::Active;
+                    self.last_preview = None;
                     return Err(err);
                 }
             };
@@ -962,7 +959,8 @@ impl PairSession {
             }
         }
         if !converged {
-            self.state = restore_state;
+            self.state = PairSessionState::Active;
+            self.last_preview = None;
             return Err(PairError::WatchError(
                 "三目录尚未完全收敛，请检查磁盘锁定或重试结束流程".to_owned(),
             ));
@@ -975,7 +973,8 @@ impl PairSession {
         {
             Ok(p) => p,
             Err(err) => {
-                self.state = restore_state;
+                self.state = PairSessionState::Active;
+                self.last_preview = None;
                 return Err(err);
             }
         };

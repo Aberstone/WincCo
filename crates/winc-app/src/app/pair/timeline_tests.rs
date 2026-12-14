@@ -552,7 +552,6 @@ mod runtime_finish_regression_tests {
 
     struct TempDirGuard {
         path: PathBuf,
-        readonly_files: Vec<PathBuf>,
     }
 
     impl TempDirGuard {
@@ -566,33 +565,12 @@ mod runtime_finish_regression_tests {
                 std::process::id()
             ));
             fs::create_dir_all(&path).expect("创建临时测试目录失败");
-            Self {
-                path,
-                readonly_files: Vec::new(),
-            }
-        }
-
-        fn set_readonly(&mut self, file: &Path, readonly: bool) {
-            let mut perms = fs::metadata(file).expect("读取文件权限失败").permissions();
-            #[allow(clippy::permissions_set_readonly_false)]
-            perms.set_readonly(readonly);
-            fs::set_permissions(file, perms).expect("更新文件权限失败");
-            if readonly {
-                self.readonly_files.push(file.to_path_buf());
-            }
+            Self { path }
         }
     }
 
     impl Drop for TempDirGuard {
         fn drop(&mut self) {
-            for file in &self.readonly_files {
-                if let Ok(meta) = fs::metadata(file) {
-                    let mut perms = meta.permissions();
-                    #[allow(clippy::permissions_set_readonly_false)]
-                    perms.set_readonly(false);
-                    let _ = fs::set_permissions(file, perms);
-                }
-            }
             let _ = fs::remove_dir_all(&self.path);
         }
     }
@@ -890,8 +868,8 @@ mod runtime_finish_regression_tests {
     }
 
     #[test]
-    fn request_finish_error_restores_active_and_keeps_pair_tab_stage_live() {
-        let mut tmp = TempDirGuard::new("finish-error-live");
+    fn request_finish_error_restores_active_clears_preview_and_keeps_pair_tab_stage_live() {
+        let tmp = TempDirGuard::new("finish-error-live");
         let events_a = Arc::new(Mutex::new(VecDeque::new()));
         let active = make_running_pair(
             &tmp,
@@ -922,8 +900,9 @@ mod runtime_finish_regression_tests {
         });
         assert_eq!(app.pair.active_tab().unwrap().stage(), PairTaskStage::Live);
 
-        // 制造写回失败：dev-worktree/blocked.txt 只读，agent-a/blocked.txt 有改动。
-        tmp.set_readonly(&dev_blocked, true);
+        // 1. 制造在任意 OS（含 Linux root）下均确定性失败的目录/文件冲突，验证 Active 失败回滚。
+        fs::remove_file(&dev_blocked).expect("删除 blocked.txt 失败");
+        fs::create_dir_all(dev_blocked.join("keep")).expect("创建冲突目录失败");
         fs::write(&agent_a_blocked, b"modified\n").expect("写入 agent-a/blocked.txt 失败");
 
         let mut running = HashMap::new();
@@ -987,9 +966,85 @@ mod runtime_finish_regression_tests {
             tab.snapshot.as_ref().unwrap().state,
             PairSessionState::Active
         );
+        assert!(tab.snapshot.as_ref().unwrap().preview.is_none());
         assert_eq!(tab.stage(), PairTaskStage::Live);
         assert!(tab.busy.is_none());
 
-        tmp.set_readonly(&dev_blocked, false);
+        // 2. 解除冲突并成功收尾进入 Delivery，随后再次引入未同步改动与目录冲突后重跑 RequestFinish：
+        //    必须把 UI 与后端一律回退至 Active/Live 并清空陈旧 preview！
+        fs::remove_dir_all(&dev_blocked).expect("清理冲突目录失败");
+        fs::write(&dev_blocked, b"orig\n").expect("恢复 blocked.txt 失败");
+
+        let stopped = drain_worker_batch(
+            Some(PairCommand::RequestFinish {
+                task_id,
+                test_command: None,
+            }),
+            &cmd_rx,
+            &cmd_tx,
+            &ui_tx,
+            &mut proxy,
+            &shell,
+            &mut running,
+            &mut known_repo_roots,
+            &wake_pending,
+        );
+        assert!(!stopped);
+        for msg in ui_rx.try_iter() {
+            app.pair_apply_ui_message(msg);
+        }
+        assert_eq!(
+            app.pair.active_tab().unwrap().stage(),
+            PairTaskStage::Delivery
+        );
+        assert!(
+            app.pair
+                .active_tab()
+                .unwrap()
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .preview
+                .is_some()
+        );
+
+        fs::remove_file(&dev_blocked).expect("再次删除 blocked.txt 失败");
+        fs::create_dir_all(dev_blocked.join("keep")).expect("再次创建冲突目录失败");
+        fs::write(&agent_a_blocked, b"unsynced second edit\n")
+            .expect("写入第二轮 agent-a/blocked.txt 失败");
+
+        let stopped = drain_worker_batch(
+            Some(PairCommand::RequestFinish {
+                task_id,
+                test_command: None,
+            }),
+            &cmd_rx,
+            &cmd_tx,
+            &ui_tx,
+            &mut proxy,
+            &shell,
+            &mut running,
+            &mut known_repo_roots,
+            &wake_pending,
+        );
+        assert!(!stopped);
+        assert_eq!(
+            running.get(&task_id).unwrap().session_state(),
+            PairSessionState::Active
+        );
+        for msg in ui_rx.try_iter() {
+            app.pair_apply_ui_message(msg);
+        }
+
+        let tab = app.pair.active_tab().unwrap();
+        assert_eq!(
+            tab.snapshot.as_ref().unwrap().state,
+            PairSessionState::Active
+        );
+        assert!(
+            tab.snapshot.as_ref().unwrap().preview.is_none(),
+            "ReadyForDelivery 二次收尾失败后 UI 必须清空陈旧 preview"
+        );
+        assert_eq!(tab.stage(), PairTaskStage::Live);
     }
 }

@@ -947,11 +947,13 @@ fn handle_request_finish(
         }
         Err(err) => {
             let finish_dev_paths = collect_finish_dev_paths(active, prev_timeline);
-            if let Some(mut delta) = active.take_delta(!finish_dev_paths.is_empty()) {
-                // 防御性保护：失败的 `RequestFinish` 绝不向界面发布 `Finishing` 中间态。
-                if delta.state == PairSessionState::Finishing {
-                    delta.state = prev_state;
-                    active.last_state = prev_state;
+            let force_delta =
+                !finish_dev_paths.is_empty() || prev_state != PairSessionState::Active;
+            if let Some(mut delta) = active.take_delta(force_delta) {
+                // 防御性保护：失败的 `RequestFinish` 一律回退至 `Active`，绝不发布 `Finishing` 或陈旧 `ReadyForDelivery`。
+                if delta.state != PairSessionState::Active {
+                    delta.state = PairSessionState::Active;
+                    active.last_state = PairSessionState::Active;
                 }
                 emit_ui(
                     ui_tx,
