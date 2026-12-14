@@ -9,11 +9,9 @@
 
 use std::ffi::OsStr;
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -21,8 +19,8 @@ use ignore::WalkBuilder;
 
 use crate::crdt::ReplicaSite;
 use crate::error::PairError;
-use crate::sandbox_ops::is_dev_worktree_protected;
 pub(crate) use crate::sandbox_ops::normalize_path_best_effort;
+use crate::sandbox_ops::{PipeCollector, is_dev_worktree_protected};
 #[cfg(unix)]
 use crate::sandbox_ops::{kill_unix_process_group, wait_unix_process_group_empty};
 
@@ -1188,8 +1186,8 @@ fn run_shell_command(
     #[cfg(unix)]
     let pgid = libc::pid_t::try_from(child.id()).ok();
 
-    let stdout_rx = spawn_pipe_reader(child.stdout.take());
-    let stderr_rx = spawn_pipe_reader(child.stderr.take());
+    let stdout_collector = PipeCollector::spawn(child.stdout.take());
+    let stderr_collector = PipeCollector::spawn(child.stderr.take());
 
     let start = Instant::now();
     let mut timed_out = false;
@@ -1235,18 +1233,12 @@ fn run_shell_command(
         }
     };
 
-    let drain_timeout = if timed_out {
-        Duration::from_millis(500)
-    } else {
-        Duration::from_secs(2)
-    };
-    let stdout = stdout_rx
-        .and_then(|rx| rx.recv_timeout(drain_timeout).ok())
-        .map(|b| String::from_utf8_lossy(&b).into_owned())
+    let drain_deadline = Instant::now() + Duration::from_millis(500);
+    let stdout = stdout_collector
+        .map(|c| c.finish_lossy_until(drain_deadline))
         .unwrap_or_default();
-    let stderr = stderr_rx
-        .and_then(|rx| rx.recv_timeout(drain_timeout).ok())
-        .map(|b| String::from_utf8_lossy(&b).into_owned())
+    let stderr = stderr_collector
+        .map(|c| c.finish_lossy_until(drain_deadline))
         .unwrap_or_default();
     let exit_code = status.and_then(|s| s.code());
     let passed = !timed_out && status.is_some_and(|s| s.success());
@@ -1259,18 +1251,6 @@ fn run_shell_command(
         stderr,
         timed_out,
     })
-}
-
-/// 在后台线程中有界排空子进程管道，防止脱离父进程的后台子进程占用写端导致无限阻塞。
-fn spawn_pipe_reader<R: Read + Send + 'static>(pipe: Option<R>) -> Option<mpsc::Receiver<Vec<u8>>> {
-    let mut pipe = pipe?;
-    let (tx, rx) = mpsc::sync_channel(1);
-    let _ = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = pipe.read_to_end(&mut buf);
-        let _ = tx.send(buf);
-    });
-    Some(rx)
 }
 
 /// 解析 `git diff --cached --name-status -z` 的 NUL 分隔输出。

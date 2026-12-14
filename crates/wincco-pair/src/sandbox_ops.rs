@@ -1,10 +1,57 @@
 //! 沙盒路径归属保护与 Unix 进程组清理辅助函数。
 
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-#[cfg(unix)]
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-#[cfg(unix)]
 use std::time::{Duration, Instant};
+
+/// 后台管道增量收集器：按块持续累积输出，即使后台子进程占用写端导致排空超时，也不会丢失已读字节。
+pub(crate) struct PipeCollector {
+    buf: Arc<Mutex<Vec<u8>>>,
+    done: mpsc::Receiver<()>,
+}
+
+impl PipeCollector {
+    /// 启动后台线程按块读取管道内容，并在达到 EOF 或出错时发送完成通知。
+    pub(crate) fn spawn<R: Read + Send + 'static>(pipe: Option<R>) -> Option<Self> {
+        let mut pipe = pipe?;
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let buf_bg = Arc::clone(&buf);
+        let (tx, done) = mpsc::sync_channel(1);
+        let _ = thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if let Ok(mut guard) = buf_bg.lock() {
+                            guard.extend_from_slice(&chunk[..n]);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+            let _ = tx.send(());
+        });
+        Some(Self { buf, done })
+    }
+
+    /// 最多等待到 `deadline` 排空管道至 EOF，超时后仍返回截至目前累积的全部 UTF-8 容错文本。
+    pub(crate) fn finish_lossy_until(self, deadline: Instant) -> String {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !remaining.is_zero() {
+            let _ = self.done.recv_timeout(remaining);
+        }
+        let bytes = self
+            .buf
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
 
 /// 尽力规范化路径（目录已删除或叶文件尚未存在时，规范化最深已存在祖先目录以消除 macOS `/var` 符号链接差异）。
 pub(crate) fn normalize_path_best_effort(path: &Path) -> PathBuf {
@@ -198,5 +245,54 @@ mod tests {
 
         let _ = unrelated.kill();
         let _ = unrelated.wait();
+    }
+}
+
+#[cfg(test)]
+mod pipe_collector_tests {
+    use std::io;
+    use std::sync::Condvar;
+
+    use super::*;
+
+    /// 模拟先输出诊断文本、随后因后台子进程未关闭写端而阻塞至释放的管道读取端。
+    struct PartialThenBlockReader {
+        payload: Option<Vec<u8>>,
+        gate: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl Read for PartialThenBlockReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if let Some(data) = self.payload.take() {
+                let n = data.len().min(buf.len());
+                buf[..n].copy_from_slice(&data[..n]);
+                return Ok(n);
+            }
+            let (lock, cvar) = &*self.gate;
+            let mut released = lock.lock().expect("lock gate");
+            while !*released {
+                released = cvar.wait(released).expect("wait gate");
+            }
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn pipe_collector_preserves_accumulated_bytes_when_drain_times_out() {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let reader = PartialThenBlockReader {
+            payload: Some(b"diagnostic line before hang\n".to_vec()),
+            gate: Arc::clone(&gate),
+        };
+        let collector = PipeCollector::spawn(Some(reader)).expect("spawn collector");
+
+        let started = Instant::now();
+        let captured = collector.finish_lossy_until(started + Duration::from_millis(80));
+        assert_eq!(captured, "diagnostic line before hang\n");
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        let (lock, cvar) = &*gate;
+        *lock.lock().expect("lock gate") = true;
+        cvar.notify_all();
     }
 }

@@ -253,6 +253,43 @@ fn sandbox_passes_custom_env_to_verify_command() {
 }
 
 #[test]
+fn verify_preserves_stdout_and_stderr_when_background_child_keeps_pipes_open() {
+    let tmp = TempDirGuard::new("verify-partial-drain");
+    let repo = tmp.path().join("repo");
+    let storage = tmp.path().join("storage");
+    init_temp_repo(&repo, &[("src/lib.rs", b"pub fn ok() {}\n")]);
+
+    let sandbox =
+        PairSandbox::create(&repo, None, "feature/verify-partial-drain", Some(&storage)).unwrap();
+    // 验证命令输出诊断信息到 stdout/stderr 后立刻以非零状态退出，而后台子进程继续占用管道写端 3 秒。
+    let cmd = "printf 'diag-stdout\\n'; printf 'diag-stderr\\n' >&2; (sleep 3) & exit 1";
+
+    let started = Instant::now();
+    let preview = sandbox.verify(Some(cmd)).unwrap();
+    let elapsed = started.elapsed();
+
+    let check = preview.test_result.expect("应产生验证命令结果");
+    assert!(!check.timed_out, "主命令已正常退出，不应判定为命令超时");
+    assert!(!check.passed);
+    assert_eq!(check.exit_code, Some(1));
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "排空超时后应尽快返回而非无限等待后台子进程关闭管道，实际耗时：{elapsed:?}"
+    );
+    assert!(
+        check.stdout.contains("diag-stdout"),
+        "排空超时后必须保留已读取的 stdout 诊断内容，实际为：{:?}",
+        check.stdout
+    );
+    assert!(
+        check.stderr.contains("diag-stderr"),
+        "排空超时后必须保留已读取的 stderr 诊断内容，实际为：{:?}",
+        check.stderr
+    );
+    sandbox.cleanup().unwrap();
+}
+
+#[test]
 fn sweep_retired_protects_symlinked_dev_worktree_paths() {
     let tmp = TempDirGuard::new("sweep-symlink");
     let repo = tmp.path().join("repo");
