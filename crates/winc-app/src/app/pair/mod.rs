@@ -2835,13 +2835,22 @@ impl App {
             return false;
         }
 
-        // 2. 顶栏伙伴在场胶囊：点击切换 Follow Peer 模式。
+        // 2. 顶栏/聚焦窗格标签栏伙伴在场胶囊：点击切换 Follow Peer 模式（兼容上下分栏中的下方聚焦窗格）。
         if let Some(peer) = self
             .pair
             .top_bar_pills
             .iter()
             .find(|(rect, _)| rect.contains(x, y))
             .map(|(_, p)| *p)
+            .or_else(|| {
+                self.layout.pair_pills.and_then(|pills| {
+                    pills
+                        .pills
+                        .iter()
+                        .find(|pill| pill.rect.contains(x, y))
+                        .map(|pill| pill.peer)
+                })
+            })
         {
             self.pair_toggle_follow(peer);
             return true;

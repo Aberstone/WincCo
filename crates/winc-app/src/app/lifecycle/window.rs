@@ -584,15 +584,16 @@ impl App {
         let total_w = w_a + crate::layout::pair::PAIR_PILL_GAP + w_b;
 
         let l = &mut self.layout;
-        // 至少为标签栏保留新建按钮 `+` 与一个间距，极窄窗格下优雅降级不重叠、不下溢。
-        let min_tabs_w = BUTTON + TAB_GAP;
+        // 与 `place_terminal_return` 一致，至少为标签栏保留 `BUTTON * 3.0`（>= `2 * BUTTON + 2 * TAB_GAP`），
+        // 确保溢出模式下 `+` 与 `⌄` 均有足够空间且绝不重叠；窄于该阈值时隐藏胶囊。
+        let min_tabs_w = BUTTON * 3.0;
         if l.tabs.w < total_w + TAB_GAP + min_tabs_w {
             return;
         }
 
         let right_edge = l.tabs.right();
         l.pair_pills = Some(crate::layout::pair::layout_top_bar_peer_pills(
-            l.top_bar, right_edge, w_a, w_b,
+            l.tabs, right_edge, w_a, w_b,
         ));
         l.tabs.w = (l.tabs.w - total_w - TAB_GAP).max(0.0);
     }

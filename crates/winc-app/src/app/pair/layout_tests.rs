@@ -163,10 +163,74 @@ fn top_bar_pair_pills_only_place_on_focused_front_pane_and_degrade_when_narrow()
     assert!(app.layout.pair_pills.is_some());
     assert!(app.layout.tabs.w < tabs_w_before);
 
-    // 4. 极窄窗格下优雅降级为 `None`，不产生负宽或覆盖 `+` 按钮。
+    // 4. 极窄窗格下优雅降级为 `None`，确保剩余 `tabs.w` 不低于 `2 * BUTTON + 2 * TAB_GAP`（64px）与 `BUTTON * 3.0`。
     prepare_app_layout(&mut app, 1440.0, 900.0);
-    app.layout.tabs.w = 80.0;
+    let total_w = app.pair_pill_width("凌风") + PAIR_PILL_GAP + app.pair_pill_width("织雾");
+    let min_overflow_w = 2.0 * BUTTON + 2.0 * TAB_GAP;
+    assert!(BUTTON * 3.0 >= min_overflow_w);
+
+    // 刚好不足以在扣减胶囊后保留 `BUTTON * 3.0`（及 `64px` 溢出双按钮宽度）时必须隐藏胶囊。
+    let too_narrow_w = total_w + TAB_GAP + min_overflow_w - 1.0;
+    app.layout.tabs.w = too_narrow_w;
     app.place_pair_pills();
     assert_eq!(app.layout.pair_pills, None);
-    assert_eq!(app.layout.tabs.w, 80.0);
+    assert_eq!(app.layout.tabs.w, too_narrow_w);
+
+    // 达到 `total_w + TAB_GAP + BUTTON * 3.0` 后正常放置，且剩余 `tabs.w >= 2 * BUTTON + 2 * TAB_GAP`。
+    let sufficient_w = total_w + TAB_GAP + BUTTON * 3.0;
+    app.layout.tabs.w = sufficient_w;
+    app.place_pair_pills();
+    assert!(app.layout.pair_pills.is_some());
+    assert!(app.layout.tabs.w >= min_overflow_w);
+}
+
+#[test]
+fn top_bar_pair_pills_anchor_and_click_on_focused_lower_column_split_pane() {
+    let mut app = App::for_test(
+        winc_editor::Editor::default(),
+        winc_config::Config::default(),
+    );
+    let tab_id = app.pair_new_tab();
+    app.pair_apply_ui_message(PairUiMessage::Started {
+        task_id: tab_id,
+        snapshot: Box::new(active_cjk_snapshot()),
+    });
+
+    app.run_action(crate::keymap::Action::NewFile);
+    let _lower_pane = app
+        .editor
+        .split(winc_editor::panes::Axis::Column)
+        .expect("split column pane");
+
+    // 模拟上下分栏且焦点位于下方窗格：`top_bar` 留在窗口顶部，`tabs` 与 `editor` 位于下方窗格。
+    prepare_app_layout(&mut app, 1440.0, 900.0);
+    let lower_tabs = Rect::new(254.0, 450.0, 900.0, 40.0);
+    let lower_editor = Rect::new(246.0, 490.0, 916.0, 380.0);
+    app.layout.tabs = lower_tabs;
+    app.layout.editor = lower_editor;
+
+    app.place_pair_pills();
+    let pills = app
+        .layout
+        .pair_pills
+        .expect("上下分栏的下方聚焦窗格应在其自身标签栏放置伙伴胶囊");
+    let [pill_a, pill_b] = pills.pills;
+    let expected_y =
+        lower_tabs.y + ((lower_tabs.h - crate::layout::pair::PAIR_PILL_H) / 2.0).round();
+
+    assert_eq!(pill_a.rect.y, expected_y);
+    assert_eq!(pill_b.rect.y, expected_y);
+    assert!(
+        pill_a.rect.y >= crate::theme::TOP_BAR_END,
+        "下方窗格的胶囊必须绘制在下方窗格标签栏（y={}），不得错位到窗口顶栏",
+        pill_a.rect.y
+    );
+    assert!((pill_b.rect.right() - lower_tabs.right()).abs() < 0.01);
+    assert!((app.layout.tabs.right() - (pill_a.rect.x - TAB_GAP)).abs() < 0.01);
+
+    // 点击下方聚焦窗格中的胶囊能够正常切换跟随目标。
+    let click_x = pill_a.rect.x + 8.0;
+    let click_y = pill_a.rect.y + 8.0;
+    assert!(app.pair_handle_workspace_click(click_x, click_y, winit::event::MouseButton::Left));
+    assert_eq!(app.pair.follow.following(), Some(PairPeer::AgentA));
 }

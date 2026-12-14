@@ -21,7 +21,18 @@ pub(in crate::view) fn following_pill_fill(p: &Palette, peer_bg: Color) -> Color
     )
 }
 
-/// 直接按 `app.layout.pair_pills` 绘制顶栏右侧的协作在场胶囊并登记点击区域。
+/// 返回当前聚焦窗格标签栏整行的裁剪矩形（同时兼容窗口顶栏与上下分栏中的下方聚焦窗格）。
+#[must_use]
+pub(in crate::view) fn pill_bar_clip(app: &App) -> Rect {
+    Rect::new(
+        app.layout.editor.x,
+        app.layout.tabs.y,
+        app.layout.editor.w,
+        app.layout.tabs.h,
+    )
+}
+
+/// 直接按 `app.layout.pair_pills` 绘制当前聚焦窗格标签栏右侧的协作在场胶囊并登记点击区域。
 pub(in crate::view) fn draw_pair_top_bar_pills(app: &mut App, frame: &mut Frame<'_>) {
     if !app.pair_active() || app.panes.drawing_background {
         return;
@@ -35,7 +46,7 @@ pub(in crate::view) fn draw_pair_top_bar_pills(app: &mut App, frame: &mut Frame<
     let (mx, my) = app.pair_mouse_position();
     let following = app.pair.follow.following();
     let presences = app.pair.active_snapshot().map(|s| s.presences.clone());
-    let clip = app.layout.top_bar;
+    let clip = pill_bar_clip(app);
     for (pill, label) in pills.pills.into_iter().zip([label_a, label_b]) {
         let (peer_bg, _) = peer_colors(app, pill.peer);
         let p = &*app.palette;
@@ -98,11 +109,27 @@ pub(in crate::view) fn draw_pair_top_bar_pills(app: &mut App, frame: &mut Frame<
 
 #[cfg(test)]
 mod tests {
-    use cpui_render::{Font, FontSystem};
+    use cpui_render::{Font, FontSystem, Rect};
 
-    use super::following_pill_fill;
+    use super::{following_pill_fill, pill_bar_clip};
+    use crate::app::App;
     use crate::theme::{DARK, LIGHT, SETTINGS_GLYPH_PAD};
     use crate::view::pair::panel::{recipient_popup_padding, recipient_popup_width};
+
+    #[test]
+    fn pill_bar_clip_tracks_focused_lower_split_pane_tab_row() {
+        let mut app = App::for_test(
+            winc_editor::Editor::default(),
+            winc_config::Config::default(),
+        );
+        app.layout.top_bar = Rect::new(246.0, 6.0, 1188.0, 40.0);
+        app.layout.editor = Rect::new(246.0, 490.0, 1188.0, 380.0);
+        app.layout.tabs = Rect::new(254.0, 450.0, 960.0, 40.0);
+
+        let clip = pill_bar_clip(&app);
+        assert_eq!(clip, Rect::new(246.0, 450.0, 1188.0, 40.0));
+        assert!(clip.y >= app.layout.top_bar.bottom());
+    }
 
     #[test]
     fn following_pill_fill_composites_opaquely_and_stays_distinct_from_peer_dot() {
