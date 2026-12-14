@@ -4,6 +4,7 @@
 #![cfg(target_os = "linux")]
 
 use std::fs;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -274,4 +275,92 @@ fn sweep_retired_treats_different_case_worktree_paths_as_distinct_on_linux() {
         1
     );
     assert!(!dev_dir2.exists());
+}
+
+#[test]
+fn inotify_and_sync_skip_directory_and_file_symlinks_pointing_outside_replica() {
+    let tmp = TempDirGuard::new("inotify-symlink-escape");
+    let repo = tmp.path().join("repo");
+    let storage = tmp.path().join("storage");
+    let outside = tmp.path().join("outside-secret");
+    fs::create_dir_all(&outside).unwrap();
+    let outside_secret = outside.join("secret.txt");
+    fs::write(&outside_secret, "top-secret-original\n").unwrap();
+    init_temp_repo(&repo, &[("src/lib.rs", b"pub fn ok() {}\n")]);
+
+    let sandbox =
+        PairSandbox::create(&repo, None, "feature/no-symlink-escape", Some(&storage)).unwrap();
+    let mut engine = SyncEngine::new(&sandbox).unwrap();
+    engine.start_watcher().unwrap();
+
+    // 在 `agent-a/` 内创建指向副本外部目录与外部文件的符号链接，并写入一个合法文件作为轮询完成栅栏。
+    symlink(&outside, sandbox.agent_a_dir().join("ext_dir")).unwrap();
+    symlink(&outside_secret, sandbox.agent_a_dir().join("ext_file.txt")).unwrap();
+    fs::write(
+        sandbox.agent_a_dir().join("src/legit.rs"),
+        "pub fn legit() -> bool { true }\n",
+    )
+    .unwrap();
+
+    let legit_synced = wait_until_synced(
+        &mut engine,
+        || {
+            fs::read_to_string(sandbox.dev_worktree().join("src/legit.rs"))
+                .ok()
+                .as_deref()
+                == Some("pub fn legit() -> bool { true }\n")
+                && fs::read_to_string(sandbox.agent_b_dir().join("src/legit.rs"))
+                    .ok()
+                    .as_deref()
+                    == Some("pub fn legit() -> bool { true }\n")
+        },
+        Duration::from_secs(6),
+    );
+    engine.stop_watcher();
+
+    assert!(legit_synced, "同批次合法源码文件应正常完成 inotify 同步");
+    assert!(
+        !sandbox.dev_worktree().join("ext_dir").exists(),
+        "目录符号链接内的外部文件绝不可被复制到 dev-worktree"
+    );
+    assert!(
+        !sandbox.agent_b_dir().join("ext_dir").exists(),
+        "目录符号链接内的外部文件绝不可被复制到 agent-b"
+    );
+    assert!(!sandbox.dev_worktree().join("ext_file.txt").exists());
+    assert!(!sandbox.agent_b_dir().join("ext_file.txt").exists());
+
+    // 显式调用 `sync_file_from` 时，经由符号链接读取或从另一副本反向写回均必须被跳过，绝不改写外部原文件。
+    assert_eq!(
+        engine
+            .sync_file_from(ReplicaSite::AgentA, Path::new("ext_dir/secret.txt"))
+            .unwrap(),
+        SyncOutcome::Skipped
+    );
+    assert_eq!(
+        engine
+            .sync_file_from(ReplicaSite::AgentA, Path::new("ext_file.txt"))
+            .unwrap(),
+        SyncOutcome::Skipped
+    );
+
+    fs::create_dir_all(sandbox.dev_worktree().join("ext_dir")).unwrap();
+    fs::write(
+        sandbox.dev_worktree().join("ext_dir/secret.txt"),
+        "attempted-overwrite\n",
+    )
+    .unwrap();
+    assert_eq!(
+        engine
+            .sync_file_from(ReplicaSite::Dev, Path::new("ext_dir/secret.txt"))
+            .unwrap(),
+        SyncOutcome::Skipped
+    );
+    assert_eq!(
+        fs::read_to_string(&outside_secret).unwrap(),
+        "top-secret-original\n",
+        "后续同步写回绝不可穿透符号链接修改副本外部原文件"
+    );
+
+    sandbox.cleanup().unwrap();
 }

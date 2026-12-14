@@ -373,38 +373,51 @@ impl SyncEngine {
             let Ok(norm_rel) = normalize_rel_path(&rel) else {
                 continue;
             };
-            if self.is_ignored_rel_path(&norm_rel) {
+            if self.is_ignored_rel_path(&norm_rel)
+                || self.has_symlink_component_within(site, &norm_rel)
+            {
                 continue;
             }
             let abs = self.abs_path(site, &norm_rel);
-            if abs.is_dir() {
-                for child_rel in self.discover_files_in_dir(site, &abs)? {
-                    pending_events.push((site, child_rel));
+            match fs::symlink_metadata(&abs) {
+                Ok(meta) if meta.file_type().is_symlink() => continue,
+                Ok(meta) if meta.file_type().is_dir() => {
+                    let Some(contained_dir) = self.resolve_contained_dir(site, &norm_rel) else {
+                        continue;
+                    };
+                    for child_rel in self.discover_files_in_dir(site, &contained_dir)? {
+                        pending_events.push((site, child_rel));
+                    }
+                    let missing_tracked: Vec<PathBuf> = self
+                        .files
+                        .keys()
+                        .filter(|tracked| {
+                            tracked.starts_with(&norm_rel)
+                                && !self.has_symlink_component_within(site, tracked)
+                                && fs::symlink_metadata(self.abs_path(site, tracked)).is_err()
+                        })
+                        .cloned()
+                        .collect();
+                    for child_rel in missing_tracked {
+                        pending_events.push((site, child_rel));
+                    }
                 }
-                let missing_tracked: Vec<PathBuf> = self
-                    .files
-                    .keys()
-                    .filter(|tracked| {
-                        tracked.starts_with(&norm_rel) && !self.abs_path(site, tracked).exists()
-                    })
-                    .cloned()
-                    .collect();
-                for child_rel in missing_tracked {
-                    pending_events.push((site, child_rel));
+                Ok(_) => {
+                    pending_events.push((site, norm_rel));
                 }
-            } else if !abs.exists() {
-                pending_events.push((site, norm_rel.clone()));
-                let removed_children: Vec<PathBuf> = self
-                    .files
-                    .keys()
-                    .filter(|tracked| tracked.starts_with(&norm_rel) && *tracked != &norm_rel)
-                    .cloned()
-                    .collect();
-                for child_rel in removed_children {
-                    pending_events.push((site, child_rel));
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    pending_events.push((site, norm_rel.clone()));
+                    let removed_children: Vec<PathBuf> = self
+                        .files
+                        .keys()
+                        .filter(|tracked| tracked.starts_with(&norm_rel) && *tracked != &norm_rel)
+                        .cloned()
+                        .collect();
+                    for child_rel in removed_children {
+                        pending_events.push((site, child_rel));
+                    }
                 }
-            } else {
-                pending_events.push((site, norm_rel));
+                Err(_) => continue,
             }
         }
 
@@ -438,9 +451,19 @@ impl SyncEngine {
             return Ok(SyncOutcome::Skipped);
         }
 
+        // 若任一副本中目标路径或其祖先包含符号链接，直接跳过，防止读取或写回穿透到副本外部。
+        if ReplicaSite::all()
+            .into_iter()
+            .any(|site| self.has_symlink_component_within(site, &rel))
+        {
+            return Ok(SyncOutcome::Skipped);
+        }
+
         // 若目标只是目录创建/修改事件（例如 `notify` 对目录本身上报事件），跳过。
         let trigger_abs = self.abs_path(trigger_site, &rel);
-        if trigger_abs.is_dir() {
+        if fs::symlink_metadata(&trigger_abs)
+            .is_ok_and(|meta| meta.file_type().is_dir() || meta.file_type().is_symlink())
+        {
             return Ok(SyncOutcome::Skipped);
         }
 
@@ -697,18 +720,31 @@ impl SyncEngine {
     }
 
     /// 列出指定副本的某个目录子树 `dir` 中所有非排除、非忽略的常规文件（相对副本根路径）。
+    ///
+    /// 调用前严格校验 `dir` 不经过符号链接且规范路径落在该副本根目录之内，并禁止遍历器跟随符号链接。
     fn discover_files_in_dir(
         &self,
         site: ReplicaSite,
         dir: &Path,
     ) -> Result<Vec<PathBuf>, PairError> {
         let root = &self.roots[site_index(site)];
-        if !dir.exists() {
-            return Ok(Vec::new());
+        if dir == root {
+            if !fs::symlink_metadata(root).is_ok_and(|meta| meta.file_type().is_dir()) {
+                return Ok(Vec::new());
+            }
+        } else {
+            let Ok(rel) = dir.strip_prefix(root) else {
+                return Ok(Vec::new());
+            };
+            if self.resolve_contained_dir(site, rel).is_none() {
+                return Ok(Vec::new());
+            }
         }
+
         let dir_owned = dir.to_path_buf();
         let walker = WalkBuilder::new(dir)
             .hidden(false)
+            .follow_links(false)
             .git_ignore(true)
             .git_exclude(true)
             .git_global(false)
@@ -718,6 +754,9 @@ impl SyncEngine {
                 if entry.path() == dir_owned {
                     return true;
                 }
+                if entry.path_is_symlink() {
+                    return false;
+                }
                 !is_excluded_component(entry.file_name())
             })
             .build();
@@ -726,7 +765,7 @@ impl SyncEngine {
         for entry in walker {
             let entry =
                 entry.map_err(|e| PairError::WatchError(format!("遍历副本目录失败：{e}")))?;
-            if entry.path() == root {
+            if entry.path() == root || entry.path_is_symlink() {
                 continue;
             }
             if !entry.file_type().is_some_and(|ft| ft.is_file()) {
@@ -737,11 +776,46 @@ impl SyncEngine {
             };
             if let Ok(norm) = normalize_rel_path(rel)
                 && !self.is_ignored_rel_path(&norm)
+                && !self.has_symlink_component_within(site, &norm)
             {
                 out.push(norm);
             }
         }
         Ok(out)
+    }
+
+    /// 检查副本 `site` 内相对路径 `rel` 的任一已存在路径组件是否为符号链接（无法读取非 `NotFound` 元数据时保守拒绝）。
+    fn has_symlink_component_within(&self, site: ReplicaSite, rel: &Path) -> bool {
+        let mut cur = self.roots[site_index(site)].clone();
+        for comp in rel.components() {
+            cur.push(comp);
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) if meta.file_type().is_symlink() => return true,
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+                Err(_) => return true,
+            }
+        }
+        false
+    }
+
+    /// 校验副本 `site` 内的相对目录路径 `rel` 不含符号链接、本身是真实目录且规范路径严格位于副本根目录之内。
+    fn resolve_contained_dir(&self, site: ReplicaSite, rel: &Path) -> Option<PathBuf> {
+        if self.has_symlink_component_within(site, rel) {
+            return None;
+        }
+        let root = &self.roots[site_index(site)];
+        let abs = self.abs_path(site, rel);
+        let meta = fs::symlink_metadata(&abs).ok()?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return None;
+        }
+        let canon_root = winc_config::files::canonicalize(root).ok()?;
+        let canon_dir = winc_config::files::canonicalize(&abs).ok()?;
+        if !canon_dir.starts_with(&canon_root) {
+            return None;
+        }
+        Some(abs)
     }
 
     /// 在三目录中挑出一个相对基线存在改动的站点。
