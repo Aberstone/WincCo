@@ -3358,6 +3358,8 @@ dependencies = [
  "winc-typeset",
  "winc-version",
  "winc-vim",
+ "wincco-agent",
+ "wincco-pair",
  "windows",
  "windows-core",
  "windows-sys 0.59.0",

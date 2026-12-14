@@ -16,6 +16,7 @@ use crate::theme::*;
 
 mod dialog;
 mod overlays;
+pub(crate) mod pair;
 mod plugin_input;
 mod settings;
 mod workspace;
@@ -58,6 +59,8 @@ pub struct Layout {
     pub controls_left: Rect,
     /// 顶栏右端的窗口按钮，由应用绘制标题栏时才有，否则为空矩形；由 `App::relayout` 放置。
     pub controls: Rect,
+    /// 窗口右上角固定位置的 Agent 结对面板开关按钮（有右端窗口控制组时位于 `controls` 左侧 12px，否则贴右端内缩 6px）；模块禁用时为空矩形。
+    pub pair_button: Rect,
     /// 顶栏中放置标签和新建按钮的区域。
     pub tabs: Rect,
     /// 前台窗格标签栏下方的插件工具栏，没有可见按钮时高度为 0。
@@ -73,6 +76,8 @@ pub struct Layout {
     pub run_file: Rect,
     /// 终端或日志标签在标签栏右端的「移至面板」按钮；当前标签不是两者时为空矩形。
     pub terminal_return: Rect,
+    /// 结对会话活跃且处于前台聚焦窗格时，标签栏右端的两位伙伴在场胶囊排布；由 `App::place_editor_parts` 计算。
+    pub pair_pills: Option<crate::layout::pair::TopBarPeerPills>,
     /// 分栏模式下的预览区域，与源代码所在的编辑区分开。不分栏时为空矩形。
     pub split: Rect,
     /// 分栏预览时左右两半之间可拖动的范围，比分隔线两侧各宽出数个逻辑像素；不分栏时为空矩形。
@@ -113,6 +118,10 @@ pub struct Layout {
     pub git_panel: Rect,
     /// 编辑区和 Git 面板之间的间距：上下拖动调整面板的高度。
     pub git_divider: Rect,
+    /// 编辑区右侧停靠的 Agent 结对面板；不显示时尺寸为 0。由 `App::relayout` 计算。
+    pub pair_panel: Rect,
+    /// 编辑区和 Agent 结对面板之间的 6px 竖向分隔条：左右拖动调整面板宽度，双击复位。
+    pub pair_divider: Rect,
 }
 
 impl Layout {
@@ -228,12 +237,14 @@ impl Layout {
             top_bar,
             controls: Rect::default(),
             controls_left: Rect::default(),
+            pair_button: Rect::default(),
             tabs,
             plugin_toolbar: Rect::default(),
             preview: Rect::default(),
             browser: Rect::default(),
             run_file: Rect::default(),
             terminal_return: Rect::default(),
+            pair_pills: None,
             split: Rect::default(),
             split_divider: Rect::default(),
             editor,
@@ -252,6 +263,8 @@ impl Layout {
             column: Rect::default(),
             git_panel: Rect::default(),
             git_divider: Rect::default(),
+            pair_panel: Rect::default(),
+            pair_divider: Rect::default(),
         }
     }
 
@@ -557,6 +570,8 @@ pub enum Scrollbar {
     CommitHistory,
     /// Git 面板中日志提交列表的竖直滚动条。
     GitPanel,
+    /// Agent 结对面板「实时结对」时间线列表的竖直滚动条。
+    PairTimeline,
     /// Git 日志左侧的分支面板。
     LogBranches,
     /// 终端面板的竖直滚动条（回滚缓冲）。

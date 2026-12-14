@@ -137,6 +137,7 @@ impl App {
                     self.config_checked(id, checked, true)
                 }
                 self.snippet_file_saved(id);
+                self.pair_file_saved(path.as_deref());
                 if let Some(path) = &path
                     && self
                         .editor

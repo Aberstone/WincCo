@@ -371,5 +371,11 @@ pub const ACTIONS: &[Action] = {
         NextDiffFile,
         PreviousDiffFile,
         ToggleDiffLayout,
+        ShowPair,
+        CreatePair,
+        PairSendSelection,
+        PairFinish,
+        PairFollowA,
+        PairFollowB,
     ]
 };

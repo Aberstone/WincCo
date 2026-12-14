@@ -378,6 +378,12 @@ impl Action {
             ShowPreviewOnly => t!("cmd-show-preview-only"),
             ToggleReadOnly => t!("cmd-toggle-read-only"),
             ToggleReadOnlyAll => t!("cmd-toggle-read-only-all"),
+            ShowPair => t!("pair-cmd-show"),
+            CreatePair => t!("pair-cmd-create"),
+            PairSendSelection => t!("pair-cmd-send-selection"),
+            PairFinish => t!("pair-cmd-finish"),
+            PairFollowA => t!("pair-cmd-follow-a"),
+            PairFollowB => t!("pair-cmd-follow-b"),
         }
     }
 }

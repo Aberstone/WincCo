@@ -83,6 +83,8 @@ pub enum Pick {
         /// 允许的扩展名列表。
         extensions: Box<[String]>,
     },
+    /// Agent 结对任务工作台：浏览并关联本地参考文档或代码文件。
+    PairAttachment,
 }
 
 impl Pick {
@@ -144,6 +146,7 @@ impl App {
             | Pick::PluginFolder
             | Pick::DevelopmentPluginFolder
             | Pick::PluginArchive
+            | Pick::PairAttachment
             | Pick::Download(_) => (String::new(), None),
         };
 
@@ -161,11 +164,13 @@ impl App {
             };
             let ext_refs: Vec<&str> = ext_owned.iter().map(String::as_str).collect();
             let panel = match &kind {
-                Pick::Open | Pick::BackgroundImage | Pick::KeyFile => Panel::Open {
-                    files: true,
-                    dir: dir.as_deref(),
-                    types: &[],
-                },
+                Pick::Open | Pick::BackgroundImage | Pick::KeyFile | Pick::PairAttachment => {
+                    Panel::Open {
+                        files: true,
+                        dir: dir.as_deref(),
+                        types: &[],
+                    }
+                }
                 Pick::PluginInputFile { .. } => Panel::Open {
                     files: true,
                     dir: dir.as_deref(),
@@ -239,7 +244,7 @@ impl App {
                 .then_some((t!("settings-plugin-input-filter"), ext_refs.as_slice()));
             // 门户的面板只能选文件或者只能选目录：「打开…」选文件，目录从「打开目录…」选。
             let (choose, title) = match &kind {
-                Pick::Open | Pick::BackgroundImage => {
+                Pick::Open | Pick::BackgroundImage | Pick::PairAttachment => {
                     let choose = Choose::Open {
                         directory: false,
                         dir: None,
@@ -406,6 +411,7 @@ impl App {
                 Pick::PluginArchive => t!("settings-plugin-pick-archive"),
                 Pick::ImportSettings => t!("cmd-import-settings"),
                 Pick::ImportKeymapFile => t!("settings-keys-import-file"),
+                Pick::PairAttachment => t!("cmd-open-file"),
                 Pick::Download(_) => t!("menu-download"),
                 Pick::PluginInputFile { .. } => t!("settings-plugin-input-choose-file"),
                 Pick::PluginInputFolder { .. } => t!("settings-plugin-input-choose-folder"),
@@ -472,6 +478,7 @@ impl App {
                     | Pick::PluginArchive
                     | Pick::ImportSettings
                     | Pick::ImportKeymapFile
+                    | Pick::PairAttachment
                     | Pick::PluginInputFile { .. } => dialog.pick_file(),
                     Pick::OpenFolder
                     | Pick::PluginFolder
@@ -549,6 +556,7 @@ impl App {
             | Pick::PluginArchive
             | Pick::ImportSettings
             | Pick::ImportKeymapFile
+            | Pick::PairAttachment
             | Pick::PluginInputFile { .. }
             | Pick::PluginInputFolder { .. }
             | Pick::PluginInputSaveFile { .. } => None,
@@ -573,6 +581,7 @@ impl App {
             Pick::PluginArchive => self.prepare_plugin(path, true),
             Pick::ImportSettings => self.import_settings(&path),
             Pick::ImportKeymapFile => self.import_keymap_file(&path),
+            Pick::PairAttachment => self.pair_attach_file(&path),
             Pick::PluginInputFile { field, .. }
             | Pick::PluginInputFolder { field, .. }
             | Pick::PluginInputSaveFile { field, .. } => match field {

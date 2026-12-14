@@ -794,6 +794,9 @@ impl App {
             Setting::ImportSettings => return self.pick(Pick::ImportSettings),
             Setting::Keymap => return self.open_keymap_menu_at(row.control),
             Setting::KeyMatches => return self.show_key_matches(),
+            Setting::PairSettings => {
+                return self.settings_show_page(crate::layout::SettingsPage::Pair);
+            }
             _ => return,
         };
         self.settings.selected = setting;

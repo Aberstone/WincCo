@@ -175,6 +175,10 @@ impl App {
             self.close_settings();
             return;
         }
+        // 「设置 › Agent 结对」页内控件（含标题栏面包屑与移除确认）优先于空白处拖动卡片/窗口。
+        if part.is_none() && self.pair_handle_settings_click(x, y, MouseButton::Left) {
+            return;
+        }
         // 顶部一条的空白处：独立窗口调用系统窗口拖动，浮层卡片拖动卡片，正在编辑的输入框保持不变。
         if part.is_none() && layout.title_strip().contains(x, y) {
             if self.is_settings_window() {

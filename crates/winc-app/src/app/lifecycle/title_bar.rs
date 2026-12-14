@@ -120,15 +120,33 @@ impl App {
         let left = (shown && !buttons.left.is_empty())
             .then(|| group(&buttons.left, window.x + ISLAND_MARGIN + 6.0));
 
+        let pair_shown = self.pair_enabled();
         let l = &mut self.layout;
         l.controls = right.unwrap_or_default();
         l.controls_left = left.unwrap_or_default();
-        // 标签栏延伸到右端按钮的左边。
-        if l.controls.w > 0.0 {
-            let end = l.controls.x - TAB_GAP;
-            if l.tabs.right() > end {
-                l.tabs.w = (end - l.tabs.x).max(0.0);
-            }
+        // 窗口右上角固定 Agent 结对开关：有右端窗口控制组时位于其左侧 12px，否则贴右端内缩 6px。
+        l.pair_button = if pair_shown {
+            let x = if l.controls.w > 0.0 {
+                l.controls.x - 12.0 - BUTTON
+            } else {
+                window.right() - ISLAND_MARGIN - 6.0 - BUTTON
+            };
+            Rect::new(x, top, BUTTON, BUTTON)
+        } else {
+            Rect::default()
+        };
+        // 标签栏延伸到右端按钮（优先结对按钮，其次窗口控制组）的左边；仅当按钮落在编辑区顶栏内时才让位。
+        let right_end = if l.pair_button.w > 0.0 && l.pair_button.x < l.top_bar.right() {
+            Some(l.pair_button.x - TAB_GAP)
+        } else if l.controls.w > 0.0 && l.controls.x < l.top_bar.right() {
+            Some(l.controls.x - TAB_GAP)
+        } else {
+            None
+        };
+        if let Some(end) = right_end
+            && l.tabs.right() > end
+        {
+            l.tabs.w = (end - l.tabs.x).max(0.0);
         }
     }
 

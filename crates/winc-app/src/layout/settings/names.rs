@@ -178,6 +178,7 @@ impl Setting {
             S::TerminalModule => "terminal.enabled",
             S::RemoteModule => "remote.enabled",
             S::LspModule => "lsp.enabled",
+            S::PairModule => "pair.enabled",
             S::RemoteRememberPasswords => "remote.rememberPasswords",
             S::RemoteGitIdentity => "remote.gitIdentity",
             // 各台主机的设置合在 `remote.hosts` 一项中，按主机逐项改写。
@@ -194,7 +195,7 @@ impl Setting {
             S::VimKey(_) => return None,
             S::AddFixLanguage | S::Version | S::Updates | S::ReleaseNotes => return None,
             S::Website | S::Repository | S::Community | S::Sponsor | S::License => return None,
-            S::KeySearch => return None,
+            S::KeySearch | S::PairSettings => return None,
             S::Keymap
             | S::KeyMatches
             | S::NewTheme(_)
@@ -460,6 +461,7 @@ impl Setting {
             Setting::TerminalModule => t!("settings-terminal-module"),
             Setting::RemoteModule => t!("settings-remote-module"),
             Setting::LspModule => t!("settings-lsp-module"),
+            Setting::PairModule => t!("pair-module-name"),
             Setting::RemoteRememberPasswords => t!("settings-remote-remember-passwords"),
             Setting::RemoteGitIdentity => t!("settings-remote-git-identity"),
             Setting::HostShell => t!("settings-host-shell"),
@@ -470,6 +472,7 @@ impl Setting {
             Setting::FileAssociations => t!("settings-file-associations"),
             Setting::ExportSettings => t!("settings-export"),
             Setting::ImportSettings => t!("settings-import"),
+            Setting::PairSettings => t!("pair-sidebar-tab"),
             Setting::KeySearch => t!("settings-key-search"),
             Setting::Keymap => t!("settings-keys-keymap"),
             Setting::KeyMatches => t!("settings-key-matches"),

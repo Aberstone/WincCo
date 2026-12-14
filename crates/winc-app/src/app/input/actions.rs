@@ -710,6 +710,12 @@ impl App {
             }
             GitRevertChange => self.revert_change_at_caret(),
             ShowCommit => self.show_commit(),
+            ShowPair => self.show_pair(),
+            CreatePair => self.open_pair_create_modal(),
+            PairSendSelection => self.pair_send_selection(),
+            PairFinish => self.pair_request_finish(),
+            PairFollowA => self.pair_toggle_follow(wincco_pair::PairPeer::AgentA),
+            PairFollowB => self.pair_toggle_follow(wincco_pair::PairPeer::AgentB),
             ShowOutline => self.show_outline(),
             ToggleTerminal => self.toggle_terminal(),
             ToggleTerminalPanel => self.click_terminal_button(),
@@ -1028,6 +1034,7 @@ impl App {
             Some(crate::keymap::Module::Remote) => self.remote_enabled(),
             Some(crate::keymap::Module::Lsp) => self.lsp_enabled(),
             Some(crate::keymap::Module::Plugins) => self.plugins_enabled(),
+            Some(crate::keymap::Module::Pair) => self.pair_enabled(),
             None => true,
         }
     }

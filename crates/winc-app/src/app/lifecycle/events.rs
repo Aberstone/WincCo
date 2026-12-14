@@ -642,6 +642,7 @@ impl App {
             UserEvent::LspInstallChecked(result) => self.lsp_installed(&result),
             UserEvent::ConfigChecked(id, checked) => self.config_checked(id, checked, false),
             UserEvent::FilesChanged => self.files_changed(),
+            UserEvent::Pair => self.pair_poll_events(),
             UserEvent::GitQuestion => self.poll_git_questions(),
             UserEvent::RemoteQuestion => self.poll_remote_questions(),
             UserEvent::RemoteStage => self.remote_stage_changed(),

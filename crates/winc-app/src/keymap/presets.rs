@@ -163,6 +163,38 @@ pub(super) const COMMON: &[PresetRow] = &[
     row(ShowPreviewSource, Editor, &["alt+cmd+1"], &["shift+alt+1"]),
     row(ShowPreviewSplit, Editor, &["alt+cmd+2"], &["shift+alt+2"]),
     row(ShowPreviewOnly, Editor, &["alt+cmd+3"], &["shift+alt+3"]),
+    // Agent 结对编程：全方案共用，macOS 采用 `⌘` 修饰组合，不与编辑器和终端快捷键冲突。
+    row(ShowPair, Global, &["alt+cmd+p"], &["ctrl+alt+p"]),
+    row(
+        CreatePair,
+        Global,
+        &["shift+alt+cmd+p"],
+        &["ctrl+shift+alt+p"],
+    ),
+    row(
+        PairSendSelection,
+        Editor,
+        &["shift+alt+cmd+s"],
+        &["ctrl+shift+alt+s"],
+    ),
+    row(
+        PairFinish,
+        Global,
+        &["shift+alt+cmd+f"],
+        &["ctrl+shift+alt+f"],
+    ),
+    row(
+        PairFollowA,
+        Global,
+        &["shift+alt+cmd+1"],
+        &["ctrl+shift+alt+1"],
+    ),
+    row(
+        PairFollowB,
+        Global,
+        &["shift+alt+cmd+2"],
+        &["ctrl+shift+alt+2"],
+    ),
     row(NewTerminal, Terminal, &["cmd+t"], &["ctrl+shift+t"]),
     row(CloseTerminal, Terminal, &["cmd+w"], &["ctrl+shift+w"]),
     row(FindInTerminal, Terminal, &["cmd+f"], &["ctrl+shift+f"]),

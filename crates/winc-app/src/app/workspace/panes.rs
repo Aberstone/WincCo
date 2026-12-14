@@ -107,7 +107,7 @@ pub(crate) struct PaneUi {
     /// 这一次从系统拖进来的文件拆出的窗格：同一次拖进来的其余文件也开在这里。
     pub dropped_into: Option<PaneId>,
     /// [`App::with_pane`] 期间用户的前台窗格：其他窗格临时换到前台时，展开前台窗格的排版仍按它。
-    front: Option<PaneId>,
+    pub(in crate::app) front: Option<PaneId>,
     /// 按住鼠标期间保持展开的窗格和按下的键：按在压小的窗格上换了前台时，这次按下按按下时看到的
     /// 布局处理，松开这个键后才展开新的前台窗格（见 [`App::press_pane`]、[`App::end_pane_hold`]）。
     hold: Option<(PaneId, MouseButton)>,

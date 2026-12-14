@@ -14,6 +14,7 @@ mod hover;
 mod input;
 mod lifecycle;
 pub(crate) mod lsp;
+pub(crate) mod pair;
 pub(crate) mod plugins;
 pub(crate) mod preview;
 mod release_notes;
@@ -311,6 +312,8 @@ pub enum UserEvent {
     Definitions,
     /// 已打开目录中有文件被外部修改。
     FilesChanged,
+    /// 后台结对编程运行线程产生新事件或状态快照。
+    Pair,
     /// 后台读到一段标准输入（`winc -`）。
     StdinRead,
     /// 新启动的 `winc` 进程交来要打开的目录、文件及其激活令牌（见 [`crate::instance`]）。
@@ -586,6 +589,8 @@ pub enum Focus {
     PluginInput,
     /// 文件标签页上的内联重命名输入框。
     TabRename,
+    /// 结对编程侧栏或模态对话框中的输入框。
+    Pair,
 }
 
 impl Focus {
@@ -707,6 +712,11 @@ enum Drag {
     },
     /// 拖动 Git 面板的上沿：按下时的纵坐标、面板当时的高度（逻辑像素）。
     GitPanelDivider {
+        start: f32,
+        size: f32,
+    },
+    /// 拖动 Agent 结对面板的上沿：按下时的纵坐标、面板当时的高度（逻辑像素）。
+    PairPanelDivider {
         start: f32,
         size: f32,
     },
@@ -1027,6 +1037,8 @@ pub struct App {
     pub git: git::GitState,
     /// 远程模块：正在进行的连接。
     pub remote: remote::RemoteState,
+    /// 实时双智能体结对编程模块状态。
+    pub(crate) pair: pair::PairState,
 
     // 右键菜单、关闭和退出
     /// 删除文件使用的函数：正常运行时移到废纸篓，测试中替换为直接删除，避免写入用户的废纸篓。

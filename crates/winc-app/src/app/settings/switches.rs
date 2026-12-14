@@ -115,6 +115,7 @@ impl App {
                     .and_then(winc_config::Json::as_bool)
                     == Some(true)
             }
+            Setting::PairModule => self.pair_enabled(),
             Setting::RemoteRememberPasswords => self.config.remote_remember_passwords == Some(true),
             Setting::RemoteGitIdentity => self.config.remote_git_identity == Some(true),
             Setting::ExplorerMenu => self.settings.integration.menu,
@@ -290,6 +291,7 @@ impl App {
             Setting::PluginValue(..) => {
                 return self.set_plugin_value(setting, winc_config::Json::Bool(on));
             }
+            Setting::PairModule => self.config.module_pair = Some(on),
             Setting::RemoteGitIdentity => self.config.remote_git_identity = Some(on),
             Setting::RemoteRememberPasswords => {
                 self.config.remote_remember_passwords = Some(on);
@@ -408,6 +410,9 @@ impl App {
         }
         if setting == Setting::LspModule {
             self.lsp_module_changed();
+        }
+        if setting == Setting::PairModule {
+            self.pair_module_changed();
         }
         if setting == Setting::SystemTitleBar {
             self.sync_title_bar();

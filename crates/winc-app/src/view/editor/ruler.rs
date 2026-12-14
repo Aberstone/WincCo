@@ -82,6 +82,7 @@ pub(super) fn draw_editor_scrollbar(app: &mut App, frame: &mut Frame<'_>, index:
         marks(&lines, p.ruler_occurrence);
     }
     marks(doc.bookmark_lines(), p.accent);
+    crate::view::pair::editor_overlay::draw_pair_scrollbar_ticks(app, frame, index, &ruler);
 
     // 滑块半透明，绘制在标记之上：标记密集时仍可辨认滑块的位置。
     let caret = doc.row_of(doc.text().line_of(doc.selection.head));

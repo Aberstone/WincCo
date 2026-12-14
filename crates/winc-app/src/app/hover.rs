@@ -26,6 +26,10 @@ pub enum Hover {
     PickerPart(PickerPart),
     ProjectName,
     SidebarButton,
+    /// 窗口右上角固定的 Agent 结对面板开关按钮。
+    PairButton,
+    /// Agent 结对右侧面板左边缘 6px 竖向分隔条。
+    PairDivider,
     NewTab,
     /// 标签栏无法容纳全部标签时显示在最右端的「⌄」，用于列出全部标签。
     TabList,
@@ -37,6 +41,8 @@ pub enum Hover {
     RunFile,
     /// 插件提供的栏按钮。
     PluginButton(winc_config::plugin::ButtonLocation, usize),
+    /// 聚焦窗格标签栏右侧的结对伙伴在场胶囊。
+    PairPill(wincco_pair::PairPeer),
     /// Markdown 预览里的链接（`MarkdownPreview::links` 的序号）。
     MarkdownLink(usize),
     /// 链接地址补全列表的第几行。
@@ -186,6 +192,7 @@ impl Hover {
                         | StatusItem::Lsp
                         | StatusItem::Settings
                 )
+                | Hover::PairButton
                 | Hover::StatusMessage
                 | Hover::Start(StartAction::Recent(_) | StartAction::RecentFile(_))
                 | Hover::TreeMore

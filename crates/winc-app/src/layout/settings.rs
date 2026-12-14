@@ -507,6 +507,8 @@ pub enum Setting {
     CommunityPlugin(usize),
     /// 社区插件列表访问 GitHub 接口所用的令牌，保存在系统凭据存储中。
     GithubToken,
+    /// 结对编程模块的开关（`pair.enabled`）。
+    PairModule,
     /// 允许记住远程连接的 SSH 登录密码（`remote.rememberPasswords`）。
     RemoteRememberPasswords,
     /// 在远端主机上提交时，主机上没有的 Git 用户名和邮箱取本机的设置（`remote.gitIdentity`）。
@@ -531,6 +533,8 @@ pub enum Setting {
     Keymap,
     /// 搜索结果中名称或按键与搜索内容相符的命令：点击后在「快捷键」页中查看。
     KeyMatches,
+    /// 「Agent 结对」页的占位项：该页由 `view::settings::pair` 单独绘制，选中此项表示停留在该页。
+    PairSettings,
     /// 「快捷键」页顶部的搜索框。
     ///
     /// 该页没有设置项，选中这一项即表示停留在该页。
@@ -564,8 +568,9 @@ impl Setting {
     pub fn all(listed: &Listed, modules: Modules) -> Vec<Setting> {
         SettingsPage::listed(modules)
             .flat_map(|page| match page {
-                // 「快捷键」页没有设置项，移动到该页即选中该页的搜索框。
+                // 「快捷键」与「Agent 结对」页由独立视图绘制，移动到该页即选中对应占位项。
                 SettingsPage::Keys => vec![Setting::KeySearch],
+                SettingsPage::Pair => vec![Setting::PairSettings],
                 page => page
                     .sections(listed)
                     .into_iter()
@@ -596,6 +601,8 @@ pub struct SettingsView<'a> {
     pub lsp: f32,
     /// 是否显示插件页。
     pub plugins: bool,
+    /// 分类栏中「Agent 结对」一项的显示比例，同 [`Self::terminal`]。
+    pub pair: f32,
     /// 正在输入的设置项：输入格式化命令时换成更宽的输入框。
     pub editing: Option<Setting>,
     /// 分类列表的滚动量（像素）。
@@ -714,6 +721,7 @@ impl SettingsLayout {
             remote,
             lsp,
             plugins,
+            pair,
             editing,
             nav_scroll,
             scroll,
@@ -744,6 +752,7 @@ impl SettingsLayout {
             SettingsPage::Remote => remote,
             SettingsPage::LanguageServices => lsp,
             SettingsPage::Plugins => f32::from(u8::from(plugins)),
+            SettingsPage::Pair => pair,
             _ => 1.0,
         });
         let plugin_back = listed
@@ -777,6 +786,7 @@ impl SettingsLayout {
                 remote: remote > 0.0,
                 lsp: lsp > 0.0,
                 plugins,
+                pair: pair > 0.0,
             };
             search_sections(query, listed, modules)
         } else {

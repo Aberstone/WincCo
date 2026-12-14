@@ -422,6 +422,11 @@ impl App {
         self.settings.logo = None;
         self.settings.icons = None;
         self.ime.field_preedit.clear();
+        if self.pair.settings_dropdown_open() {
+            self.pair.modal = None;
+            self.pair.dropdown_index = None;
+        }
+        self.pair.settings_confirm_remove = false;
 
         self.set_recording(false);
         if matches!(
@@ -577,6 +582,7 @@ impl App {
             remote: self.motion.module_fx.remote.share(self.remote_enabled()),
             lsp: self.motion.module_fx.lsp.share(self.lsp_enabled()),
             plugins: self.plugins_enabled(),
+            pair: self.motion.module_fx.pair.share(self.pair_enabled()),
             editing: self.settings.editing.as_ref().map(|(s, _)| *s),
             nav_scroll: self.settings.nav_scroll,
             scroll: self.settings.scroll,
@@ -613,6 +619,7 @@ impl App {
             remote: self.remote_enabled(),
             lsp: self.lsp_enabled(),
             plugins: self.plugins_enabled(),
+            pair: self.pair_enabled(),
         }
     }
 
@@ -755,6 +762,19 @@ impl App {
             self.settings.selected = page.first();
             self.settings.scroll = 0.0;
             self.settings.error = self.broken_font(page);
+            if page != SettingsPage::Pair {
+                self.pair.settings_detail = None;
+                self.pair.settings_confirm_remove = false;
+                if self.pair.settings_dropdown_open() {
+                    self.pair.modal = None;
+                }
+            }
+        }
+        if page == SettingsPage::Pair {
+            self.pair_ensure_roster();
+            if self.pair.codex_telemetry.is_none() && self.pair.agy_telemetry.is_none() {
+                self.pair_refresh_telemetry_full();
+            }
         }
         self.set_recording(false);
         let focus = if page == SettingsPage::Keys {
@@ -985,6 +1005,11 @@ impl App {
         if self.settings.selected.page() == SettingsPage::Keys {
             let keys = self.keys_layout();
             (keys.list, keys.max_scroll())
+        } else if self.settings.selected.page() == SettingsPage::Pair && !self.settings_searching()
+        {
+            let layout = self.settings_layout();
+            let max = (self.pair.settings_content_h - layout.body.h).max(0.0);
+            (layout.body, max)
         } else {
             let layout = self.settings_layout();
             (layout.body, layout.max_scroll())

@@ -9,6 +9,7 @@ use crate::app::TabHit;
 /// 标签为胶囊形状，一直排到顶栏右端；右端不放按钮。
 pub(in crate::view) fn draw_top_bar(app: &mut App, frame: &mut Frame<'_>) {
     draw_tabs(app, frame);
+    super::pair::top_bar::draw_pair_top_bar_pills(app, frame);
 }
 
 /// 绘制顶栏两端的窗口按钮（最小化、最大化或还原、关闭），由应用绘制标题栏时才有。
@@ -42,6 +43,31 @@ pub(in crate::view) fn draw_window_controls(app: &App, frame: &mut Frame<'_>) {
             }
             WindowControl::Close => icons::close(frame, at, 9.0, color, button),
         }
+    }
+}
+
+/// 绘制窗口右上角固定的 Agent 结对开关按钮（`icons::pair` / `Users`）：
+/// 展开时使用 `p.text`，收起时使用 `p.text_muted`，收起且任意标签存在活跃/同步/验证任务时
+/// 在右上角绘制 `4×4` `R2` `p.accent` 状态圆点。按窗口坐标绘制，收放动画期间原位不动。
+pub(in crate::view) fn draw_pair_button(app: &App, frame: &mut Frame<'_>) {
+    let button = app.layout.pair_button;
+    if button.w <= 0.0 || !app.pair_enabled() {
+        return;
+    }
+    let p = &*app.palette;
+    let window = app.layout.window;
+    let hovered = app.pointer.hover == Hover::PairButton;
+    draw_button(frame, p, button, window, hovered, false);
+    let open = app.pair_panel_shown();
+    let color = if open || hovered {
+        p.text
+    } else {
+        p.text_muted
+    };
+    icons::pair(frame, center(button), color, window);
+    if !open && app.pair.has_active_or_busy_session() {
+        let dot = Rect::new(button.right() - 6.0, button.y + 2.0, 4.0, 4.0);
+        frame.rect_clipped(dot, 2.0, p.accent, window);
     }
 }
 
