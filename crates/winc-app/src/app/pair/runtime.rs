@@ -12,6 +12,7 @@ use std::thread;
 use std::time::Duration;
 
 use super::adapter::{AgentPreset, AgentSessionPairAdapter};
+use super::branches::{DiscoveredBranches, discover_repo_branches};
 use super::roster::{
     AgentEmployee, CO_SOUL_FILE_NAME, build_employee_system_prompt, inject_workspace_files,
 };
@@ -56,10 +57,13 @@ pub(crate) enum PairCommand {
         repo_root: PathBuf,
         reference: String,
     },
+    /// 后台列出当前仓库的本地与远程基线分支（不依赖 `config.git_enabled`）。
+    ListBaseBranches { repo_root: PathBuf },
     /// 为指定任务标签创建三目录沙盒、注入两位 Agent 的 `CO-SOUL.md` 与任务书，启动双智能体并开启结对会话。
     Start {
         task_id: u64,
         repo_root: PathBuf,
+        base_ref: Option<String>,
         target_branch: String,
         requirement: String,
         employee_a: Box<AgentEmployee>,
@@ -161,6 +165,11 @@ pub(crate) enum PairUiMessage {
     GitHubIssueFetched {
         task_id: u64,
         result: Result<GitHubIssueDetail, String>,
+    },
+    /// 当前仓库本地与远程基线分支已拉取。
+    BaseBranchesListed {
+        repo_root: PathBuf,
+        result: Result<DiscoveredBranches, String>,
     },
     /// 指定任务的结对会话已成功启动，附带初始快照。
     Started {
@@ -443,9 +452,26 @@ fn run_worker(
                             );
                         });
                 }
+                PairCommand::ListBaseBranches { repo_root } => {
+                    let ui_tx = ui_tx.clone();
+                    let proxy = proxy.clone();
+                    let git_shell = shell.clone();
+                    let _ = thread::Builder::new()
+                        .name("wincco-git-branches".to_owned())
+                        .spawn(move || {
+                            let env = git_shell.env_vars();
+                            let result = discover_repo_branches(&repo_root, &env);
+                            emit_ui(
+                                &ui_tx,
+                                &proxy,
+                                PairUiMessage::BaseBranchesListed { repo_root, result },
+                            );
+                        });
+                }
                 PairCommand::Start {
                     task_id,
                     repo_root,
+                    base_ref,
                     target_branch,
                     requirement,
                     employee_a,
@@ -466,6 +492,7 @@ fn run_worker(
                     }
                     match start_pair_session(
                         &repo_root,
+                        base_ref.as_deref(),
                         &target_branch,
                         requirement,
                         *employee_a,
@@ -769,6 +796,7 @@ fn run_telemetry_probe(
 )]
 fn start_pair_session(
     repo_root: &Path,
+    base_ref: Option<&str>,
     target_branch: &str,
     requirement: String,
     employee_a: AgentEmployee,
@@ -778,7 +806,7 @@ fn start_pair_session(
     wake_tx: &Sender<PairCommand>,
     proxy: &Option<WindowProxy>,
 ) -> Result<RunningPair, wincco_pair::PairError> {
-    let sandbox = PairSandbox::create_with_env(repo_root, None, target_branch, None, env)?;
+    let sandbox = PairSandbox::create_with_env(repo_root, base_ref, target_branch, None, env)?;
     let repo_has_root_co_soul = sandbox.dev_worktree().join(CO_SOUL_FILE_NAME).exists();
 
     if let Err(err) = inject_workspace_files(

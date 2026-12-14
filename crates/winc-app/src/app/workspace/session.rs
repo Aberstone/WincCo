@@ -444,6 +444,7 @@ impl App {
         }
         self.panels.tree.motion = None;
         self.panels.tree.scroll = 0.0;
+        self.pair_on_repo_changed();
         self.panels.tree.scroll_x = 0.0;
         self.history.closed.clear();
         self.jumps.navigation.clear();

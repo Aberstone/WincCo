@@ -1,6 +1,6 @@
 //! Agent 结对锚定下拉菜单与模态对话框绘制：
 //! - 设置内锚定下拉（绘制于 `800×560` 设置卡片之上）：`ClientPicker`、`ModelPicker`、`EffortPicker`、`ServiceTierPicker`；
-//! - 右侧面板锚定下拉：`AgentSlotDropdown(peer)`、`RecipientDropdown`；
+//! - 右侧面板锚定下拉：`AgentSlotDropdown(peer)`、`BaseBranchDropdown`、`RecipientDropdown`；
 //! - 工作区模态框：`FilePicker`、`IssuePicker`、`SourcePreview`、`RequirementPreview`、`ConfirmCloseTab`。
 
 use cpui_render::{Font, Frame, Rect};
@@ -57,6 +57,7 @@ pub(in crate::view) fn draw_workspace(app: &mut App, frame: &mut Frame<'_>) {
             PairModal::AgentSlotDropdown(peer) => {
                 draw_agent_slot_dropdown(app, frame, window, peer);
             }
+            PairModal::BaseBranchDropdown => draw_base_branch_dropdown(app, frame, window),
             PairModal::RecipientDropdown => draw_recipient_dropdown(app, frame, window),
             _ => {}
         }
@@ -231,6 +232,67 @@ fn draw_agent_slot_dropdown(app: &mut App, frame: &mut Frame<'_>, window: Rect, 
         badge: None,
         hit: Some(PairHit::OpenNewAgentInSettings(Some((task_id, peer)))),
     });
+
+    draw_anchored_dropdown(app, frame, window, app.pair.dropdown_anchor, &items);
+}
+
+fn draw_base_branch_dropdown(app: &mut App, frame: &mut Frame<'_>, window: Rect) {
+    let discovered = app.pair_base_branch_options();
+    let current = app.pair.active_tab().and_then(|t| t.form.base_ref.clone());
+
+    let mut items = Vec::with_capacity(discovered.options.len().max(1));
+    let mut seen_local = false;
+    let mut remote_separator_added = false;
+
+    for opt in discovered.options {
+        let separator_before = opt.remote && seen_local && !remote_separator_added;
+        if opt.remote {
+            remote_separator_added = true;
+        } else {
+            seen_local = true;
+        }
+        let label = if opt.is_head {
+            format!("{} ({})", opt.name, t!("pair-base-current"))
+        } else {
+            opt.name.clone()
+        };
+        let selected = if opt.is_head {
+            current.is_none() || current.as_deref() == Some(opt.name.as_str())
+        } else {
+            current.as_deref() == Some(opt.name.as_str())
+        };
+        let hit = if opt.is_head {
+            Some(PairHit::SelectBaseBranch(None))
+        } else {
+            Some(PairHit::SelectBaseBranch(Some(opt.name)))
+        };
+        items.push(DropdownItem {
+            label,
+            subtitle: None,
+            selected,
+            disabled: false,
+            separator_before,
+            badge: None,
+            hit,
+        });
+    }
+
+    if items.is_empty() {
+        let empty_label = if app.pair.base_branches_loading {
+            t!("pair-usage-loading").to_owned()
+        } else {
+            t!("pair-base-empty").to_owned()
+        };
+        items.push(DropdownItem {
+            label: empty_label,
+            subtitle: None,
+            selected: false,
+            disabled: true,
+            separator_before: false,
+            badge: None,
+            hit: None,
+        });
+    }
 
     draw_anchored_dropdown(app, frame, window, app.pair.dropdown_anchor, &items);
 }

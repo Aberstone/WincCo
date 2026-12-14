@@ -21,8 +21,8 @@ use super::{
 };
 use crate::app::Hover;
 use crate::app::pair::{
-    PAIR_PANEL_HEADER, PairBusy, PairFieldId, PairHit, PairTaskStage, PairTimelineFilter,
-    SourceKind,
+    PAIR_PANEL_HEADER, PairBusy, PairFieldId, PairHit, PairModal, PairTaskStage,
+    PairTimelineFilter, SourceKind,
 };
 use crate::layout::scrollbar_thumb;
 use crate::theme::{BUTTON, RADIUS_ROW, SCROLLBAR_HIT, TAB_GAP, TAB_HEIGHT};
@@ -755,7 +755,7 @@ fn draw_branch_card(
     let val_x = card.x + inset + label_w + label_gap;
     let val_w = (card.right() - inset - val_x).max(60.0);
 
-    // 行 1：基于（只读只显示当前仓库与基线，使用 `controls::popup_value` 右对齐风格）
+    // 行 1：基于（点击打开锚定基线分支选择下拉菜单，支持本地与远程分支）
     let row0 = Rect::new(card.x, card.y, card.w, row_h);
     ui_text_small(
         frame,
@@ -766,18 +766,40 @@ fn draw_branch_card(
         app.palette.text_muted,
         clip,
     );
-    let base_text = app
-        .pair_repo_summary()
+    let summary = app.pair_repo_summary();
+    let has_repo = summary.is_some();
+    let base_text = summary
         .map(|(repo, base)| format!("{repo} · {base}"))
         .unwrap_or_else(|| "—".to_owned());
     let base_rect = Rect::new(val_x, row0.y + ((row0.h - 28.0) / 2.0).round(), val_w, 28.0);
+    app.pair.base_branch_rect = base_rect;
+    let (mx, my) = app.pair_mouse_position();
+    let base_hovered = has_repo
+        && (base_rect.intersect(clip).contains(mx, my)
+            || app.pair.modal == Some(PairModal::BaseBranchDropdown));
     let shown_base = ellipsize(
         frame,
         &base_text,
         app.fonts.ui_small,
         (val_w - 18.0).max(24.0),
     );
-    controls::popup_value(app, frame, base_rect, &shown_base, false, false, clip);
+    controls::popup_value(
+        app,
+        frame,
+        base_rect,
+        &shown_base,
+        !has_repo,
+        base_hovered,
+        clip,
+    );
+    if has_repo {
+        record_hit(
+            app,
+            HitLayer::Panel,
+            base_rect.intersect(clip),
+            PairHit::OpenBaseBranchDropdown,
+        );
+    }
 
     // 行 2：分支名称（常态透明右对齐等宽值，悬停铺 editor_bg，聚焦 1.5px accent 环）
     let row1 = Rect::new(card.x, card.y + row_h, card.w, row_h);
