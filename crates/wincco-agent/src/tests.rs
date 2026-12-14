@@ -1,4 +1,7 @@
-//! `wincco-agent` 的确定性单元测试与 Windows 真实 `.cmd` 模拟服务器端到端测试。
+//! `wincco-agent` 的确定性单元测试与跨平台（Windows `.cmd` / Unix POSIX 脚本）模拟服务器端到端测试。
+
+#[cfg(unix)]
+mod unix;
 
 use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -9,15 +12,23 @@ use std::time::{Duration, Instant};
 
 use winc_config::Json;
 
+use crate::AgentSession;
+#[cfg(windows)]
+use crate::PlanEntryStatus;
+#[cfg(windows)]
+use crate::agy::probe_agy_signed_in;
 use crate::agy::{
-    DISABLE_WORKSPACE_TRUST_ENV, cli_launch_args, handle_acp_permission, probe_agy_signed_in,
-    resolve_agy_launch, split_model_variant,
+    DISABLE_WORKSPACE_TRUST_ENV, cli_launch_args, handle_acp_permission, resolve_agy_launch,
+    split_model_variant,
 };
 use crate::codex::{handle_codex_server_request, resolve_codex_binary};
 use crate::rpc::{RpcConnection, RpcMode, RpcServerRequest};
-use crate::transport::{ManagedProcess, SemVer, resolve_confined_path};
-use crate::types::{AgentError, AgentEvent, AgentKind, SessionConfig, SteerMode, ToolStatus};
-use crate::{AgentSession, PlanEntryStatus};
+#[cfg(windows)]
+use crate::transport::ManagedProcess;
+use crate::transport::{SemVer, resolve_confined_path};
+use crate::types::{AgentError, AgentEvent, AgentKind, SessionConfig};
+#[cfg(windows)]
+use crate::types::{SteerMode, ToolStatus};
 
 /// 线程安全的内存字节管道，用于在不启动外部进程的情况下测试 `RpcConnection`。
 struct MemoryPipeState {
@@ -506,7 +517,6 @@ fn path_confinement_and_approval_policies_reject_workspace_escapes() {
 }
 
 /// 等待直到在会话事件流中收到满足断言的事件（带超时）。
-#[cfg(windows)]
 fn wait_for_event(
     session: &AgentSession,
     timeout: Duration,
@@ -1272,10 +1282,23 @@ while ($true) {{
 #[test]
 fn agy_driver_sets_workspace_trust_env_by_default() {
     let dir = TempDir::new("agy-env");
-    let fake_server = dir.path().join("agy_acp_server.exe");
-    let fake_harness = dir.path().join("localharness_external.exe");
-    std::fs::write(&fake_server, b"stub").expect("write fake server");
-    std::fs::write(&fake_harness, b"stub").expect("write fake harness");
+    #[cfg(windows)]
+    let (server_name, harness_name) = ("agy_acp_server.exe", "localharness_external.exe");
+    #[cfg(not(windows))]
+    let (server_name, harness_name) = ("agy_acp_server", "localharness_external");
+
+    let fake_server = dir.path().join(server_name);
+    let fake_harness = dir.path().join(harness_name);
+    std::fs::write(&fake_server, b"#!/bin/sh\nexit 0\n").expect("write fake server");
+    std::fs::write(&fake_harness, b"#!/bin/sh\nexit 0\n").expect("write fake harness");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_server, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake server");
+        std::fs::set_permissions(&fake_harness, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake harness");
+    }
 
     let target = resolve_agy_launch(Some(&fake_server), &[]).expect("resolve standalone");
     assert!(!target.is_cli_server);
@@ -1289,8 +1312,7 @@ fn agy_driver_sets_workspace_trust_env_by_default() {
         target
             .env
             .iter()
-            .any(|(k, v)| k == "ANTIGRAVITY_HARNESS_PATH"
-                && v.ends_with("localharness_external.exe"))
+            .any(|(k, v)| k == "ANTIGRAVITY_HARNESS_PATH" && v.ends_with(harness_name))
     );
 }
 

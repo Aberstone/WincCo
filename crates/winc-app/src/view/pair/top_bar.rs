@@ -8,25 +8,9 @@ use wincco_pair::{PairPeer, PeerActivityKind};
 
 use super::peer_colors;
 use crate::app::App;
-use crate::layout::pair::{PAIR_PILL_GAP, layout_top_bar_peer_pills};
+use crate::layout::pair::layout_top_bar_peer_pills;
 use crate::theme::{RADIUS_TAB, TAB_GAP};
 use crate::view::ui_text_small;
-
-/// 计算顶栏伙伴胶囊在当前字体下所需的总宽度（含间距与右侧标签间隔），供布局预留空间。
-#[must_use]
-pub(crate) fn top_bar_pills_reserved_width(app: &App) -> f32 {
-    if !app.pair_active() {
-        return 0.0;
-    }
-    let approx_char = app.fonts.ui_small * 0.62;
-    let w_a = (app.pair.peer_pill_label(PairPeer::AgentA).chars().count() as f32 * approx_char
-        + 26.0)
-        .ceil();
-    let w_b = (app.pair.peer_pill_label(PairPeer::AgentB).chars().count() as f32 * approx_char
-        + 26.0)
-        .ceil();
-    w_a + PAIR_PILL_GAP + w_b + TAB_GAP + 4.0
-}
 
 /// 绘制顶栏右侧的 `[● A · Codex]` `[● B · Agy]` 协作在场胶囊并记录点击区域。
 pub(in crate::view) fn draw_pair_top_bar_pills(app: &mut App, frame: &mut Frame<'_>) {

@@ -1,8 +1,10 @@
-//! 进程启动、Windows 进程树清理、标准错误尾部缓冲、工作区路径隔离与版本/可执行文件解析。
+//! 进程启动、跨平台进程树清理、标准错误尾部缓冲、工作区路径隔离与版本/可执行文件解析。
 //!
-//! Windows 上子进程以 `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` 启动并绑定到
-//! `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 作业对象；主动终止时还会尝试调用 `taskkill /PID <pid> /T /F`
-//! 并终止整个作业对象，确保 `.cmd` 或 Node 包装脚本派生的子进程不会被孤立残留。
+//! - Windows 上子进程以 `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` 启动并绑定到
+//!   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 作业对象；主动终止时还会尝试调用 `taskkill /PID <pid> /T /F`
+//!   并终止整个作业对象，确保 `.cmd` 或 Node 包装脚本派生的子进程不会被孤立残留。
+//! - Unix / macOS 上子进程以独立进程组（`process_group(0)`）启动，终止时向 `-pgid` 发送
+//!   `SIGKILL` 并轮询 `kill(-pgid, 0)` 直到返回 `ESRCH`，确保孙进程树全部退出后再返回。
 
 use std::collections::BTreeMap;
 #[cfg(windows)]
@@ -29,6 +31,10 @@ pub(crate) struct ManagedProcess {
     child: Child,
     /// 是否已经执行过进程树终止，避免重复向可能已被复用的 PID 发信号。
     killed: bool,
+    /// Unix 下仅在 `kill()` 确认进程组归属并实际发送过 `SIGKILL` 后记录目标 PGID，
+    /// 避免在 PID 复用被拒绝后仍对无关进程组轮询或发信号。
+    #[cfg(unix)]
+    signaled_group: Option<libc::pid_t>,
     /// Windows 作业对象句柄；关闭或显式终止时会一并结束所有派生进程。
     #[cfg(windows)]
     job: Option<std::os::windows::io::OwnedHandle>,
@@ -81,6 +87,8 @@ impl ManagedProcess {
         Ok(Self {
             child,
             killed: false,
+            #[cfg(unix)]
+            signaled_group: None,
             #[cfg(windows)]
             job,
         })
@@ -128,10 +136,6 @@ impl ManagedProcess {
     }
 
     /// 终止子进程及其派生的整个进程树；多次调用幂等。
-    #[allow(
-        unsafe_code,
-        reason = "通过 Windows 作业对象或 Unix 进程组终止智能体及其派生的整个进程树"
-    )]
     pub(crate) fn kill(&mut self) {
         if std::mem::replace(&mut self.killed, true) {
             return;
@@ -156,11 +160,8 @@ impl ManagedProcess {
         }
 
         #[cfg(unix)]
-        if let Ok(group) = libc::pid_t::try_from(self.child.id())
-            && may_signal_group(group, reaped)
-        {
-            // SAFETY: 负 PID 指向独立进程组；`kill` 仅发送信号，不访问调用方内存。
-            unsafe { libc::kill(-group, libc::SIGKILL) };
+        if let Ok(group) = libc::pid_t::try_from(self.child.id()) {
+            self.signaled_group = kill_unix_group_if_allowed(group, reaped);
         }
 
         if !reaped {
@@ -168,18 +169,25 @@ impl ManagedProcess {
         }
     }
 
-    /// 终止子进程及其整个进程树，并同步等待直属子进程退出及 Windows 作业对象内所有活动进程归零。
+    /// 终止子进程及其整个进程树，并同步等待直属子进程及全部后代进程彻底退出。
     ///
-    /// 在 Windows 上，`TerminateJobObject` 属于异步内核操作；轮询 `QueryInformationJobObject`
-    /// 直到 `ActiveProcesses == 0` 可保证所有后代进程（如 `cmd.exe`、`node.exe`、`codex.exe`、
-    /// `agy.exe`、终端工具）彻底释放 `cwd` 目录句柄，避免紧随其后的目录清理触发 `os error 32`。
+    /// - Windows 上 `TerminateJobObject` 属于异步内核操作；轮询 `QueryInformationJobObject`
+    ///   直到 `ActiveProcesses == 0` 可保证所有后代进程（如 `cmd.exe`、`node.exe`、`codex.exe`、
+    ///   `agy.exe`、终端工具）彻底释放 `cwd` 目录句柄，避免紧随其后的目录清理触发 `os error 32`。
+    /// - Unix / macOS 上仅当 `kill()` 确认进程组未被 PID 复用并向 `-pgid` 发送 `SIGKILL` 后，
+    ///   才在回收直属子进程之后只读轮询 `kill(-pgid, 0)` 直到返回 `ESRCH`，确保组内所有孙进程彻底退出。
     pub(crate) fn kill_and_wait(&mut self, timeout: Duration) {
         self.kill();
         let deadline = Instant::now() + timeout;
+        let mut child_reaped = false;
 
         loop {
             match self.child.try_wait() {
-                Ok(Some(_)) | Err(_) => break,
+                Ok(Some(_)) => {
+                    child_reaped = true;
+                    break;
+                }
+                Err(_) => break,
                 Ok(None) => {
                     if Instant::now() >= deadline {
                         break;
@@ -191,6 +199,11 @@ impl ManagedProcess {
 
         #[cfg(windows)]
         wait_job_empty(self.job.as_ref(), deadline);
+
+        #[cfg(unix)]
+        if let Some(pgid) = self.signaled_group.take() {
+            wait_process_group_empty(pgid, child_reaped, deadline);
+        }
     }
 }
 
@@ -257,19 +270,18 @@ pub(crate) fn run_command_with_timeout(
             break status;
         }
         if Instant::now() >= deadline {
-            kill_child_and_job(&mut child, {
-                #[cfg(windows)]
-                {
-                    job.as_ref()
-                }
-                #[cfg(not(windows))]
-                {
-                    ()
-                }
-            });
             #[cfg(windows)]
-            drop(job);
+            {
+                kill_child_and_job(&mut child, job.as_ref());
+                drop(job);
+            }
+            #[cfg(not(windows))]
+            let signaled_group = kill_child_process_group(&mut child);
             let _ = child.wait();
+            #[cfg(unix)]
+            if let Some(pgid) = signaled_group {
+                wait_process_group_empty(pgid, true, Instant::now() + Duration::from_secs(1));
+            }
             return Err(AgentError::Timeout(format!(
                 "命令 {:?} {:?} 执行超过 {}s",
                 program,
@@ -280,11 +292,17 @@ pub(crate) fn run_command_with_timeout(
         std::thread::sleep(Duration::from_millis(15));
     };
 
-    // 在接收管道读线程结果之前先终止并关闭作业对象，确保继承了管道写端的派生孙进程立刻关闭句柄，避免永久阻塞。
+    // 在接收管道读线程结果之前先终止并清理进程树，确保继承了管道写端的派生孙进程立刻关闭句柄，避免永久阻塞。
     #[cfg(windows)]
     {
         let _ = terminate_job(job.as_ref());
         drop(job);
+    }
+    #[cfg(unix)]
+    if let Ok(group) = libc::pid_t::try_from(child.id())
+        && may_signal_group(group, true)
+    {
+        terminate_unix_process_group(group);
     }
 
     let mut combined = Vec::new();
@@ -338,19 +356,18 @@ pub(crate) fn run_command_capture_streams(
             break status;
         }
         if Instant::now() >= deadline {
-            kill_child_and_job(&mut child, {
-                #[cfg(windows)]
-                {
-                    job.as_ref()
-                }
-                #[cfg(not(windows))]
-                {
-                    ()
-                }
-            });
             #[cfg(windows)]
-            drop(job);
+            {
+                kill_child_and_job(&mut child, job.as_ref());
+                drop(job);
+            }
+            #[cfg(not(windows))]
+            let signaled_group = kill_child_process_group(&mut child);
             let _ = child.wait();
+            #[cfg(unix)]
+            if let Some(pgid) = signaled_group {
+                wait_process_group_empty(pgid, true, Instant::now() + Duration::from_secs(1));
+            }
             return Err(AgentError::Timeout(format!(
                 "命令 {:?} {:?} 执行超过 {}s",
                 program,
@@ -361,11 +378,17 @@ pub(crate) fn run_command_capture_streams(
         std::thread::sleep(Duration::from_millis(15));
     };
 
-    // 在接收管道读线程结果之前先终止并关闭作业对象，确保继承了管道写端的派生孙进程立刻关闭句柄，避免永久阻塞。
+    // 在接收管道读线程结果之前先终止并清理进程树，确保继承了管道写端的派生孙进程立刻关闭句柄，避免永久阻塞。
     #[cfg(windows)]
     {
         let _ = terminate_job(job.as_ref());
         drop(job);
+    }
+    #[cfg(unix)]
+    if let Ok(group) = libc::pid_t::try_from(child.id())
+        && may_signal_group(group, true)
+    {
+        terminate_unix_process_group(group);
     }
 
     let stdout = stdout_rx
@@ -465,14 +488,64 @@ fn kill_child_and_job(child: &mut Child, job: Option<&std::os::windows::io::Owne
     let _ = child.kill();
 }
 
-#[cfg(not(windows))]
-#[allow(unsafe_code, reason = "超时后通过进程组终止探测子进程")]
-fn kill_child_and_job(child: &mut Child, _job: ()) {
-    if let Ok(group) = libc::pid_t::try_from(child.id()) {
-        // SAFETY: 负 PID 指向独立进程组。
+/// 在确认未发生 PID 复用时向 Unix 独立进程组 `-group` 发送 `SIGKILL`，成功发信号后返回 `Some(group)`。
+#[cfg(unix)]
+#[allow(unsafe_code, reason = "确认进程组归属后向独立进程组发送 SIGKILL")]
+fn kill_unix_group_if_allowed(group: libc::pid_t, reaped: bool) -> Option<libc::pid_t> {
+    if !may_signal_group(group, reaped) {
+        return None;
+    }
+    // SAFETY: 负 PID 指向已确认归属的独立进程组，`kill` 仅发送信号，不访问调用方内存。
+    unsafe { libc::kill(-group, libc::SIGKILL) };
+    Some(group)
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code, reason = "通过 Unix 进程组向组内残留孙进程发送 SIGKILL")]
+fn terminate_unix_process_group(group: libc::pid_t) {
+    if group > 0 {
+        // SAFETY: 负 PID 指向已创建的独立进程组，`kill` 仅发送信号，不访问调用方内存。
         unsafe { libc::kill(-group, libc::SIGKILL) };
     }
-    let _ = child.kill();
+}
+
+/// 仅只读轮询 Unix 独立进程组 `-group` 是否已全部退出（`kill(-group, 0)` 返回 `ESRCH`），
+/// 绝不在回收后再发送破坏性信号，并在检测到 PID 复用时立即停止轮询。
+#[cfg(unix)]
+#[allow(
+    unsafe_code,
+    reason = "通过只读 libc::kill(-pgid, 0) 检测独立进程组内是否仍有存活后代进程"
+)]
+fn wait_process_group_empty(group: libc::pid_t, reaped: bool, deadline: Instant) {
+    loop {
+        if !may_signal_group(group, reaped) {
+            return;
+        }
+        // SAFETY: 信号 0 不向进程发送实际信号，仅探测进程组 `-group` 是否存在存活进程。
+        let rc = unsafe { libc::kill(-group, 0) };
+        if rc == -1 {
+            let err = io::Error::last_os_error().raw_os_error();
+            if matches!(err, Some(libc::ESRCH | libc::EPERM)) {
+                return;
+            }
+        }
+        if Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(not(windows))]
+fn kill_child_process_group(child: &mut Child) -> Option<libc::pid_t> {
+    let reaped = matches!(child.try_wait(), Ok(Some(_)));
+    let signaled = libc::pid_t::try_from(child.id())
+        .ok()
+        .and_then(|group| kill_unix_group_if_allowed(group, reaped));
+    if !reaped {
+        let _ = child.kill();
+    }
+    signaled
 }
 
 /// 为后台命令设置无控制台窗口与独立进程组标志。
@@ -657,35 +730,76 @@ pub fn resolve_confined_path(
     Ok(resolved)
 }
 
-/// 对可能尚未存在的路径执行规范化：已存在前缀做真实路径解析，未存在后缀做词法规约。
+/// 对可能尚未存在或包含符号链接（如 macOS `/var` -> `/private/var`、`/tmp` -> `/private/tmp`）
+/// 的路径执行逐段规范化：已存在前缀与符号链接（含悬空符号链接）均按真实目标展开，未存在后缀做词法规约。
 fn canonicalize_with_nonexistent_tail(path: &Path) -> Result<PathBuf, AgentError> {
-    let mut existing = path.to_path_buf();
-    let mut tail_parts: Vec<std::ffi::OsString> = Vec::new();
+    resolve_components_with_symlinks(path, 0)
+}
 
-    while !existing.exists() {
-        let Some(name) = existing.file_name() else {
-            break;
-        };
-        tail_parts.push(name.to_os_string());
-        if !existing.pop() {
-            break;
+/// 递归解析路径组件与符号链接（限制最大展开深度以防止循环符号链接死循环）。
+fn resolve_components_with_symlinks(path: &Path, depth: usize) -> Result<PathBuf, AgentError> {
+    const MAX_SYMLINK_DEPTH: usize = 40;
+    if depth > MAX_SYMLINK_DEPTH {
+        return Err(AgentError::InvalidConfig(format!(
+            "路径 {:?} 符号链接层级过深，已拒绝访问",
+            path
+        )));
+    }
+
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(prefix) => cur.push(prefix.as_os_str()),
+            Component::RootDir => cur.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if cur.exists() {
+                    cur = canonicalize_strip_verbatim(&cur).map_err(|err| {
+                        AgentError::InvalidConfig(format!("无法解析路径 {:?}：{err}", cur))
+                    })?;
+                }
+                if !matches!(
+                    cur.components().next_back(),
+                    None | Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    cur.pop();
+                }
+            }
+            Component::Normal(part) => {
+                cur.push(part);
+                if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                    if meta.file_type().is_symlink() {
+                        if cur.exists() {
+                            cur = canonicalize_strip_verbatim(&cur).map_err(|err| {
+                                AgentError::InvalidConfig(format!("无法解析路径 {:?}：{err}", cur))
+                            })?;
+                        } else {
+                            // 悬空符号链接也必须解析其目标，防止通过尚未创建的目标绕过工作区隔离。
+                            let target = std::fs::read_link(&cur).map_err(|err| {
+                                AgentError::InvalidConfig(format!(
+                                    "无法读取符号链接 {:?}：{err}",
+                                    cur
+                                ))
+                            })?;
+                            let expanded = if target.is_absolute() {
+                                target
+                            } else {
+                                cur.parent()
+                                    .map_or_else(|| target.clone(), |p| p.join(&target))
+                            };
+                            cur = resolve_components_with_symlinks(&expanded, depth + 1)?;
+                        }
+                    } else if cur.exists() {
+                        cur = canonicalize_strip_verbatim(&cur).map_err(|err| {
+                            AgentError::InvalidConfig(format!("无法解析路径 {:?}：{err}", cur))
+                        })?;
+                    }
+                }
+            }
         }
     }
 
-    let mut base = if existing.exists() {
-        canonicalize_strip_verbatim(&existing).map_err(|err| {
-            AgentError::InvalidConfig(format!("无法解析路径 {:?}：{err}", existing))
-        })?
-    } else {
-        strip_verbatim_prefix(&existing)
-    };
-
-    tail_parts.reverse();
-    for part in tail_parts {
-        base.push(part);
-    }
-
-    Ok(normalize_lexical(&base))
+    Ok(normalize_lexical(&cur))
 }
 
 /// 词法规约 `.` 与 `..` 组件（不触发磁盘访问）。
@@ -892,6 +1006,9 @@ pub(crate) fn env_map(env_overrides: &[(String, String)]) -> BTreeMap<String, St
 #[cfg(unix)]
 #[allow(unsafe_code, reason = "查询独立进程组组长 PID 是否已被回收复用")]
 fn may_signal_group(group: libc::pid_t, reaped: bool) -> bool {
+    if group <= 0 {
+        return false;
+    }
     // SAFETY: `getpgid` 仅做只读查询，不访问调用方内存。
     !reaped
         || (unsafe { libc::getpgid(group) } == -1
@@ -936,4 +1053,75 @@ fn job_for(child: &Child) -> Option<std::os::windows::io::OwnedHandle> {
     let assigned = set != 0
         && unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) } != 0;
     assigned.then_some(job)
+}
+
+#[cfg(all(test, unix))]
+mod unix_pgid_tests {
+    use super::*;
+
+    #[test]
+    fn reaped_pid_reuse_guard_skips_signaling_and_polling_unrelated_group() {
+        // 启动一个处于独立进程组的无关长驻进程，模拟“原进程已回收且 PID 已被无关进程复用”的场景。
+        let mut unrelated_cmd = Command::new("sleep");
+        unrelated_cmd
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        configure_background_process(&mut unrelated_cmd);
+        let mut unrelated = unrelated_cmd.spawn().expect("spawn unrelated process");
+        let reused_pgid = libc::pid_t::try_from(unrelated.id()).expect("valid pid_t");
+
+        // 1. 非法 PGID（<= 0）必须无条件拒绝；已回收且目标 PID 存活（发生复用）必须拒绝。
+        assert!(!may_signal_group(0, false));
+        assert!(!may_signal_group(-1, false));
+        assert!(may_signal_group(reused_pgid, false));
+        assert!(!may_signal_group(reused_pgid, true));
+
+        // 2. `kill_unix_group_if_allowed` 在 `reaped = true` 且 PID 已被复用时返回 `None`，不发任何信号。
+        assert_eq!(kill_unix_group_if_allowed(reused_pgid, true), None);
+
+        // 3. `wait_process_group_empty` 在 `reaped = true` 且 PID 已被复用时立刻返回，不轮询也不发 `SIGKILL`。
+        let started = Instant::now();
+        wait_process_group_empty(reused_pgid, true, started + Duration::from_secs(2));
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "发生 PID 复用时必须立即退出轮询，实际耗时 {:?}",
+            started.elapsed()
+        );
+
+        // 4. 无关进程必须依然存活。
+        assert!(
+            unrelated
+                .try_wait()
+                .expect("check unrelated status")
+                .is_none(),
+            "PID 复用防护触发后绝不可误杀无关进程组"
+        );
+
+        // 5. 测试结束前清理无关进程。
+        let _ = unrelated.kill();
+        let _ = unrelated.wait();
+    }
+
+    #[test]
+    fn managed_process_kill_and_wait_does_not_poll_when_signaled_group_is_none() {
+        let cwd = std::env::temp_dir();
+        let mut proc = ManagedProcess::spawn(
+            Path::new("/bin/sh"),
+            &["-c".to_owned(), "exit 0".to_owned()],
+            &cwd,
+            &[],
+        )
+        .expect("spawn short-lived process");
+        let exit = proc.wait().expect("reap short-lived process");
+        assert!(exit.success);
+
+        // 模拟 `kill()` 已执行且因 PID 复用而拒绝记录 `signaled_group`。
+        proc.killed = true;
+        proc.signaled_group = None;
+        let started = Instant::now();
+        proc.kill_and_wait(Duration::from_secs(2));
+        assert!(started.elapsed() < Duration::from_millis(250));
+    }
 }

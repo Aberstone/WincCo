@@ -1063,3 +1063,199 @@ fn legacy_agy_variant_profile_normalizes_to_base_model_and_effort() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn macos_title_bar_pair_button_fullscreen_and_drag_exclusion() {
+    let mut app = App::for_test(
+        winc_editor::Editor::default(),
+        winc_config::Config::default(),
+    );
+    // 模拟 macOS 标题栏：右侧无应用绘制的窗口控制按钮，仅左上角由系统显示红绿灯。
+    app.window.controls = false;
+    app.window.fullscreen = false;
+    layout_for_test(&mut app, 1600.0, 900.0);
+
+    // 1. 窗口模式下 `pair_button` 贴右端内缩 `ISLAND_MARGIN + 6 = 12px` -> x = 1560。
+    assert_eq!(app.layout.controls, Rect::default());
+    assert_eq!(app.layout.pair_button, Rect::new(1560.0, 12.0, 28.0, 28.0));
+    assert!(!app.over_title_bar(1574.0, 26.0));
+    assert!(app.caption_controls().contains(&app.layout.pair_button));
+
+    // 2. 全屏模式下 `pair_button` 依然保留在右上角可点击（与左侧 `sidebar_button` 一致）。
+    app.window.fullscreen = true;
+    layout_for_test(&mut app, 1600.0, 900.0);
+    assert_eq!(app.layout.pair_button, Rect::new(1560.0, 12.0, 28.0, 28.0));
+    assert!(!app.over_title_bar(1574.0, 26.0));
+
+    // 3. 活跃会话的顶栏伙伴胶囊不得触发标题栏拖动；展开右侧面板时其顶栏标签排除拖动、空白处保留拖动。
+    app.window.fullscreen = false;
+    let tab_id = app.pair_new_tab();
+    app.pair_apply_ui_message(PairUiMessage::Started {
+        task_id: tab_id,
+        snapshot: Box::new(make_snapshot("feat/macos-bar", PairSessionState::Active)),
+    });
+    app.click_pair_panel_button();
+    app.pair.panel_motion = None;
+    layout_for_test(&mut app, 1600.0, 900.0);
+
+    let pill_rect = Rect::new(1050.0, 15.0, 88.0, 22.0);
+    app.pair.top_bar_pills = vec![(pill_rect, PairPeer::AgentA)];
+    let header_tab_rect = Rect::new(app.layout.pair_panel.x + 8.0, 13.0, 110.0, 26.0);
+    app.pair.panel_hits = vec![(header_tab_rect, PairHit::Tab(tab_id))];
+
+    assert!(!app.over_title_bar(1090.0, 26.0));
+    assert!(!app.over_title_bar(header_tab_rect.x + 20.0, 26.0));
+    // 右侧结对面板顶栏空白处（标签与 `pair_button` 之间）允许触发窗口拖动。
+    let empty_header_x = app.layout.pair_button.x - 24.0;
+    assert!(app.over_title_bar(empty_header_x, 26.0));
+    assert!(!app.pair_handle_workspace_click(
+        empty_header_x,
+        26.0,
+        winit::event::MouseButton::Left
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn macos_open_file_protection_handles_symlinks_and_case_insensitivity() {
+    let base = std::env::temp_dir().join(format!("winc-pair-macos-keep-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let real_dev = base.join("real-root/dev-worktree");
+    let link_root = base.join("link-root");
+    std::fs::create_dir_all(real_dev.join("src")).unwrap();
+    std::os::unix::fs::symlink(base.join("real-root"), &link_root).unwrap();
+    let real_file = real_dev.join("src/lib.rs");
+    std::fs::write(&real_file, "pub fn hi() {}\n").unwrap();
+
+    let mut app = App::for_test(
+        winc_editor::Editor::default(),
+        winc_config::Config::default(),
+    );
+    let mut doc = winc_editor::Document::empty(winc_editor::DocumentId(77));
+    // 打开的标签路径经由符号链接（类似 macOS `/var/folders/...` 与 `/private/var/folders/...`）。
+    doc.path = Some(link_root.join("dev-worktree/src/lib.rs"));
+    app.editor.documents.push(doc);
+
+    assert!(app.pair_should_keep_dev_worktree(&real_dev));
+    assert!(app.pair_should_keep_dev_worktree(&link_root.join("dev-worktree")));
+
+    #[cfg(target_os = "macos")]
+    {
+        let upper_dev = base.join("REAL-ROOT/DEV-WORKTREE");
+        assert!(app.pair_should_keep_dev_worktree(&upper_dev));
+    }
+
+    // 活跃快照持有规范 `dev-worktree` 时，符号链接路径打开的标签也能正确算出相对路径。
+    let tab_id = app.pair_new_tab();
+    let mut snap = make_snapshot("feat/symlink-doc", PairSessionState::Active);
+    snap.dev_worktree = real_dev.clone();
+    app.pair_apply_ui_message(PairUiMessage::Started {
+        task_id: tab_id,
+        snapshot: Box::new(snap),
+    });
+    assert_eq!(app.pair_doc_rel_path(0), Some(PathBuf::from("src/lib.rs")));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[test]
+fn pair_open_file_protection_preserves_outgoing_symlink_inside_dev_worktree() {
+    let base = std::env::temp_dir().join(format!(
+        "winc-pair-outgoing-symlink-keep-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let real_dev = base.join("real-root/dev-worktree");
+    let link_root = base.join("link-root");
+    let outside_dir = base.join("outside-target");
+    std::fs::create_dir_all(&real_dev).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    std::fs::write(outside_dir.join("shared.rs"), "pub fn shared() {}\n").unwrap();
+    std::os::unix::fs::symlink(base.join("real-root"), &link_root).unwrap();
+
+    // 在 `dev-worktree/` 内部创建指向外部目录的符号链接。
+    let outgoing_link = real_dev.join("ext-link");
+    std::os::unix::fs::symlink(&outside_dir, &outgoing_link).unwrap();
+
+    let mut app = App::for_test(
+        winc_editor::Editor::default(),
+        winc_config::Config::default(),
+    );
+    let tab_id = app.pair_new_tab();
+    let mut snap = make_snapshot("feat/outgoing-symlink", PairSessionState::Active);
+    snap.dev_worktree = real_dev.clone();
+    app.pair_apply_ui_message(PairUiMessage::Started {
+        task_id: tab_id,
+        snapshot: Box::new(snap),
+    });
+
+    // 1. 直接打开 `dev-worktree/ext-link/shared.rs`：尽管规范路径指向外部，词法包含仍必须保护工作树。
+    let mut doc = winc_editor::Document::empty(winc_editor::DocumentId(88));
+    doc.path = Some(outgoing_link.join("shared.rs"));
+    app.editor.documents.push(doc);
+    assert!(app.pair_should_keep_dev_worktree(&real_dev));
+    assert!(app.pair_should_keep_dev_worktree(&link_root.join("dev-worktree")));
+    assert_eq!(
+        app.pair_doc_rel_path(0),
+        Some(PathBuf::from("ext-link/shared.rs"))
+    );
+
+    // 2. 经由外层符号链接根（模拟 `/var` -> `/private/var`）打开内部外指符号链接时同样必须保护。
+    app.editor.documents[0].path = Some(link_root.join("dev-worktree/ext-link/shared.rs"));
+    assert!(app.pair_should_keep_dev_worktree(&real_dev));
+    assert_eq!(
+        app.pair_doc_rel_path(0),
+        Some(PathBuf::from("ext-link/shared.rs"))
+    );
+
+    // 3. 直接打开外部真实文件或经 `..` 逃逸出 `dev-worktree/` 的路径不应误保护。
+    app.editor.documents[0].path = Some(outside_dir.join("shared.rs"));
+    assert!(!app.pair_should_keep_dev_worktree(&real_dev));
+    assert_eq!(app.pair_doc_rel_path(0), None);
+
+    app.editor.documents[0].path = Some(real_dev.join("../outside-target/shared.rs"));
+    assert!(!app.pair_should_keep_dev_worktree(&real_dev));
+    assert_eq!(app.pair_doc_rel_path(0), None);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn macos_pair_keymap_presets_bind_cmd_without_conflicts() {
+    use crate::keymap::{Action, Mods, Os, Preset};
+
+    let pair_actions = [
+        Action::ShowPair,
+        Action::CreatePair,
+        Action::PairSendSelection,
+        Action::PairFinish,
+        Action::PairFollowA,
+        Action::PairFollowB,
+    ];
+    for preset in Preset::ALL {
+        let mac_table = preset.bindings(Os::Mac);
+        for action in pair_actions {
+            let binding = mac_table
+                .iter()
+                .find(|b| b.action == action)
+                .unwrap_or_else(|| panic!("{preset:?} on Mac missing binding for {action:?}"));
+            assert!(
+                binding.first.mods.has(Mods::META),
+                "{preset:?} on Mac should use Cmd for {action:?}, got {:?}",
+                binding.first.mods
+            );
+        }
+    }
+}
+
+#[test]
+fn pair_shell_env_vars_forwards_configured_path_without_spawning_login_shell() {
+    let shell = winc_editor::shell::Shell::with_vars(vec![
+        ("PATH".into(), "/opt/homebrew/bin:/usr/bin".into()),
+        ("HOME".into(), "/Users/tester".into()),
+    ]);
+    let vars = shell.env_vars();
+    assert!(vars.contains(&("PATH".to_owned(), "/opt/homebrew/bin:/usr/bin".to_owned())));
+    assert!(vars.contains(&("HOME".to_owned(), "/Users/tester".to_owned())));
+}

@@ -59,7 +59,7 @@ pub struct Layout {
     pub controls_left: Rect,
     /// 顶栏右端的窗口按钮，由应用绘制标题栏时才有，否则为空矩形；由 `App::relayout` 放置。
     pub controls: Rect,
-    /// 窗口右上角固定位置的 Agent 结对面板开关按钮（位于 `controls` 左侧 12px）；模块禁用或全屏时为空矩形。
+    /// 窗口右上角固定位置的 Agent 结对面板开关按钮（有右端窗口控制组时位于 `controls` 左侧 12px，否则贴右端内缩 6px）；模块禁用时为空矩形。
     pub pair_button: Rect,
     /// 顶栏中放置标签和新建按钮的区域。
     pub tabs: Rect,

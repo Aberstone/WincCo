@@ -173,16 +173,18 @@ pub(crate) fn build_session_config(
 }
 
 impl AgentSessionPairAdapter {
-    /// 启动指定 Agent 配置的底层智能体会话，绑定到 `cwd` 目录并挂载唤醒、文件写入与系统指令。
+    /// 启动指定 Agent 配置的底层智能体会话，绑定到 `cwd` 目录并挂载环境变量、唤醒、文件写入与系统指令。
     pub(crate) fn spawn(
         employee: &AgentEmployee,
         cwd: PathBuf,
+        env: Vec<(String, String)>,
         system_prompt: Option<String>,
         on_wake: Option<WakeCallback>,
         on_file_written: Option<FileWrittenCallback>,
     ) -> Result<Self, PairError> {
         let peer_label = employee.full_label();
         let mut config = build_session_config(employee, cwd, system_prompt);
+        config.env = env;
         config.on_wake = on_wake;
         config.on_file_written = on_file_written;
         let session = AgentSession::spawn(config).map_err(|e| map_agent_error(&peer_label, e))?;

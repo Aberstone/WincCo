@@ -46,6 +46,8 @@ const LAYERS: &[(&str, &[&str])] = &[
             "winc-typeset",
             "winc-version",
             "winc-vim",
+            "wincco-agent",
+            "wincco-pair",
         ],
     ),
     (
@@ -86,6 +88,8 @@ const LAYERS: &[(&str, &[&str])] = &[
     ),
     // 消息中的路径与服务进程用同一种写法（`host_path`）；`winc-config` 仅测试依赖。
     ("winc-watch", &["winc-backend", "winc-config"]),
+    ("wincco-agent", &["winc-config"]),
+    ("wincco-pair", &["winc-config", "winc-core"]),
     // `xtask` 编译语言定义时与 `winc-syntax` 共用规则数据的格式。
     (
         "xtask",
@@ -95,6 +99,8 @@ const LAYERS: &[(&str, &[&str])] = &[
             "winc-syntax",
             "winc-version",
             "winc-vim",
+            "wincco-agent",
+            "wincco-pair",
         ],
     ),
 ];
@@ -235,7 +241,8 @@ fn members(root: &Path) -> Result<Vec<Member>, String> {
             .lines()
             .filter_map(|l| {
                 let key = l.split(['=', '.', ' ']).next()?.trim();
-                (key.starts_with("winc-") && key != name).then(|| key.to_owned())
+                ((key.starts_with("winc-") || key.starts_with("wincco-")) && key != name)
+                    .then(|| key.to_owned())
             })
             .collect();
         members.push(Member { name, dir, deps });

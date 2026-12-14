@@ -3610,6 +3610,7 @@ name = "wincco-pair"
 version = "0.0.0"
 dependencies = [
  "ignore",
+ "libc",
  "notify",
  "ropey",
  "winc-config",

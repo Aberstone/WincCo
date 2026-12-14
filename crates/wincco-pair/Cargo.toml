@@ -15,6 +15,10 @@ ropey.workspace = true
 ignore.workspace = true
 notify.workspace = true
 
+# Unix / macOS 上在验证命令超时时按独立进程组终止整个子进程树。
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 # Windows 上子进程隐藏控制台窗口所需的 `CREATE_NO_WINDOW` 常量（无需 `unsafe`）。
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_System_Threading"] }

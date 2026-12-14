@@ -17,6 +17,7 @@ pub mod coordinator;
 pub mod crdt;
 pub mod error;
 pub mod sandbox;
+mod sandbox_ops;
 pub mod sync;
 
 pub use coordinator::{
