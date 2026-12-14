@@ -19,6 +19,7 @@ pub mod error;
 pub mod sandbox;
 mod sandbox_ops;
 pub mod sync;
+mod sync_guard;
 
 pub use coordinator::{
     DualTrackState, JumpLocation, PairAgent, PairAgentEvent, PairPeer, PairSession,

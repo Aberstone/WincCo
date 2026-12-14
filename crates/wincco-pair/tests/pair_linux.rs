@@ -586,3 +586,184 @@ fn inotify_poll_preserves_unrelated_files_and_retries_after_dir_scan_error() {
     );
     sandbox.cleanup().unwrap();
 }
+
+#[test]
+fn flush_surfaces_file_vs_directory_and_fifo_conflicts_without_blocking() {
+    let tmp = TempDirGuard::new("type-conflicts");
+    let repo = tmp.path().join("repo");
+    let storage = tmp.path().join("storage");
+    init_temp_repo(&repo, &[("src/lib.rs", b"pub fn ok() {}\n")]);
+
+    let sandbox =
+        PairSandbox::create(&repo, None, "feature/type-conflicts", Some(&storage)).unwrap();
+    let mut engine = SyncEngine::new(&sandbox).unwrap();
+
+    // 1. Agent A 创建普通文件 `src/pkg`，Agent B 创建目录 `src/pkg` 与文件 `src/pkg/mod.rs`。
+    fs::write(sandbox.agent_a_dir().join("src/pkg"), "file content\n").unwrap();
+    fs::create_dir_all(sandbox.agent_b_dir().join("src/pkg")).unwrap();
+    fs::write(
+        sandbox.agent_b_dir().join("src/pkg/mod.rs"),
+        "pub fn m() {}\n",
+    )
+    .unwrap();
+
+    // 同步时安全跳过写入，但最终收敛校验必须报告 `Ok(false)` 而绝不误判为可交付。
+    assert_eq!(
+        engine
+            .sync_file_from(ReplicaSite::AgentA, Path::new("src/pkg"))
+            .unwrap(),
+        SyncOutcome::Skipped
+    );
+    assert_eq!(
+        engine
+            .sync_file_from(ReplicaSite::AgentB, Path::new("src/pkg/mod.rs"))
+            .unwrap(),
+        SyncOutcome::Skipped
+    );
+    assert!(
+        !engine.flush_and_check_converged().unwrap(),
+        "普通文件与目录/子文件路径冲突时绝不可宣告已收敛"
+    );
+
+    // 清理冲突后恢复一致。
+    fs::remove_file(sandbox.agent_a_dir().join("src/pkg")).unwrap();
+    fs::remove_dir_all(sandbox.agent_b_dir().join("src/pkg")).unwrap();
+    assert!(engine.flush_and_check_converged().unwrap());
+
+    // 2. 将已跟踪文件 `src/lib.rs` 在 Agent A 上替换为命名管道（FIFO），校验必须不阻塞且返回 `Ok(false)`。
+    let fifo_path = sandbox.agent_a_dir().join("src/lib.rs");
+    fs::remove_file(&fifo_path).unwrap();
+    let status = Command::new("mkfifo")
+        .arg(&fifo_path)
+        .status()
+        .expect("执行 mkfifo 失败");
+    assert!(status.success(), "mkfifo 应成功创建命名管道");
+
+    let started = Instant::now();
+    let converged = engine.flush_and_check_converged().unwrap();
+    assert!(!converged, "已跟踪文件变为 FIFO 时必须判为未收敛");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "检查 FIFO 不得打开阻塞，实际耗时 {:?}",
+        started.elapsed()
+    );
+
+    sandbox.cleanup().unwrap();
+}
+
+#[test]
+fn ancestor_dir_exclusion_prunes_nested_negation_and_retires_newly_ignored_tracked_files() {
+    let tmp = TempDirGuard::new("ignore-prune-retire");
+    let repo = tmp.path().join("repo");
+    let storage = tmp.path().join("storage");
+    init_temp_repo(
+        &repo,
+        &[
+            ("packages/.gitignore", b"cache/\n"),
+            ("packages/generated.txt", b"v1\n"),
+        ],
+    );
+
+    let sandbox = PairSandbox::create(&repo, None, "feature/ignore-prune", Some(&storage)).unwrap();
+    let mut engine = SyncEngine::new(&sandbox).unwrap();
+    engine.start_watcher().unwrap();
+
+    // 1. `packages/.gitignore` 排除了 `cache/`；即便 `packages/cache/.gitignore` 写了 `!keep.txt`，
+    //    按 Git 目录剪枝语义也绝不可读取子目录内的反选规则并同步 `packages/cache/keep.txt`。
+    fs::create_dir_all(sandbox.agent_a_dir().join("packages/cache")).unwrap();
+    fs::write(
+        sandbox.agent_a_dir().join("packages/cache/.gitignore"),
+        "!keep.txt\n",
+    )
+    .unwrap();
+    fs::write(
+        sandbox.agent_a_dir().join("packages/cache/keep.txt"),
+        "must-stay-ignored\n",
+    )
+    .unwrap();
+    assert_eq!(
+        engine
+            .sync_file_from(ReplicaSite::AgentA, Path::new("packages/cache/keep.txt"))
+            .unwrap(),
+        SyncOutcome::Skipped
+    );
+    assert!(
+        !sandbox
+            .dev_worktree()
+            .join("packages/cache/keep.txt")
+            .exists()
+    );
+    assert!(
+        !sandbox
+            .agent_b_dir()
+            .join("packages/cache/keep.txt")
+            .exists()
+    );
+
+    // 2. 已跟踪的 `packages/generated.txt` 后续被加入 `packages/.gitignore` 并在 Agent A 上修改，
+    //    应自动从跟踪集合退场，使 `flush_and_check_converged` 仍正常返回 `Ok(true)`。
+    fs::write(
+        sandbox.agent_a_dir().join("packages/.gitignore"),
+        "cache/\ngenerated.txt\n",
+    )
+    .unwrap();
+    fs::write(
+        sandbox.agent_a_dir().join("packages/generated.txt"),
+        "v2-agent-a-only\n",
+    )
+    .unwrap();
+    assert!(
+        engine.flush_and_check_converged().unwrap(),
+        "新增忽略规则使已跟踪文件转为忽略后，收敛校验应保持一致并返回 Ok(true)"
+    );
+    engine.stop_watcher();
+    sandbox.cleanup().unwrap();
+}
+
+#[test]
+fn watcher_registration_does_not_follow_cross_replica_directory_symlink() {
+    let tmp = TempDirGuard::new("watcher-no-follow-link");
+    let repo = tmp.path().join("repo");
+    let storage = tmp.path().join("storage");
+    init_temp_repo(&repo, &[("src/lib.rs", b"pub fn v() -> i32 { 1 }\n")]);
+
+    let sandbox =
+        PairSandbox::create(&repo, None, "feature/no-follow-watch", Some(&storage)).unwrap();
+    // 在启动 watcher 前，在 `agent-b` 内放一个指向 `agent-a/src` 的目录符号链接；
+    // 若 watcher 跟随符号链接注册，后注册的 `agent-b` 会覆写该 inode 的监视路径，导致 `agent-a/src` 后续保存被丢弃。
+    symlink(
+        sandbox.agent_a_dir().join("src"),
+        sandbox.agent_b_dir().join("link_to_a_src"),
+    )
+    .unwrap();
+
+    let mut engine = SyncEngine::new(&sandbox).unwrap();
+    engine.start_watcher().unwrap();
+
+    fs::write(
+        sandbox.agent_a_dir().join("src/lib.rs"),
+        "pub fn v() -> i32 { 99 }\n",
+    )
+    .unwrap();
+    let synced = wait_until_synced(
+        &mut engine,
+        || {
+            fs::read_to_string(sandbox.dev_worktree().join("src/lib.rs"))
+                .ok()
+                .as_deref()
+                == Some("pub fn v() -> i32 { 99 }\n")
+                && fs::read_to_string(sandbox.agent_b_dir().join("src/lib.rs"))
+                    .ok()
+                    .as_deref()
+                    == Some("pub fn v() -> i32 { 99 }\n")
+        },
+        Duration::from_secs(6),
+    );
+    engine.stop_watcher();
+
+    assert!(
+        synced,
+        "禁用符号链接跟随后，跨副本目录符号链接不得劫持原目录的 inotify 监视事件"
+    );
+    sandbox.cleanup().unwrap();
+}

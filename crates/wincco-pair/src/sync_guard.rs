@@ -1,0 +1,238 @@
+//! 三向同步引擎的副本边界防护、文件类型分类与分层 `.gitignore` 规则缓存。
+//!
+//! 职责：
+//! - 严格区分普通文件、缺失路径与符号链接/目录/FIFO 等类型冲突（绝不跟随符号链接或阻塞打开 FIFO）；
+//! - 按 `(ReplicaSite, dir_rel)` 缓存编译后的 `.gitignore` 规则链，在单次批处理中复用且在 `.gitignore`
+//!   变更时即时失效；
+//! - 遵循 Git 目录剪枝语义：一旦祖先目录已被更浅层 `.gitignore` 排除，立即停止加载该目录之下的嵌套
+//!   `.gitignore`（防止子目录内的 `!keep.txt` 绕过父目录排除规则）。
+
+use std::collections::HashMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
+
+use crate::crdt::ReplicaSite;
+
+/// 某相对路径在单个副本站点上的安全元数据分类（全程仅使用 `symlink_metadata`，不跟随符号链接）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplicaEntry {
+    /// 副本根目录内的真实普通文件（沿途无符号链接，且非目录/FIFO/设备等特殊文件）。
+    RegularFile,
+    /// 目标路径尚不存在，且所有已存在祖先均为真实普通目录。
+    Missing,
+    /// 目标或祖先包含符号链接、目标为目录/FIFO/套接字/设备，或某祖先为普通文件导致类型冲突。
+    Conflict,
+}
+
+/// 检查副本 `root` 内规范化相对路径 `rel` 的逐段元数据并返回 [`ReplicaEntry`]。
+pub(crate) fn classify_replica_entry(root: &Path, rel: &Path) -> ReplicaEntry {
+    let comps: Vec<_> = rel.components().collect();
+    if comps.is_empty() {
+        return ReplicaEntry::Conflict;
+    }
+    let mut cur = root.to_path_buf();
+    for (idx, comp) in comps.iter().enumerate() {
+        let is_last = idx + 1 == comps.len();
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                let ft = meta.file_type();
+                if ft.is_symlink() {
+                    return ReplicaEntry::Conflict;
+                }
+                if is_last {
+                    return if ft.is_file() {
+                        ReplicaEntry::RegularFile
+                    } else {
+                        ReplicaEntry::Conflict
+                    };
+                }
+                if !ft.is_dir() {
+                    return ReplicaEntry::Conflict;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return ReplicaEntry::Missing,
+            Err(_) => return ReplicaEntry::Conflict,
+        }
+    }
+    ReplicaEntry::Conflict
+}
+
+/// 检查副本 `root` 内相对路径 `rel` 的任一已存在组件是否为符号链接（无法读取非 `NotFound` 元数据时保守拒绝）。
+pub(crate) fn has_symlink_component_within(root: &Path, rel: &Path) -> bool {
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => return true,
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
+/// 校验副本 `root` 内的相对目录路径 `rel` 不含符号链接、本身是真实目录且规范路径严格位于 `root` 之内。
+pub(crate) fn resolve_contained_dir(root: &Path, rel: &Path) -> Option<PathBuf> {
+    if has_symlink_component_within(root, rel) {
+        return None;
+    }
+    let abs = root.join(rel);
+    let meta = fs::symlink_metadata(&abs).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return None;
+    }
+    let canon_root = winc_config::files::canonicalize(root).ok()?;
+    let canon_dir = winc_config::files::canonicalize(&abs).ok()?;
+    if !canon_dir.starts_with(&canon_root) {
+        return None;
+    }
+    Some(abs)
+}
+
+/// 某个相对目录在分层 `.gitignore` 剪枝后的忽略状态。
+#[derive(Clone)]
+pub(crate) enum DirIgnoreState {
+    /// 该目录或其某个祖先目录已被更浅层 `.gitignore` 排除，按 Git 语义直接剪枝。
+    Excluded,
+    /// 从副本根到该目录（含自身）由浅入深排列的已编译 `.gitignore` 匹配器链。
+    Active(Vec<Arc<Gitignore>>),
+}
+
+/// 面向单次批处理/轮询复用的分层 `.gitignore` 编译缓存。
+#[derive(Default)]
+pub(crate) struct IgnoreCache {
+    per_dir: HashMap<(ReplicaSite, PathBuf), Option<Arc<Gitignore>>>,
+    dir_state: HashMap<(ReplicaSite, PathBuf), DirIgnoreState>,
+}
+
+impl IgnoreCache {
+    /// 清空全部已缓存的目录规则与状态（在轮询批次边界或 `.gitignore` 变更后调用）。
+    pub(crate) fn clear(&mut self) {
+        self.per_dir.clear();
+        self.dir_state.clear();
+    }
+
+    /// 判断副本 `site`（根目录 `root`）中的相对路径 `rel` 是否被自顶向下（含祖先剪枝）的 `.gitignore` 排除。
+    pub(crate) fn is_ignored(
+        &mut self,
+        site: ReplicaSite,
+        root: &Path,
+        rel: &Path,
+        is_dir: bool,
+    ) -> bool {
+        if is_dir {
+            return matches!(
+                self.state_for_dir(site, root, rel),
+                DirIgnoreState::Excluded
+            );
+        }
+        let parent = rel.parent().unwrap_or_else(|| Path::new(""));
+        match self.state_for_dir(site, root, parent) {
+            DirIgnoreState::Excluded => true,
+            DirIgnoreState::Active(chain) => is_ignored_by_chain(&chain, &root.join(rel), false),
+        }
+    }
+
+    /// 获取并缓存目录 `rel_dir` 经祖先剪枝后的 `.gitignore` 状态。
+    pub(crate) fn state_for_dir(
+        &mut self,
+        site: ReplicaSite,
+        root: &Path,
+        rel_dir: &Path,
+    ) -> DirIgnoreState {
+        let key = (site, rel_dir.to_path_buf());
+        if let Some(cached) = self.dir_state.get(&key) {
+            return cached.clone();
+        }
+
+        let state = if rel_dir.as_os_str().is_empty() {
+            let mut chain = Vec::new();
+            if let Some(gi) = self.load_single_dir(site, root, rel_dir) {
+                chain.push(gi);
+            }
+            DirIgnoreState::Active(chain)
+        } else {
+            let parent = rel_dir.parent().unwrap_or_else(|| Path::new(""));
+            match self.state_for_dir(site, root, parent) {
+                DirIgnoreState::Excluded => DirIgnoreState::Excluded,
+                DirIgnoreState::Active(mut chain) => {
+                    let abs_dir = root.join(rel_dir);
+                    if is_ignored_by_chain(&chain, &abs_dir, true) {
+                        DirIgnoreState::Excluded
+                    } else {
+                        if let Some(gi) = self.load_single_dir(site, root, rel_dir) {
+                            chain.push(gi);
+                        }
+                        DirIgnoreState::Active(chain)
+                    }
+                }
+            }
+        };
+
+        self.dir_state.insert(key, state.clone());
+        state
+    }
+
+    fn load_single_dir(
+        &mut self,
+        site: ReplicaSite,
+        root: &Path,
+        rel_dir: &Path,
+    ) -> Option<Arc<Gitignore>> {
+        let key = (site, rel_dir.to_path_buf());
+        if let Some(cached) = self.per_dir.get(&key) {
+            return cached.clone();
+        }
+        let dir = if rel_dir.as_os_str().is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(rel_dir)
+        };
+        let gi_path = dir.join(".gitignore");
+        let compiled = if fs::symlink_metadata(&gi_path)
+            .is_ok_and(|meta| meta.file_type().is_file() && !meta.file_type().is_symlink())
+        {
+            let mut builder = GitignoreBuilder::new(&dir);
+            let _ = builder.add(gi_path);
+            builder.build().ok().map(Arc::new)
+        } else {
+            None
+        };
+        self.per_dir.insert(key, compiled.clone());
+        compiled
+    }
+}
+
+/// 按由浅入深顺序评估 `.gitignore` 规则链，同一未被剪枝的目录下深层白名单可覆盖浅层忽略规则。
+pub(crate) fn is_ignored_by_chain(matchers: &[Arc<Gitignore>], abs: &Path, is_dir: bool) -> bool {
+    let mut ignored = false;
+    for gi in matchers {
+        match gi.matched_path_or_any_parents(abs, is_dir) {
+            ignore::Match::Ignore(_) => ignored = true,
+            ignore::Match::Whitelist(_) => ignored = false,
+            ignore::Match::None => {}
+        }
+    }
+    ignored
+}
+
+/// 判断 `ignore` 遍历器错误是否全部由遍历期间消失的条目（`NotFound`）引起。
+pub(crate) fn is_walk_not_found(err: &ignore::Error) -> bool {
+    match err {
+        ignore::Error::Partial(errs) => !errs.is_empty() && errs.iter().all(is_walk_not_found),
+        other => other
+            .io_error()
+            .is_some_and(|io_err| io_err.kind() == io::ErrorKind::NotFound),
+    }
+}
+
+/// 判断相对路径的叶文件名是否为 `.gitignore`。
+pub(crate) fn is_gitignore_path(rel: &Path) -> bool {
+    rel.file_name() == Some(std::ffi::OsStr::new(".gitignore"))
+}
