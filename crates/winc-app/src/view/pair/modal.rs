@@ -408,6 +408,7 @@ fn draw_anchored_dropdown(
         app.pair.modal_scroll = max_scroll;
     }
 
+    let mut content_y = 0.0_f32;
     let mut row_y = viewport.y - app.pair.modal_scroll;
     let (mx, my) = app.pair_mouse_position();
     let key_idx = app.pair.dropdown_index;
@@ -422,15 +423,20 @@ fn draw_anchored_dropdown(
                 app.palette.separator,
                 viewport,
             );
+            content_y += 7.0;
             row_y += 7.0;
         } else if idx > 0 {
+            content_y += ROW_GAP;
             row_y += ROW_GAP;
         }
 
         let rh = row_height(item);
         let row = Rect::new(viewport.x, row_y, viewport.w, rh);
         let is_key_focused = item.hit.is_some() && key_idx == Some(selectable_i);
-        if item.hit.is_some() {
+        if let Some(hit) = &item.hit {
+            app.pair
+                .dropdown_items
+                .push((content_y, content_y + rh, hit.clone()));
             selectable_i += 1;
         }
 
@@ -504,6 +510,7 @@ fn draw_anchored_dropdown(
                 );
             }
         }
+        content_y += rh;
         row_y += rh;
     }
 }

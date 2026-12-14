@@ -699,4 +699,179 @@ mod tests {
             Some(("fake-pair-repo".to_owned(), "main".to_owned()))
         );
     }
+
+    #[test]
+    fn scrolled_base_branch_dropdown_keyboard_navigation_matches_full_list_and_auto_scrolls() {
+        let mut app = App::for_test(
+            winc_editor::Editor::default(),
+            winc_config::Config::default(),
+        );
+        let repo = PathBuf::from("/tmp/long-branch-repo");
+        app.git.root = Some(repo);
+        let _tab_id = app.pair_new_tab();
+        app.pair.modal = Some(PairModal::BaseBranchDropdown);
+
+        // 构造 14 个分支（每行 30px + 2px 间距，总高 446px），视口高 120px 仅能显示约 4 行。
+        let mut full_items = Vec::new();
+        for i in 0..14usize {
+            let top = (i as f32) * 32.0;
+            let hit = if i == 0 {
+                PairHit::SelectBaseBranch(None)
+            } else {
+                PairHit::SelectBaseBranch(Some(format!("branch-{i:02}")))
+            };
+            full_items.push((top, top + 30.0, hit));
+        }
+        let content_h = 14.0 * 30.0 + 13.0 * 2.0;
+        let viewport = Rect::new(360.0, 200.0, 260.0, 120.0);
+
+        let populate_frame = |app: &mut App| {
+            app.pair.modal_viewport = viewport;
+            app.pair.modal_content_h = content_h;
+            app.pair.dropdown_items = full_items.clone();
+            app.pair.dropdown_hits = vec![
+                (Rect::new(0.0, 0.0, 800.0, 600.0), PairHit::ModalScrim),
+                (Rect::new(355.0, 195.0, 270.0, 130.0), PairHit::ModalSurface),
+            ];
+            for (top, bottom, hit) in &full_items {
+                let row_top = viewport.y + top - app.pair.modal_scroll;
+                let row_bottom = viewport.y + bottom - app.pair.modal_scroll;
+                if row_bottom >= viewport.y && row_top <= viewport.bottom() {
+                    app.pair.dropdown_hits.push((
+                        Rect::new(viewport.x, row_top, viewport.w, 30.0).intersect(viewport),
+                        hit.clone(),
+                    ));
+                }
+            }
+        };
+
+        // 1. 先向下滚轮滚动 192px（前 6 行已滚出可视区，`dropdown_hits` 不含前 6 行）。
+        populate_frame(&mut app);
+        assert!(app.pair_handle_wheel(400.0, 240.0, 192.0));
+        assert_eq!(app.pair.modal_scroll, 192.0);
+        populate_frame(&mut app);
+        assert!(app.pair.dropdown_hits.len() < full_items.len());
+
+        // 2. 按 `ArrowUp` 选中完整列表末项（索引 13：`branch-13`）并自动滚入视口，再按 `ArrowUp` 选中 `branch-12`，
+        //    按 `Enter` 必须精准选中 `branch-12` 而非可见行偏移后的错误分支。
+        assert!(app.pair_handle_logical_key(&Key::Named(NamedKey::ArrowUp)));
+        assert_eq!(app.pair.dropdown_index, Some(13));
+        assert!(
+            app.pair.modal_scroll >= full_items[13].1 - viewport.h - 0.5,
+            "末项应自动滚入视口，当前 modal_scroll = {}",
+            app.pair.modal_scroll
+        );
+        populate_frame(&mut app);
+        assert!(app.pair_handle_logical_key(&Key::Named(NamedKey::ArrowUp)));
+        assert_eq!(app.pair.dropdown_index, Some(12));
+        assert!(app.pair_handle_logical_key(&Key::Named(NamedKey::Enter)));
+        assert_eq!(app.pair.modal, None);
+        assert_eq!(
+            app.pair.active_tab().unwrap().form.base_ref.as_deref(),
+            Some("branch-12")
+        );
+
+        // 3. 在向下滚动状态下按 `ArrowDown` 选中首项（索引 0）应自动滚回顶部，`ArrowDown` + `Enter` 选中 `branch-01`。
+        app.pair.modal = Some(PairModal::BaseBranchDropdown);
+        app.pair.dropdown_index = None;
+        app.pair.modal_scroll = 220.0;
+        populate_frame(&mut app);
+        assert!(app.pair_handle_logical_key(&Key::Named(NamedKey::ArrowDown)));
+        assert_eq!(app.pair.dropdown_index, Some(0));
+        assert_eq!(app.pair.modal_scroll, 0.0);
+        populate_frame(&mut app);
+        assert!(app.pair_handle_logical_key(&Key::Named(NamedKey::ArrowDown)));
+        assert_eq!(app.pair.dropdown_index, Some(1));
+        assert!(app.pair_handle_logical_key(&Key::Named(NamedKey::Enter)));
+        assert_eq!(
+            app.pair.active_tab().unwrap().form.base_ref.as_deref(),
+            Some("branch-01")
+        );
+    }
+
+    #[test]
+    fn failed_start_in_repo_a_then_switch_to_repo_b_preserves_repo_b_selected_base() {
+        let tmp = TempDirGuard::new("failed-start-switch");
+        let repo_a = tmp.path().join("repo-a");
+        let repo_b = tmp.path().join("repo-b");
+        fs::create_dir_all(&repo_a).unwrap();
+        fs::create_dir_all(&repo_b).unwrap();
+
+        run_git(&repo_a, &["init", "-b", "main"]);
+        fs::write(repo_a.join("a.txt"), "a\n").unwrap();
+        run_git(&repo_a, &["add", "."]);
+        run_git(&repo_a, &["commit", "-m", "init a"]);
+
+        run_git(&repo_b, &["init", "-b", "trunk"]);
+        fs::write(repo_b.join("b.txt"), "b1\n").unwrap();
+        run_git(&repo_b, &["add", "."]);
+        run_git(&repo_b, &["commit", "-m", "init b"]);
+        run_git(&repo_b, &["checkout", "-b", "release/b-v2"]);
+        fs::write(repo_b.join("b.txt"), "b2\n").unwrap();
+        run_git(&repo_b, &["commit", "-am", "release b v2"]);
+        run_git(&repo_b, &["checkout", "trunk"]);
+
+        let config = winc_config::Config {
+            git_enabled: Some(false),
+            ..winc_config::Config::default()
+        };
+        let mut editor = winc_editor::Editor::default();
+        editor.open_folder(&repo_a).expect("open repo A");
+        let mut app = App::for_test(editor, config);
+        let tab_id = app.pair_new_tab();
+
+        // 1. 模拟在仓库 A 发起启动后失败：`original_repo_root` 必须被清零，不得粘滞到仓库 A。
+        app.pair.active_tab_mut().unwrap().original_repo_root = Some(repo_a.clone());
+        app.pair_apply_ui_message(PairUiMessage::Error {
+            task_id: Some(tab_id),
+            context: "start",
+            message: "agent start failed".to_owned(),
+        });
+        assert_eq!(app.pair.active_tab().unwrap().original_repo_root, None);
+        assert_eq!(
+            app.pair.active_tab().unwrap().form.error.as_deref(),
+            Some("agent start failed")
+        );
+
+        // 2. 即使草稿标签上残留旧 `original_repo_root`，Create 阶段也必须与启动路径一样解析实时仓库 B。
+        app.pair.active_tab_mut().unwrap().original_repo_root = Some(repo_a);
+        app.editor.open_folder(&repo_b).expect("switch to repo B");
+        app.pair_on_repo_changed();
+        assert_eq!(
+            app.pair_current_repo_root().as_deref(),
+            Some(repo_b.as_path())
+        );
+
+        // 3. 在仓库 B 打开「基于」下拉、加载并选择 `release/b-v2`，确认展示与提交基线均精确指向仓库 B 的分支。
+        app.execute_pair_hit(PairHit::OpenBaseBranchDropdown, 0.0, 0.0);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.pair.base_branches_loading && Instant::now() < deadline {
+            app.pair_poll_events();
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!app.pair.base_branches_loading);
+        assert!(
+            app.pair_base_branch_options()
+                .options
+                .iter()
+                .any(|o| o.name == "release/b-v2")
+        );
+
+        app.execute_pair_hit(
+            PairHit::SelectBaseBranch(Some("release/b-v2".to_owned())),
+            0.0,
+            0.0,
+        );
+        let tab = app.pair.active_tab().unwrap();
+        assert_eq!(tab.form.base_ref.as_deref(), Some("release/b-v2"));
+        assert_eq!(tab.form.base_ref_repo.as_deref(), Some(repo_b.as_path()));
+        assert_eq!(
+            App::resolved_form_base_ref(&tab.form, &repo_b).as_deref(),
+            Some("release/b-v2")
+        );
+        assert_eq!(
+            app.pair_repo_summary(),
+            Some(("repo-b".to_owned(), "release/b-v2".to_owned()))
+        );
+    }
 }
