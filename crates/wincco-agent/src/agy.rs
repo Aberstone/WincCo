@@ -312,7 +312,7 @@ pub fn probe_agy_signed_in(
     }
 }
 
-/// 默认 `agy` 可执行路径缓存键，覆盖 Windows 与 Unix / macOS 的搜索环境变量。
+/// 默认 `agy` 可执行路径缓存键，覆盖 Windows 与 Linux / macOS 的搜索环境变量。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct AgyBinaryKey {
     path: String,
@@ -320,6 +320,8 @@ struct AgyBinaryKey {
     local_app_data: String,
     #[cfg(not(windows))]
     home: String,
+    #[cfg(not(windows))]
+    xdg_data_home: String,
 }
 
 impl AgyBinaryKey {
@@ -330,6 +332,8 @@ impl AgyBinaryKey {
             local_app_data: effective_env(env, "LOCALAPPDATA").unwrap_or_default(),
             #[cfg(not(windows))]
             home: effective_env(env, "HOME").unwrap_or_default(),
+            #[cfg(not(windows))]
+            xdg_data_home: effective_env(env, "XDG_DATA_HOME").unwrap_or_default(),
         }
     }
 }
@@ -389,21 +393,38 @@ fn find_agy_cli(env: &[(String, String)]) -> Option<PathBuf> {
     resolved
 }
 
-/// 在 Unix / macOS 的常见安装位置中回退查找 `agy` 或 `agy_acp_server` 可执行文件。
+/// 在 Linux / macOS 的常见安装位置与 XDG 目录中回退查找 `agy` 或 `agy_acp_server` 可执行文件。
 #[cfg(not(windows))]
 fn find_unix_agy_binary_fallback(names: &[&str], env: &[(String, String)]) -> Option<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Some(home) = effective_env(env, "HOME").filter(|s| !s.trim().is_empty()) {
-        let home_dir = PathBuf::from(home);
+    let home = effective_env(env, "HOME")
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    if let Some(ref home_dir) = home {
         dirs.push(home_dir.join(".local/bin"));
         dirs.push(home_dir.join(".antigravity/bin"));
+    }
+    if let Some(xdg_data_home) =
+        effective_env(env, "XDG_DATA_HOME").filter(|s| !s.trim().is_empty())
+    {
+        dirs.push(PathBuf::from(xdg_data_home).join("antigravity/bin"));
+    }
+    if let Some(ref home_dir) = home {
+        dirs.push(home_dir.join(".local/share/antigravity/bin"));
         dirs.push(home_dir.join("Applications/Antigravity.app/Contents/Resources/app/bin"));
     }
     dirs.push(PathBuf::from(
         "/Applications/Antigravity.app/Contents/Resources/app/bin",
     ));
+    dirs.push(PathBuf::from("/opt/antigravity/bin"));
+    dirs.push(PathBuf::from("/opt/Antigravity/resources/app/bin"));
+    dirs.push(PathBuf::from("/usr/share/antigravity/resources/app/bin"));
+    dirs.push(PathBuf::from("/usr/lib/antigravity/bin"));
     dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    dirs.push(PathBuf::from("/home/linuxbrew/.linuxbrew/bin"));
     dirs.push(PathBuf::from("/usr/local/bin"));
+    dirs.push(PathBuf::from("/usr/bin"));
+    dirs.push(PathBuf::from("/snap/bin"));
 
     for dir in dirs {
         for name in names {

@@ -215,8 +215,11 @@ impl Drop for ManagedProcess {
 
 /// 构造待执行的 [`Command`]，并在保留宿主环境的前提下合并环境变量覆盖项。
 ///
-/// Windows 下对 `.cmd` / `.bat` 包装脚本使用 `Command::new(program)`，由 Rust 标准库按
-/// 安全转义规则经由 `cmd.exe` 启动，同时保证 `stdin`/`stdout`/`stderr` 管道直连。
+/// - Windows 下对 `.cmd` / `.bat` 包装脚本使用 `Command::new(program)`，由 Rust 标准库按
+///   安全转义规则经由 `cmd.exe` 启动，同时保证 `stdin`/`stdout`/`stderr` 管道直连。
+/// - Unix 下若通过回退路径解析到不在当前 `PATH` 中的包装脚本（如 Linux 桌面启动器最小 `PATH` 下
+///   的 pnpm/npm `codex` 脚本），仅向 `PATH` 末尾追加脚本所在目录及可发现的 `node` 目录，绝不覆盖
+///   调用方显式靠前的 `PATH` 优先级。
 pub(crate) fn build_command(
     program: &Path,
     args: &[String],
@@ -233,7 +236,134 @@ pub(crate) fn build_command(
             cmd.env(key, value);
         }
     }
+    #[cfg(not(windows))]
+    if let Some(augmented_path) = augmented_unix_path(program, env_overrides) {
+        cmd.env("PATH", augmented_path);
+    }
     cmd
+}
+
+/// 在 Unix 版本管理器目录中扫描子目录并按语义化版本号降序（同版本按目录名降序）拼接后缀路径。
+#[cfg(not(windows))]
+pub(crate) fn sorted_semver_subdirs(versions_dir: &Path, tail: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(versions_dir) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<(Option<SemVer>, String, PathBuf)> = entries
+        .flatten()
+        .map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let ver = SemVer::parse_from_output(&name);
+            (ver, name, entry.path().join(tail))
+        })
+        .collect();
+    dirs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    dirs.into_iter().map(|(_, _, path)| path).collect()
+}
+
+/// 为 Unix 包装脚本（如 pnpm/npm shim）按需补全 `PATH` 尾部目录。
+///
+/// 仅向有效 `PATH` 末尾追加尚未包含的 `program` 所在目录；若当前 `PATH` 中缺少可执行的 `node`，
+/// 再补充解析到的规范父目录或常见用户态/系统态 `node` 目录，避免 `.desktop` / AppImage 最小环境
+/// 下 `exec node` 失败。
+#[cfg(not(windows))]
+fn augmented_unix_path(
+    program: &Path,
+    env_overrides: &[(String, String)],
+) -> Option<std::ffi::OsString> {
+    let current_path = effective_env(env_overrides, "PATH").unwrap_or_default();
+    let mut dirs: Vec<PathBuf> = std::env::split_paths(&current_path)
+        .filter(|d| !d.as_os_str().is_empty())
+        .collect();
+    let mut changed = false;
+
+    if let Some(parent) = program.parent()
+        && parent.is_absolute()
+        && !dirs.iter().any(|d| d == parent)
+    {
+        dirs.push(parent.to_path_buf());
+        changed = true;
+    }
+
+    let has_node = dirs.iter().any(|d| is_executable_file(&d.join("node")));
+    if !has_node {
+        let canon_parent = winc_config::files::canonicalize(program)
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .filter(|dir| dir.is_absolute() && is_executable_file(&dir.join("node")));
+        let node_dir = canon_parent.or_else(|| find_unix_node_bin_dir(env_overrides));
+        if let Some(dir) = node_dir
+            && !dirs.iter().any(|d| d == &dir)
+        {
+            dirs.push(dir);
+            changed = true;
+        }
+    }
+
+    if changed {
+        std::env::join_paths(&dirs).ok()
+    } else {
+        None
+    }
+}
+
+/// 在常见 Unix Node 运行时目录中查找首个包含可执行 `node` 的目录。
+#[cfg(not(windows))]
+fn find_unix_node_bin_dir(env_overrides: &[(String, String)]) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let non_empty = |key: &str| {
+        effective_env(env_overrides, key)
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+    };
+
+    if let Some(nvm_bin) = non_empty("NVM_BIN") {
+        candidates.push(nvm_bin);
+    }
+    if let Some(volta_home) = non_empty("VOLTA_HOME") {
+        candidates.push(volta_home.join("bin"));
+    }
+    if let Some(fnm_dir) = non_empty("FNM_DIR") {
+        push_fnm_bin_dirs(&fnm_dir, &mut candidates);
+    }
+    if let Some(xdg_data_home) = non_empty("XDG_DATA_HOME") {
+        push_fnm_bin_dirs(&xdg_data_home.join("fnm"), &mut candidates);
+    }
+
+    let home = non_empty("HOME");
+    if let Some(ref home_dir) = home {
+        candidates.push(home_dir.join(".local/bin"));
+        candidates.push(home_dir.join(".volta/bin"));
+        candidates.push(home_dir.join(".bun/bin"));
+        push_fnm_bin_dirs(&home_dir.join(".local/share/fnm"), &mut candidates);
+        push_fnm_bin_dirs(&home_dir.join(".fnm"), &mut candidates);
+    }
+
+    let nvm_root = non_empty("NVM_DIR").or_else(|| home.as_ref().map(|h| h.join(".nvm")));
+    if let Some(nvm_dir) = nvm_root {
+        candidates.extend(sorted_semver_subdirs(
+            &nvm_dir.join("versions/node"),
+            Path::new("bin"),
+        ));
+    }
+
+    candidates.push(PathBuf::from("/opt/homebrew/bin"));
+    candidates.push(PathBuf::from("/home/linuxbrew/.linuxbrew/bin"));
+    candidates.push(PathBuf::from("/usr/local/bin"));
+
+    candidates
+        .into_iter()
+        .find(|dir| is_executable_file(&dir.join("node")))
+}
+
+/// 收集指定 `fnm` 根目录下的默认别名及按版本号降序排列的 `bin` 目录。
+#[cfg(not(windows))]
+pub(crate) fn push_fnm_bin_dirs(fnm_root: &Path, out: &mut Vec<PathBuf>) {
+    out.push(fnm_root.join("aliases/default/bin"));
+    out.extend(sorted_semver_subdirs(
+        &fnm_root.join("node-versions"),
+        Path::new("installation/bin"),
+    ));
 }
 
 /// 为短命探测命令（如 `--version`、`agy models`）执行带超时的输出采集。

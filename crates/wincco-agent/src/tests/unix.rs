@@ -96,8 +96,11 @@ fn unix_binary_fallback_discovery_respects_path_and_home_locations() {
     let env_home = vec![
         ("PATH".into(), empty_path_dir.to_string_lossy().into_owned()),
         ("HOME".into(), home_dir.to_string_lossy().into_owned()),
+        ("XDG_DATA_HOME".into(), String::new()),
         ("PNPM_HOME".into(), String::new()),
         ("VOLTA_HOME".into(), String::new()),
+        ("FNM_DIR".into(), String::new()),
+        ("CARGO_HOME".into(), String::new()),
         ("NVM_BIN".into(), String::new()),
         ("NVM_DIR".into(), String::new()),
     ];
@@ -110,8 +113,11 @@ fn unix_binary_fallback_discovery_respects_path_and_home_locations() {
     let env_pnpm = vec![
         ("PATH".into(), empty_path_dir.to_string_lossy().into_owned()),
         ("HOME".into(), home_dir.to_string_lossy().into_owned()),
+        ("XDG_DATA_HOME".into(), String::new()),
         ("PNPM_HOME".into(), pnpm_dir.to_string_lossy().into_owned()),
         ("VOLTA_HOME".into(), String::new()),
+        ("FNM_DIR".into(), String::new()),
+        ("CARGO_HOME".into(), String::new()),
         ("NVM_BIN".into(), String::new()),
         ("NVM_DIR".into(), String::new()),
     ];
@@ -124,8 +130,11 @@ fn unix_binary_fallback_discovery_respects_path_and_home_locations() {
     let env_path = vec![
         ("PATH".into(), path_dir.to_string_lossy().into_owned()),
         ("HOME".into(), home_dir.to_string_lossy().into_owned()),
+        ("XDG_DATA_HOME".into(), String::new()),
         ("PNPM_HOME".into(), pnpm_dir.to_string_lossy().into_owned()),
         ("VOLTA_HOME".into(), String::new()),
+        ("FNM_DIR".into(), String::new()),
+        ("CARGO_HOME".into(), String::new()),
         ("NVM_BIN".into(), String::new()),
         ("NVM_DIR".into(), String::new()),
     ];
@@ -142,8 +151,11 @@ fn unix_binary_fallback_discovery_respects_path_and_home_locations() {
     let env_nvm = vec![
         ("PATH".into(), empty_path_dir.to_string_lossy().into_owned()),
         ("HOME".into(), empty_home.to_string_lossy().into_owned()),
+        ("XDG_DATA_HOME".into(), String::new()),
         ("PNPM_HOME".into(), String::new()),
         ("VOLTA_HOME".into(), String::new()),
+        ("FNM_DIR".into(), String::new()),
+        ("CARGO_HOME".into(), String::new()),
         ("NVM_BIN".into(), String::new()),
         ("NVM_DIR".into(), nvm_dir.to_string_lossy().into_owned()),
     ];
@@ -156,6 +168,7 @@ fn unix_binary_fallback_discovery_respects_path_and_home_locations() {
     let agy_env = vec![
         ("PATH".into(), empty_path_dir.to_string_lossy().into_owned()),
         ("HOME".into(), home_dir.to_string_lossy().into_owned()),
+        ("XDG_DATA_HOME".into(), String::new()),
     ];
     let target = resolve_agy_launch(None, &agy_env).expect("find agy under HOME/.local/bin");
     assert!(target.is_cli_server);
@@ -1154,6 +1167,114 @@ for raw in sys.stdin:
             .count(),
         2
     );
+}
+
+#[test]
+fn unix_xdg_pnpm_discovery_and_shim_path_augmentation_work_under_minimal_path() {
+    let dir = TempDir::new("xdg-shim-path");
+    let minimal_path_dir = dir.path().join("minimal-bin");
+    std::fs::create_dir_all(&minimal_path_dir).expect("create minimal bin");
+
+    let home_dir = dir.path().join("home");
+    let xdg_data = dir.path().join("xdg-data");
+
+    // 1. Linux 默认 XDG 数据目录 `$HOME/.local/share/pnpm/bin/codex` 可被回退发现，且同目录辅助脚本
+    //    在初始 `PATH=/usr/bin:/bin` 时也能通过 `PATH` 尾部补全被解析执行。
+    let home_pnpm_dir = home_dir.join(".local/share/pnpm/bin");
+    let sibling_helper = home_pnpm_dir.join("codex-sibling-helper");
+    write_executable_script(&sibling_helper, "#!/bin/sh\necho 'codex-cli 0.177.4'\n");
+    let home_pnpm_codex = home_pnpm_dir.join("codex");
+    write_executable_script(
+        &home_pnpm_codex,
+        "#!/bin/sh\nexec codex-sibling-helper \"$@\"\n",
+    );
+
+    let env_home_xdg = vec![
+        ("PATH".into(), "/usr/bin:/bin".into()),
+        ("HOME".into(), home_dir.to_string_lossy().into_owned()),
+        ("XDG_DATA_HOME".into(), String::new()),
+        ("PNPM_HOME".into(), String::new()),
+        ("VOLTA_HOME".into(), String::new()),
+        ("FNM_DIR".into(), String::new()),
+        ("CARGO_HOME".into(), String::new()),
+        ("NVM_BIN".into(), String::new()),
+        ("NVM_DIR".into(), String::new()),
+    ];
+    let resolved_home =
+        resolve_codex_binary(None, &env_home_xdg).expect("discover ~/.local/share/pnpm/bin/codex");
+    assert_eq!(resolved_home, home_pnpm_codex);
+
+    let probe = AgentSession::probe_readiness(&AgentKind::Codex, None, &env_home_xdg)
+        .expect("probe fallback pnpm shim under minimal PATH=/usr/bin:/bin");
+    assert_eq!(probe.binary, home_pnpm_codex);
+    assert_eq!(probe.version.as_deref(), Some("0.177.4"));
+
+    // 2. 显式 `XDG_DATA_HOME` 下的 `pnpm/bin/codex` 优先于 `$HOME/.local/share/pnpm/bin/codex`，
+    //    且当初始 `PATH` 不包含 `node` 时自动补充发现的 NVM `node` 目录以支持 `exec node`。
+    let nvm_node = home_dir.join(".nvm/versions/node/v22.9.0/bin/node");
+    write_executable_script(&nvm_node, "#!/bin/sh\necho 'codex-cli 0.177.9'\n");
+    let xdg_pnpm_codex = xdg_data.join("pnpm/bin/codex");
+    write_executable_script(
+        &xdg_pnpm_codex,
+        "#!/bin/sh\nif command -v node >/dev/null 2>&1; then exec node \"$@\"; else exit 127; fi\n",
+    );
+    let env_xdg_no_node = vec![
+        (
+            "PATH".into(),
+            minimal_path_dir.to_string_lossy().into_owned(),
+        ),
+        ("HOME".into(), home_dir.to_string_lossy().into_owned()),
+        (
+            "XDG_DATA_HOME".into(),
+            xdg_data.to_string_lossy().into_owned(),
+        ),
+        ("PNPM_HOME".into(), String::new()),
+        ("VOLTA_HOME".into(), String::new()),
+        ("FNM_DIR".into(), String::new()),
+        ("CARGO_HOME".into(), String::new()),
+        ("NVM_BIN".into(), String::new()),
+        ("NVM_DIR".into(), String::new()),
+    ];
+    let resolved_xdg =
+        resolve_codex_binary(None, &env_xdg_no_node).expect("discover XDG_DATA_HOME pnpm codex");
+    assert_eq!(resolved_xdg, xdg_pnpm_codex);
+    let probe_node = AgentSession::probe_readiness(&AgentKind::Codex, None, &env_xdg_no_node)
+        .expect("probe fallback pnpm shim invoking user-installed node");
+    assert_eq!(probe_node.binary, xdg_pnpm_codex);
+    assert_eq!(probe_node.version.as_deref(), Some("0.177.9"));
+
+    // 3. `agy` 支持从 `$XDG_DATA_HOME/antigravity/bin/agy` 回退发现。
+    let xdg_agy = xdg_data.join("antigravity/bin/agy");
+    write_executable_script(&xdg_agy, "#!/bin/sh\necho '1.5.30'\n");
+    let agy_env = vec![
+        (
+            "PATH".into(),
+            minimal_path_dir.to_string_lossy().into_owned(),
+        ),
+        ("HOME".into(), home_dir.to_string_lossy().into_owned()),
+        (
+            "XDG_DATA_HOME".into(),
+            xdg_data.to_string_lossy().into_owned(),
+        ),
+    ];
+    let target = resolve_agy_launch(None, &agy_env).expect("discover XDG agy binary");
+    assert!(target.is_cli_server);
+    assert_eq!(target.program, xdg_agy);
+    assert_eq!(
+        target.args,
+        vec!["acp", "--app-data-dir", "antigravity-acp"]
+    );
+
+    // 4. Linux 上回退到独立 `agy_acp_server` 时自动附加 `--uid=` 启动参数。
+    #[cfg(target_os = "linux")]
+    {
+        let standalone = dir.path().join("standalone/agy_acp_server");
+        write_executable_script(&standalone, "#!/bin/sh\nexit 0\n");
+        let standalone_target =
+            resolve_agy_launch(Some(&standalone), &[]).expect("resolve standalone agy_acp_server");
+        assert!(!standalone_target.is_cli_server);
+        assert_eq!(standalone_target.args, vec!["--uid="]);
+    }
 }
 
 #[allow(unsafe_code, reason = "测试中通过 kill(pid, 0) 验证孙进程已彻底退出")]
