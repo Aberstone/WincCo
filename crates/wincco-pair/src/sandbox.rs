@@ -13,6 +13,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -20,6 +21,10 @@ use ignore::WalkBuilder;
 
 use crate::crdt::ReplicaSite;
 use crate::error::PairError;
+use crate::sandbox_ops::is_dev_worktree_protected;
+pub(crate) use crate::sandbox_ops::normalize_path_best_effort;
+#[cfg(unix)]
+use crate::sandbox_ops::{kill_unix_process_group, wait_unix_process_group_empty};
 
 /// 与 `winc-editor` 一致的 Git 仓库环境变量清理列表，防止从外部 Git 钩子或父进程继承
 /// 错误的仓库/暂存区上下文。
@@ -561,11 +566,6 @@ impl PairSandbox {
             }
         };
 
-        let norm_protected: Vec<PathBuf> = protected_paths
-            .iter()
-            .map(|p| normalize_path_best_effort(p))
-            .collect();
-
         let Ok(entries) = fs::read_dir(&storage_parent) else {
             return 0;
         };
@@ -600,8 +600,7 @@ impl PairSandbox {
                 let _ = fs::remove_dir_all(&agent_b);
             }
 
-            let norm_dev = normalize_path_best_effort(&dev_worktree);
-            if is_dev_worktree_protected(&norm_dev, &norm_protected) {
+            if is_dev_worktree_protected(&dev_worktree, protected_paths) {
                 continue;
             }
 
@@ -1064,58 +1063,6 @@ fn existing_default_storage_root(repo_root: &Path) -> Option<PathBuf> {
     }
 }
 
-/// 尽力规范化路径（目录已删除或叶文件尚未存在时，规范化最深已存在祖先目录以消除 macOS `/var` 符号链接差异）。
-pub(crate) fn normalize_path_best_effort(path: &Path) -> PathBuf {
-    if let Ok(canon) = winc_config::files::canonicalize(path) {
-        return canon;
-    }
-    let mut existing = path.to_path_buf();
-    let mut tail = Vec::new();
-    while !existing.exists() {
-        let Some(name) = existing.file_name() else {
-            return path.to_path_buf();
-        };
-        tail.push(name.to_os_string());
-        if !existing.pop() {
-            return path.to_path_buf();
-        }
-    }
-    let Ok(mut base) = winc_config::files::canonicalize(&existing) else {
-        return path.to_path_buf();
-    };
-    for part in tail.into_iter().rev() {
-        base.push(part);
-    }
-    base
-}
-
-/// 判断退役沙盒的 `dev-worktree` 是否被任意受保护路径（打开的标签页、工作区或终端）引用。
-fn is_dev_worktree_protected(dev_worktree: &Path, protected_paths: &[PathBuf]) -> bool {
-    let dev_key = comparable_path_key(dev_worktree);
-    if dev_key.is_empty() {
-        return false;
-    }
-    let dev_prefix = format!("{dev_key}/");
-    protected_paths.iter().any(|prot| {
-        let prot_key = comparable_path_key(prot);
-        prot_key == dev_key || prot_key.starts_with(&dev_prefix)
-    })
-}
-
-/// 生成跨平台统一分隔符的路径比较键（Windows 与 macOS 默认文件系统均不区分大小写）。
-fn comparable_path_key(path: &Path) -> String {
-    let s = path.to_string_lossy().replace('\\', "/");
-    let trimmed = s.trim_end_matches('/');
-    #[cfg(any(windows, target_os = "macos"))]
-    {
-        trimmed.to_ascii_lowercase()
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        trimmed.to_owned()
-    }
-}
-
 /// 生成唯一的沙盒会话标识符。
 fn next_session_id() -> String {
     let millis = SystemTime::now()
@@ -1241,23 +1188,8 @@ fn run_shell_command(
     #[cfg(unix)]
     let pgid = libc::pid_t::try_from(child.id()).ok();
 
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-
-    let stdout_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut r) = stdout_pipe {
-            let _ = r.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let stderr_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut r) = stderr_pipe {
-            let _ = r.read_to_end(&mut buf);
-        }
-        buf
-    });
+    let stdout_rx = spawn_pipe_reader(child.stdout.take());
+    let stderr_rx = spawn_pipe_reader(child.stderr.take());
 
     let start = Instant::now();
     let mut timed_out = false;
@@ -1267,6 +1199,7 @@ fn run_shell_command(
             Ok(None) => {
                 if start.elapsed() >= timeout {
                     timed_out = true;
+                    // 仅在子进程尚未回收前向独立进程组发送 `SIGKILL`，杜绝 PID 复用误杀。
                     #[cfg(unix)]
                     if let Some(group) = pgid {
                         kill_unix_process_group(group);
@@ -1285,11 +1218,14 @@ fn run_shell_command(
                 thread::sleep(Duration::from_millis(20));
             }
             Err(e) => {
+                let reaped = matches!(child.try_wait(), Ok(Some(_)));
                 #[cfg(unix)]
-                if let Some(group) = pgid {
+                if !reaped && let Some(group) = pgid {
                     kill_unix_process_group(group);
                 }
-                let _ = child.kill();
+                if !reaped {
+                    let _ = child.kill();
+                }
                 let _ = child.wait();
                 return Err(PairError::io(
                     format!("等待验证命令 `{command_str}` 结束失败"),
@@ -1299,18 +1235,19 @@ fn run_shell_command(
         }
     };
 
-    // 验证命令正常退出后，也清理可能遗留并占用管道写端的后台孙进程，防止读线程永久阻塞。
-    #[cfg(unix)]
-    if !timed_out
-        && let Some(group) = pgid
-        && may_signal_unix_group(group)
-    {
-        kill_unix_process_group(group);
-        wait_unix_process_group_empty(group, Instant::now() + Duration::from_millis(500));
-    }
-
-    let stdout = String::from_utf8_lossy(&stdout_handle.join().unwrap_or_default()).into_owned();
-    let stderr = String::from_utf8_lossy(&stderr_handle.join().unwrap_or_default()).into_owned();
+    let drain_timeout = if timed_out {
+        Duration::from_millis(500)
+    } else {
+        Duration::from_secs(2)
+    };
+    let stdout = stdout_rx
+        .and_then(|rx| rx.recv_timeout(drain_timeout).ok())
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
+    let stderr = stderr_rx
+        .and_then(|rx| rx.recv_timeout(drain_timeout).ok())
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
     let exit_code = status.and_then(|s| s.code());
     let passed = !timed_out && status.is_some_and(|s| s.success());
 
@@ -1324,52 +1261,16 @@ fn run_shell_command(
     })
 }
 
-/// 向 Unix 独立进程组 `-group` 发送 `SIGKILL`，终止验证壳及其派生的全部子进程。
-#[cfg(unix)]
-#[allow(
-    unsafe_code,
-    reason = "超时或结束时通过 Unix 进程组终止验证命令及其全部子进程"
-)]
-fn kill_unix_process_group(group: libc::pid_t) {
-    if group > 0 {
-        // SAFETY: 负 PID 指向独立进程组，`kill` 仅发送信号，不访问调用方内存。
-        unsafe { libc::kill(-group, libc::SIGKILL) };
-    }
-}
-
-/// 判断已回收组长的进程组是否可安全发信号（组长 PID 未被其他新进程复用）。
-#[cfg(unix)]
-#[allow(unsafe_code, reason = "查询已回收进程组组长 PID 是否已被复用")]
-fn may_signal_unix_group(group: libc::pid_t) -> bool {
-    if group <= 0 {
-        return false;
-    }
-    // SAFETY: `getpgid` 仅做只读查询，不访问调用方内存。
-    let pgid = unsafe { libc::getpgid(group) };
-    pgid == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-}
-
-/// 轮询 Unix 独立进程组 `-group` 直到 `kill(-group, 0)` 返回 `ESRCH` 或超过 `deadline`。
-#[cfg(unix)]
-#[allow(unsafe_code, reason = "轮询验证命令的独立进程组是否已全部退出")]
-fn wait_unix_process_group_empty(group: libc::pid_t, deadline: Instant) {
-    if group <= 0 {
-        return;
-    }
-    loop {
-        // SAFETY: 信号 0 仅探测进程组是否存在存活成员。
-        let rc = unsafe { libc::kill(-group, 0) };
-        if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
-            return;
-        }
-        if Instant::now() >= deadline {
-            return;
-        }
-        if rc == 0 {
-            kill_unix_process_group(group);
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
+/// 在后台线程中有界排空子进程管道，防止脱离父进程的后台子进程占用写端导致无限阻塞。
+fn spawn_pipe_reader<R: Read + Send + 'static>(pipe: Option<R>) -> Option<mpsc::Receiver<Vec<u8>>> {
+    let mut pipe = pipe?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    let _ = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = pipe.read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+    Some(rx)
 }
 
 /// 解析 `git diff --cached --name-status -z` 的 NUL 分隔输出。

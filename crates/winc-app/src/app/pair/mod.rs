@@ -20,7 +20,7 @@ pub(crate) mod sources;
 #[cfg(test)]
 mod tests;
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use cpui_render::Rect;
@@ -1896,7 +1896,7 @@ impl App {
         if doc.selection.is_empty() {
             return None;
         }
-        let rel = path.strip_prefix(&snap.dev_worktree).ok()?.to_path_buf();
+        let rel = rel_path_within_worktree(path, &snap.dev_worktree)?;
         let text = doc.text();
         let (from, to) = (doc.selection.from(), doc.selection.to());
         let start_line = text.line_of(from) + 1;
@@ -2007,31 +2007,13 @@ impl App {
     /// 判断是否仍有打开的标签或当前工作区指向 `dev_worktree` 内部：若为真，则交付或取消时必须保留
     /// `dev-worktree/` 并写入 `.winc-pair-retired` 墓碑，绝不破坏已打开的标签页。
     ///
-    /// 在 macOS 上会先按最深已存在祖先规范化符号链接（如 `/var` → `/private/var`），并在
-    /// Windows 与 macOS 上按默认大小写不敏感文件系统语义比较路径。
+    /// 同时接受词法包含、规范路径包含与祖先规范匹配：既能保护位于 `dev-worktree/` 内且指向外部的
+    /// 符号链接不被误删，也能兼容 macOS `/var` 与 `/private/var` 别名及默认大小写不敏感文件系统语义。
     #[must_use]
     pub(crate) fn pair_should_keep_dev_worktree(&self, dev_worktree: &Path) -> bool {
-        let norm = |p: &Path| {
-            let resolved = canonicalize_best_effort(p);
-            let s = resolved.to_string_lossy().replace('\\', "/");
-            let s = s.strip_prefix("//?/").unwrap_or(&s).trim_end_matches('/');
-            if cfg!(any(windows, target_os = "macos")) {
-                s.to_ascii_lowercase()
-            } else {
-                s.to_owned()
-            }
-        };
-        let dev_norm = norm(dev_worktree);
-        if dev_norm.is_empty() {
-            return false;
-        }
-        self.pair_protected_paths().into_iter().any(|p| {
-            let pn = norm(&p);
-            pn == dev_norm
-                || pn
-                    .strip_prefix(&dev_norm)
-                    .is_some_and(|rest| rest.starts_with('/'))
-        })
+        self.pair_protected_paths()
+            .into_iter()
+            .any(|p| path_is_within_worktree(&p, dev_worktree))
     }
 
     /// 当用户关闭位于 `.pair/` 内的编辑器标签时，触发后台异步清扫已退役且不再被引用的沙盒目录。
@@ -2190,7 +2172,7 @@ impl App {
         }
         let matching_task = self.pair.tabs.iter().find_map(|tab| {
             let snap = tab.snapshot.as_ref()?;
-            path.starts_with(&snap.dev_worktree).then_some(tab.id)
+            path_is_within_worktree(path, &snap.dev_worktree).then_some(tab.id)
         });
         if let Some(task_id) = matching_task
             && let Some(runtime) = &self.pair.runtime
@@ -3291,17 +3273,7 @@ impl App {
     pub(crate) fn pair_doc_rel_path(&self, index: usize) -> Option<PathBuf> {
         let snap = self.pair.active_snapshot()?;
         let path = self.editor.documents.get(index)?.path.as_deref()?;
-        path.strip_prefix(&snap.dev_worktree)
-            .ok()
-            .map(Path::to_path_buf)
-            .or_else(|| {
-                let norm_path = canonicalize_best_effort(path);
-                let norm_dev = canonicalize_best_effort(&snap.dev_worktree);
-                norm_path
-                    .strip_prefix(&norm_dev)
-                    .ok()
-                    .map(Path::to_path_buf)
-            })
+        rel_path_within_worktree(path, &snap.dev_worktree)
     }
 
     /// 返回当前活动任务两位伙伴的实时协同在场状态。
@@ -3326,6 +3298,116 @@ impl App {
             + 26.0)
             .ceil();
         w_a + crate::layout::pair::PAIR_PILL_GAP + w_b + crate::theme::TAB_GAP + 4.0
+    }
+}
+
+/// 判断 `path` 是否位于 `dev_worktree` 内（词法包含、规范路径包含或祖先规范匹配任一成立即视为包含）。
+fn path_is_within_worktree(path: &Path, dev_worktree: &Path) -> bool {
+    rel_path_within_worktree(path, dev_worktree).is_some()
+}
+
+/// 计算 `path` 相对于 `dev_worktree` 的路径（依次尝试词法包含、规范路径包含与祖先规范匹配）。
+fn rel_path_within_worktree(path: &Path, dev_worktree: &Path) -> Option<PathBuf> {
+    if let Some(rel) = strip_prefix_normalized(path, dev_worktree) {
+        return Some(rel);
+    }
+
+    let dev_canon = canonicalize_best_effort(dev_worktree);
+    let path_canon = canonicalize_best_effort(path);
+    if let Some(rel) = strip_prefix_normalized(&path_canon, &dev_canon) {
+        return Some(rel);
+    }
+
+    // 处理同时存在外层根目录别名（如 `/var` → `/private/var`）与工作树内部外指符号链接的场景。
+    let dev_canon_key = comparable_path_key(&dev_canon);
+    if !dev_canon_key.is_empty() {
+        let mut cur = normalize_lexical(path);
+        let mut tail = Vec::new();
+        while let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+            if !cur.pop() {
+                break;
+            }
+            if let Ok(anc_canon) = winc_config::files::canonicalize(&cur)
+                && comparable_path_key(&anc_canon) == dev_canon_key
+            {
+                let mut rel = PathBuf::new();
+                for part in tail.into_iter().rev() {
+                    rel.push(part);
+                }
+                return Some(rel);
+            }
+        }
+    }
+
+    None
+}
+
+/// 词法规约 `.` 与 `..` 组件（不解析符号链接，不触发磁盘访问）。
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                None | Some(Component::ParentDir | Component::CurDir) => out.push(comp.as_os_str()),
+            },
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
+/// 在不解析符号链接的前提下，按跨平台分隔符与默认大小写语义剥离 `root` 前缀。
+fn strip_prefix_normalized(path: &Path, root: &Path) -> Option<PathBuf> {
+    let path_lex = normalize_lexical(path);
+    let root_lex = normalize_lexical(root);
+    let raw_root = root_lex.to_string_lossy().replace('\\', "/");
+    let raw_root = raw_root
+        .strip_prefix("//?/")
+        .unwrap_or(&raw_root)
+        .trim_end_matches('/');
+    if raw_root.is_empty() {
+        return None;
+    }
+    if let Ok(rel) = path_lex.strip_prefix(&root_lex) {
+        return Some(rel.to_path_buf());
+    }
+    let raw_path = path_lex.to_string_lossy().replace('\\', "/");
+    let raw_path = raw_path
+        .strip_prefix("//?/")
+        .unwrap_or(&raw_path)
+        .trim_end_matches('/');
+    let path_key = comparable_str_key(raw_path);
+    let root_key = comparable_str_key(raw_root);
+    if path_key == root_key {
+        return Some(PathBuf::new());
+    }
+    if path_key.starts_with(&root_key) && raw_path.as_bytes().get(root_key.len()) == Some(&b'/') {
+        return Some(PathBuf::from(&raw_path[root_key.len() + 1..]));
+    }
+    None
+}
+
+/// 生成跨平台统一分隔符的路径比较键（Windows 与 macOS 默认文件系统均不区分大小写）。
+fn comparable_path_key(path: &Path) -> String {
+    let s = path.to_string_lossy().replace('\\', "/");
+    let trimmed = s.strip_prefix("//?/").unwrap_or(&s).trim_end_matches('/');
+    comparable_str_key(trimmed)
+}
+
+/// 按目标平台默认文件系统大小写语义归一化已清理的路径字符串。
+fn comparable_str_key(trimmed: &str) -> String {
+    if cfg!(any(windows, target_os = "macos")) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_owned()
     }
 }
 

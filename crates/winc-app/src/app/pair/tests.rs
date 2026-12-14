@@ -1158,6 +1158,69 @@ fn macos_open_file_protection_handles_symlinks_and_case_insensitivity() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+#[cfg(unix)]
+#[test]
+fn pair_open_file_protection_preserves_outgoing_symlink_inside_dev_worktree() {
+    let base = std::env::temp_dir().join(format!(
+        "winc-pair-outgoing-symlink-keep-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let real_dev = base.join("real-root/dev-worktree");
+    let link_root = base.join("link-root");
+    let outside_dir = base.join("outside-target");
+    std::fs::create_dir_all(&real_dev).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    std::fs::write(outside_dir.join("shared.rs"), "pub fn shared() {}\n").unwrap();
+    std::os::unix::fs::symlink(base.join("real-root"), &link_root).unwrap();
+
+    // 在 `dev-worktree/` 内部创建指向外部目录的符号链接。
+    let outgoing_link = real_dev.join("ext-link");
+    std::os::unix::fs::symlink(&outside_dir, &outgoing_link).unwrap();
+
+    let mut app = App::for_test(
+        winc_editor::Editor::default(),
+        winc_config::Config::default(),
+    );
+    let tab_id = app.pair_new_tab();
+    let mut snap = make_snapshot("feat/outgoing-symlink", PairSessionState::Active);
+    snap.dev_worktree = real_dev.clone();
+    app.pair_apply_ui_message(PairUiMessage::Started {
+        task_id: tab_id,
+        snapshot: Box::new(snap),
+    });
+
+    // 1. 直接打开 `dev-worktree/ext-link/shared.rs`：尽管规范路径指向外部，词法包含仍必须保护工作树。
+    let mut doc = winc_editor::Document::empty(winc_editor::DocumentId(88));
+    doc.path = Some(outgoing_link.join("shared.rs"));
+    app.editor.documents.push(doc);
+    assert!(app.pair_should_keep_dev_worktree(&real_dev));
+    assert!(app.pair_should_keep_dev_worktree(&link_root.join("dev-worktree")));
+    assert_eq!(
+        app.pair_doc_rel_path(0),
+        Some(PathBuf::from("ext-link/shared.rs"))
+    );
+
+    // 2. 经由外层符号链接根（模拟 `/var` -> `/private/var`）打开内部外指符号链接时同样必须保护。
+    app.editor.documents[0].path = Some(link_root.join("dev-worktree/ext-link/shared.rs"));
+    assert!(app.pair_should_keep_dev_worktree(&real_dev));
+    assert_eq!(
+        app.pair_doc_rel_path(0),
+        Some(PathBuf::from("ext-link/shared.rs"))
+    );
+
+    // 3. 直接打开外部真实文件或经 `..` 逃逸出 `dev-worktree/` 的路径不应误保护。
+    app.editor.documents[0].path = Some(outside_dir.join("shared.rs"));
+    assert!(!app.pair_should_keep_dev_worktree(&real_dev));
+    assert_eq!(app.pair_doc_rel_path(0), None);
+
+    app.editor.documents[0].path = Some(real_dev.join("../outside-target/shared.rs"));
+    assert!(!app.pair_should_keep_dev_worktree(&real_dev));
+    assert_eq!(app.pair_doc_rel_path(0), None);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 #[test]
 fn macos_pair_keymap_presets_bind_cmd_without_conflicts() {
     use crate::keymap::{Action, Mods, Os, Preset};

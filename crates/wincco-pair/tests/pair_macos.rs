@@ -287,6 +287,62 @@ fn sweep_retired_protects_symlinked_dev_worktree_paths() {
     assert!(!dev_dir.exists());
 }
 
+#[test]
+fn sweep_retired_protects_outgoing_symlink_inside_dev_worktree() {
+    let tmp = TempDirGuard::new("sweep-outgoing-symlink");
+    let repo = tmp.path().join("repo");
+    let real_storage = tmp.path().join("real-storage");
+    let link_storage = tmp.path().join("link-storage");
+    let outside_dir = tmp.path().join("outside-target");
+    fs::create_dir_all(&real_storage).unwrap();
+    fs::create_dir_all(&outside_dir).unwrap();
+    fs::write(outside_dir.join("shared.rs"), "pub fn shared() {}\n").unwrap();
+    symlink(&real_storage, &link_storage).unwrap();
+    init_temp_repo(&repo, &[("src/lib.rs", b"pub fn ok() {}\n")]);
+
+    let sandbox =
+        PairSandbox::create(&repo, None, "feature/sweep-outgoing", Some(&real_storage)).unwrap();
+    let session_name = sandbox.storage_dir().file_name().unwrap().to_os_string();
+    let dev_dir = sandbox.dev_worktree().to_path_buf();
+
+    // 在 `dev-worktree/` 内创建指向外部目录的符号链接。
+    let outgoing_link = dev_dir.join("ext-link");
+    symlink(&outside_dir, &outgoing_link).unwrap();
+
+    sandbox.retire_and_cleanup_best_effort(true);
+    assert!(dev_dir.is_dir());
+
+    // 1. 直接经由 `dev-worktree/ext-link/shared.rs` 打开时，词法包含必须阻止清扫删除 `dev-worktree/`。
+    let direct_via_outgoing = outgoing_link.join("shared.rs");
+    assert_eq!(
+        PairSandbox::sweep_retired_sandboxes(&repo, Some(&real_storage), &[direct_via_outgoing]),
+        0
+    );
+    assert!(outgoing_link.exists());
+
+    // 2. 同时叠加外层符号链接根（模拟 macOS `/var` -> `/private/var`）与内部外指符号链接时，也必须保留。
+    let aliased_via_outgoing = link_storage
+        .join(&session_name)
+        .join("dev-worktree/ext-link/shared.rs");
+    assert_eq!(
+        PairSandbox::sweep_retired_sandboxes(&repo, Some(&real_storage), &[aliased_via_outgoing]),
+        0
+    );
+    assert!(outgoing_link.exists());
+
+    // 3. 仅指向外部真实路径本身（未经过 `dev-worktree/`）不应误保护，退役沙盒应被正常清扫。
+    assert_eq!(
+        PairSandbox::sweep_retired_sandboxes(
+            &repo,
+            Some(&real_storage),
+            &[outside_dir.join("shared.rs")],
+        ),
+        1
+    );
+    assert!(!dev_dir.exists());
+    assert!(outside_dir.join("shared.rs").is_file());
+}
+
 #[allow(
     unsafe_code,
     reason = "测试中通过 kill(pid, 0) 验证超时后孙进程已彻底退出"
