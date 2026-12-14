@@ -1,0 +1,28 @@
+[package]
+name = "wincco-agent"
+description = "编程智能体会话驱动：通过统一接口驱动 Codex app-server 与 Agy ACP。"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+winc-config.workspace = true
+
+# Unix 上按进程组终止智能体及其派生子进程。
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+# Windows 上通过作业对象绑定进程树并隐藏后台控制台窗口。
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_JobObjects",
+  "Win32_System_Threading",
+] }
+
+[lints]
+workspace = true
