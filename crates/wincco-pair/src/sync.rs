@@ -16,11 +16,8 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
-use std::thread;
-use std::time::Duration;
 
 use ignore::WalkBuilder;
-use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use winc_core::hash::Fnv;
 
@@ -31,16 +28,13 @@ use crate::sandbox::{
 };
 use crate::sync_guard::{
     DirIgnoreState, IgnoreCache, ReplicaEntry, classify_replica_entry,
-    has_symlink_component_within, is_gitignore_path, is_walk_not_found, resolve_contained_dir,
+    has_symlink_component_within, is_gitignore_path, is_walk_not_found,
+    read_file_optional_with_retry, read_file_with_retry, remove_file_with_retry,
+    resolve_contained_dir, visible_ids_after_local_ops, write_file_with_retry,
 };
 
 /// 二进制文件嗅探时最多检查的前缀字节数（8 KiB）。
 const BINARY_PROBE_BYTES: usize = 8192;
-
-/// Windows 文件共享锁冲突错误码（`ERROR_SHARING_VIOLATION`）。
-const WIN_ERROR_SHARING_VIOLATION: i32 = 32;
-/// Windows 文件区域锁冲突错误码（`ERROR_LOCK_VIOLATION`）。
-const WIN_ERROR_LOCK_VIOLATION: i32 = 33;
 
 /// 跟踪文件的磁盘换行风格。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,6 +134,8 @@ struct SiteBaseline {
 struct TrackedFile {
     doc: CrdtDoc,
     line_ending: FileLineEnding,
+    /// 当前 `doc` 按 `line_ending` 编码后的字节哈希，用于判定是否仍有未写回全部副本的合并结果。
+    doc_hash: u64,
     sites: [SiteBaseline; 3],
 }
 
@@ -165,6 +161,7 @@ impl TrackedFile {
         Some(Self {
             doc,
             line_ending,
+            doc_hash: raw_hash,
             sites: [baseline.clone(), baseline.clone(), baseline],
         })
     }
@@ -210,11 +207,12 @@ struct LiveWatcher {
 /// 三向无回声 CRDT 文件同步引擎。
 pub struct SyncEngine {
     roots: [PathBuf; 3],
-    gitignore: Option<Gitignore>,
     ignore_cache: IgnoreCache,
     /// 当基线仓库本身未包含根目录 `CO-SOUL.md` 时，将该文件视为按员工注入的隔离设定文件并排除同步。
     ignore_root_co_soul: bool,
     files: BTreeMap<PathBuf, TrackedFile>,
+    /// 因 `.gitignore` 变更暂时退出活跃同步的已跟踪文件基线，重新纳入同步时复用以避免重复合并原文。
+    suspended_files: BTreeMap<PathBuf, TrackedFile>,
     expected_deletions: HashMap<(ReplicaSite, PathBuf), bool>,
     metrics: SyncMetrics,
     watcher: Option<LiveWatcher>,
@@ -232,15 +230,14 @@ impl SyncEngine {
             normalize_path_best_effort(sandbox.agent_a_dir()),
             normalize_path_best_effort(sandbox.agent_b_dir()),
         ];
-        let gitignore = build_gitignore(&roots[0]);
         let ignore_root_co_soul = !roots[0].join("CO-SOUL.md").exists();
 
         let mut engine = Self {
             roots,
-            gitignore,
             ignore_cache: IgnoreCache::default(),
             ignore_root_co_soul,
             files: BTreeMap::new(),
+            suspended_files: BTreeMap::new(),
             expected_deletions: HashMap::new(),
             metrics: SyncMetrics::default(),
             watcher: None,
@@ -529,8 +526,9 @@ impl SyncEngine {
     ) -> Result<SyncOutcome, PairError> {
         let rel = normalize_rel_path(rel_path)?;
         if self.is_ignored_rel_path_on_site(trigger_site, &rel) {
-            // 若原本受跟踪的文件因 `.gitignore` 变更而转为忽略，从跟踪集合中退场，避免阻塞最终一致性校验。
-            self.retire_tracked_file(&rel);
+            // 若原本受跟踪的文件因 `.gitignore` 变更而转为忽略，暂停活跃跟踪但保留共享基线，
+            // 既不阻塞最终一致性校验，又可在后续取消忽略时无缝恢复增量同步。
+            self.suspend_tracked_file(&rel);
             return Ok(SyncOutcome::Skipped);
         }
 
@@ -553,6 +551,16 @@ impl SyncEngine {
             return Ok(SyncOutcome::EchoSuppressed);
         }
 
+        // 若文件曾因 `.gitignore` 暂停跟踪而现已重新纳入，恢复上次共享基线后再做增量合并。
+        if !self.files.contains_key(&rel)
+            && let Some(mut restored) = self.suspended_files.remove(&rel)
+        {
+            for site in ReplicaSite::all() {
+                restored.site_mut(site).expected_writeback_hash = None;
+            }
+            self.files.insert(rel.clone(), restored);
+        }
+
         // 尚未跟踪的新文件处理分支。
         if !self.files.contains_key(&rel) {
             return self.sync_new_file(trigger_site, &rel);
@@ -570,14 +578,16 @@ impl SyncEngine {
             return Ok(SyncOutcome::Skipped);
         }
 
-        let mut modified_sites: Vec<(ReplicaSite, String)> = Vec::new();
+        let mut modified_sites: Vec<(ReplicaSite, String, u64)> = Vec::new();
         let mut deleted_sites: Vec<ReplicaSite> = Vec::new();
         let mut trigger_was_echo = false;
+        let mut has_pending_writeback = false;
 
         {
             let Some(tracked) = self.files.get_mut(&rel) else {
                 return Ok(SyncOutcome::NoChange);
             };
+            let doc_hash = tracked.doc_hash;
 
             for site in ReplicaSite::all() {
                 let idx = site_index(site);
@@ -585,6 +595,9 @@ impl SyncEngine {
                 match &snapshots[idx] {
                     DiskSnapshot::Missing => {
                         deleted_sites.push(site);
+                        if base.raw_hash != doc_hash {
+                            has_pending_writeback = true;
+                        }
                     }
                     DiskSnapshot::Text {
                         raw_hash,
@@ -597,11 +610,16 @@ impl SyncEngine {
                             if site == trigger_site {
                                 trigger_was_echo = true;
                             }
+                            if *raw_hash != doc_hash {
+                                has_pending_writeback = true;
+                            }
                             continue;
                         }
                         if *raw_hash != base.raw_hash {
                             base.expected_writeback_hash = None;
-                            modified_sites.push((site, normalized.clone()));
+                            modified_sites.push((site, normalized.clone(), *raw_hash));
+                        } else if *raw_hash != doc_hash {
+                            has_pending_writeback = true;
                         }
                     }
                     DiskSnapshot::Binary => {}
@@ -609,7 +627,7 @@ impl SyncEngine {
             }
         }
 
-        if modified_sites.is_empty() && deleted_sites.is_empty() {
+        if modified_sites.is_empty() && deleted_sites.is_empty() && !has_pending_writeback {
             if trigger_was_echo {
                 self.metrics.echo_suppressed_count += 1;
                 return Ok(SyncOutcome::EchoSuppressed);
@@ -617,84 +635,97 @@ impl SyncEngine {
             return Ok(SyncOutcome::NoChange);
         }
 
-        // 仅当无人并发修改时传播删除；若有人并发修改而另一方删除，遵循 Modify-Wins 语义
-        // 自动合并修改并重新物化被删副本，全程零冲突。
-        if !deleted_sites.is_empty() && modified_sites.is_empty() {
+        // 仅当无人并发修改且不存在尚未落盘的合并结果时传播删除；否则遵循 Modify-Wins 语义
+        // 自动合并并重新物化全部副本，全程零冲突。
+        if !deleted_sites.is_empty() && modified_sites.is_empty() && !has_pending_writeback {
             return self.propagate_deletion(&rel, &deleted_sites);
         }
 
-        // 将所有发生改动的站点相对各自基线生成的 CRDT 操作合入同一份 `CrdtDoc`，
-        // 并在合并完成后于最终 `dev-worktree` 文本坐标系中计算各站点的精确编辑行范围与光标位置。
-        // 若多个改动站点写出了完全相同的文本，则只需应用其中一份操作避免重复插入字符。
-        let all_identical =
-            modified_sites.len() > 1 && modified_sites.windows(2).all(|w| w[0].1 == w[1].1);
-
+        // 将所有发生改动的站点相对各自基线生成的 CRDT 操作合入同一份 `CrdtDoc`，并立即推进
+        // 已吸收改动的站点基线，确保后续写回失败重试时直接复用 `tracked.doc` 而不重复应用编辑。
         let (converged_text, converged_ids, encoded_bytes, raw_hash, edit_spans) = {
             let Some(tracked) = self.files.get_mut(&rel) else {
                 return Ok(SyncOutcome::NoChange);
             };
-            let base_clock = tracked.doc.clock();
-            let mut per_site_ops = Vec::with_capacity(modified_sites.len());
+            let mut spans = Vec::with_capacity(modified_sites.len());
 
-            if all_identical {
-                let (first_site, ref agreed_text) = modified_sites[0];
-                let mut site_clock = base_clock;
-                let base = tracked.site(first_site);
-                let ops = diff_to_ops(
-                    &base.text,
-                    &base.visible_ids,
-                    agreed_text,
-                    first_site,
-                    &mut site_clock,
-                );
-                tracked.doc.apply_batch(ops.iter().copied());
-                per_site_ops.push((first_site, ops));
-            } else {
-                for (site, new_text) in &modified_sites {
+            if !modified_sites.is_empty() {
+                let all_identical = modified_sites.len() > 1
+                    && modified_sites.windows(2).all(|w| {
+                        w[0].1 == w[1].1
+                            && tracked.site(w[0].0).raw_hash == tracked.site(w[1].0).raw_hash
+                    });
+                let base_clock = tracked.doc.clock();
+
+                if all_identical {
+                    let (first_site, ref agreed_text, _) = modified_sites[0];
                     let mut site_clock = base_clock;
-                    let base = tracked.site(*site);
+                    let base = tracked.site(first_site);
                     let ops = diff_to_ops(
                         &base.text,
                         &base.visible_ids,
-                        new_text,
-                        *site,
+                        agreed_text,
+                        first_site,
                         &mut site_clock,
                     );
-                    per_site_ops.push((*site, ops));
-                }
-                for (_, ops) in &per_site_ops {
+                    let post_ids = visible_ids_after_local_ops(&base.visible_ids, &ops);
                     tracked.doc.apply_batch(ops.iter().copied());
+                    for (site, text, disk_hash) in &modified_sites {
+                        let site_base = tracked.site_mut(*site);
+                        site_base.text = text.clone();
+                        site_base.visible_ids = post_ids.clone();
+                        site_base.raw_hash = *disk_hash;
+                        site_base.expected_writeback_hash = None;
+                    }
+                    if let Some((caret, active_lines)) = tracked.doc.merged_span_for_ops(&ops) {
+                        for (site, _, _) in &modified_sites {
+                            spans.push(SiteEditSpan {
+                                site: *site,
+                                caret,
+                                active_lines,
+                            });
+                        }
+                    }
+                } else {
+                    let mut per_site_ops = Vec::with_capacity(modified_sites.len());
+                    for (site, new_text, disk_hash) in &modified_sites {
+                        let mut site_clock = base_clock;
+                        let base = tracked.site(*site);
+                        let ops = diff_to_ops(
+                            &base.text,
+                            &base.visible_ids,
+                            new_text,
+                            *site,
+                            &mut site_clock,
+                        );
+                        let post_ids = visible_ids_after_local_ops(&base.visible_ids, &ops);
+                        per_site_ops.push((*site, ops, new_text.clone(), post_ids, *disk_hash));
+                    }
+                    for (_, ops, _, _, _) in &per_site_ops {
+                        tracked.doc.apply_batch(ops.iter().copied());
+                    }
+                    for (site, ops, text, post_ids, disk_hash) in &per_site_ops {
+                        let site_base = tracked.site_mut(*site);
+                        site_base.text = text.clone();
+                        site_base.visible_ids = post_ids.clone();
+                        site_base.raw_hash = *disk_hash;
+                        site_base.expected_writeback_hash = None;
+                        if let Some((caret, active_lines)) = tracked.doc.merged_span_for_ops(ops) {
+                            spans.push(SiteEditSpan {
+                                site: *site,
+                                caret,
+                                active_lines,
+                            });
+                        }
+                    }
                 }
             }
 
-            let mut spans = Vec::with_capacity(modified_sites.len());
-            if all_identical {
-                if let Some((_, ops)) = per_site_ops.first()
-                    && let Some((caret, active_lines)) = tracked.doc.merged_span_for_ops(ops)
-                {
-                    for (site, _) in &modified_sites {
-                        spans.push(SiteEditSpan {
-                            site: *site,
-                            caret,
-                            active_lines,
-                        });
-                    }
-                }
-            } else {
-                for (site, ops) in &per_site_ops {
-                    if let Some((caret, active_lines)) = tracked.doc.merged_span_for_ops(ops) {
-                        spans.push(SiteEditSpan {
-                            site: *site,
-                            caret,
-                            active_lines,
-                        });
-                    }
-                }
-            }
             let merged_text = tracked.doc.to_text();
             let merged_ids = tracked.doc.visible_ids();
             let encoded = tracked.line_ending.encode(&merged_text);
             let hash = hash_bytes(&encoded);
+            tracked.doc_hash = hash;
             (merged_text, merged_ids, encoded, hash, spans)
         };
 
@@ -744,8 +775,19 @@ impl SyncEngine {
         }
         if gitignore_synced {
             self.refresh_ignore_rules();
+            for site in ReplicaSite::all() {
+                for rel in self.discover_replica_files(site)? {
+                    candidates.insert(rel);
+                }
+            }
         }
-        self.retire_ignored_tracked_files();
+        let suspended_keys: Vec<PathBuf> = self.suspended_files.keys().cloned().collect();
+        for rel in suspended_keys {
+            if !self.is_ignored_rel_path_on_site(ReplicaSite::Dev, &rel) {
+                candidates.insert(rel);
+            }
+        }
+        self.suspend_ignored_tracked_files();
 
         for rel in &candidates {
             if is_gitignore_path(rel) {
@@ -754,7 +796,7 @@ impl SyncEngine {
             let trigger = self.pick_dirty_site(rel).unwrap_or(ReplicaSite::Dev);
             let _ = self.sync_file_from(trigger, rel)?;
         }
-        self.retire_ignored_tracked_files();
+        self.suspend_ignored_tracked_files();
 
         // 严格校验所有非忽略文件在三目录中的类型一致性、存在性与字节哈希完全相等。
         let mut final_paths: BTreeSet<PathBuf> = self.files.keys().cloned().collect();
@@ -957,34 +999,34 @@ impl SyncEngine {
         })
     }
 
-    /// 刷新根 `.gitignore` 并清空分层 `.gitignore` 缓存。
+    /// 清空分层 `.gitignore` 规则缓存，使后续检查即时读取最新规则。
     fn refresh_ignore_rules(&mut self) {
-        self.gitignore = build_gitignore(&self.roots[0]);
         self.ignore_cache.clear();
     }
 
-    /// 将单条已转为忽略的路径从活跃跟踪与预期删除记录中移除。
-    fn retire_tracked_file(&mut self, rel: &Path) {
-        if self.files.remove(rel).is_some() {
+    /// 将单条已转为忽略的路径从活跃跟踪移入挂起基线表，保留共享基线以备取消忽略时恢复。
+    fn suspend_tracked_file(&mut self, rel: &Path) {
+        if let Some(tracked) = self.files.remove(rel) {
+            self.suspended_files.insert(rel.to_path_buf(), tracked);
             for site in ReplicaSite::all() {
                 self.expected_deletions.remove(&(site, rel.to_path_buf()));
             }
         }
     }
 
-    /// 清理所有因 `.gitignore` 变更而已转为忽略的已跟踪路径，保持活跃跟踪与最终校验一致。
-    fn retire_ignored_tracked_files(&mut self) {
+    /// 挂起所有因 `.gitignore` 变更而已转为忽略的已跟踪路径，保持活跃跟踪与最终校验一致。
+    fn suspend_ignored_tracked_files(&mut self) {
         let tracked: Vec<PathBuf> = self.files.keys().cloned().collect();
         for rel in tracked {
             if self.is_ignored_rel_path_on_site(ReplicaSite::Dev, &rel) {
-                self.retire_tracked_file(&rel);
+                self.suspend_tracked_file(&rel);
             }
         }
     }
 
-    /// 判断相对路径在指定站点上是否应排除、属于注入的 `CO-SOUL.md` 或命中缓存的祖先 `.gitignore` 规则。
+    /// 判断相对路径在指定站点上是否属于结构排除项或命中完整分层 `.gitignore` 规则链。
     fn is_ignored_rel_path_on_site(&mut self, site: ReplicaSite, rel: &Path) -> bool {
-        if self.is_ignored_rel_path(rel) {
+        if self.is_structurally_excluded_rel_path(rel) {
             return true;
         }
         let root = self.roots[site_index(site)].clone();
@@ -1001,9 +1043,12 @@ impl SyncEngine {
         resolve_contained_dir(&self.roots[site_index(site)], rel)
     }
 
-    /// 在三目录中挑出一个相对基线存在改动的站点（读取前严格校验为副本内真实普通文件，绝不打开符号链接或 FIFO）。
+    /// 在三目录中挑出一个相对基线或待写回文档存在差异的站点（读取前严格校验为副本内真实普通文件）。
     fn pick_dirty_site(&self, rel: &Path) -> Option<ReplicaSite> {
-        let tracked = self.files.get(rel);
+        let tracked = self
+            .files
+            .get(rel)
+            .or_else(|| self.suspended_files.get(rel));
         for site in ReplicaSite::all() {
             let root = &self.roots[site_index(site)];
             match classify_replica_entry(root, rel) {
@@ -1016,10 +1061,11 @@ impl SyncEngine {
                 ReplicaEntry::RegularFile => match tracked {
                     Some(t) => {
                         let abs = self.abs_path(site, rel);
-                        if let Ok(bytes) = read_file_with_retry(&abs)
-                            && hash_bytes(&bytes) != t.site(site).raw_hash
-                        {
-                            return Some(site);
+                        if let Ok(bytes) = read_file_with_retry(&abs) {
+                            let h = hash_bytes(&bytes);
+                            if h != t.site(site).raw_hash || h != t.doc_hash {
+                                return Some(site);
+                            }
                         }
                     }
                     None => return Some(site),
@@ -1065,14 +1111,18 @@ impl SyncEngine {
 
         let mut doc = CrdtDoc::from_text("", ReplicaSite::Dev);
         let mut edit_spans = Vec::with_capacity(present.len());
+        let mut ingested_sites: [Option<(String, Vec<OpId>, u64)>; 3] = [None, None, None];
 
         if all_identical {
             let (first_site, ref normalized, _, _) = present[0];
             let mut site_clock = 0u64;
             let ops = diff_to_ops("", &[], normalized, first_site, &mut site_clock);
+            let post_ids = visible_ids_after_local_ops(&[], &ops);
             doc.apply_batch(ops.iter().copied());
             let span_coords = doc.merged_span_for_ops(&ops);
-            for (site, _, _, _) in &present {
+            for (site, text, _, disk_hash) in &present {
+                ingested_sites[site_index(*site)] =
+                    Some((text.clone(), post_ids.clone(), *disk_hash));
                 if let Some((caret, active_lines)) = span_coords {
                     edit_spans.push(SiteEditSpan {
                         site: *site,
@@ -1085,9 +1135,11 @@ impl SyncEngine {
             }
         } else {
             let mut per_site_ops = Vec::with_capacity(present.len());
-            for (site, new_text, _, _) in &present {
+            for (site, new_text, _, disk_hash) in &present {
                 let mut site_clock = 0u64;
                 let ops = diff_to_ops("", &[], new_text, *site, &mut site_clock);
+                let post_ids = visible_ids_after_local_ops(&[], &ops);
+                ingested_sites[site_index(*site)] = Some((new_text.clone(), post_ids, *disk_hash));
                 per_site_ops.push((*site, ops));
             }
             for (_, ops) in &per_site_ops {
@@ -1108,55 +1160,45 @@ impl SyncEngine {
         let visible_ids = doc.visible_ids();
         let encoded = line_ending.encode(&converged_text);
         let raw_hash = hash_bytes(&encoded);
+        let missing_sentinel_hash = raw_hash.wrapping_add(1);
 
-        let mut written_sites = Vec::new();
-        let mut sites_arr = [
-            SiteBaseline {
-                text: converged_text.clone(),
-                visible_ids: visible_ids.clone(),
-                raw_hash,
+        let make_site_baseline = |slot: Option<(String, Vec<OpId>, u64)>| match slot {
+            Some((text, ids, disk_hash)) => SiteBaseline {
+                text,
+                visible_ids: ids,
+                raw_hash: disk_hash,
                 expected_writeback_hash: None,
             },
-            SiteBaseline {
-                text: converged_text.clone(),
-                visible_ids: visible_ids.clone(),
-                raw_hash,
+            None => SiteBaseline {
+                text: String::new(),
+                visible_ids: Vec::new(),
+                raw_hash: missing_sentinel_hash,
                 expected_writeback_hash: None,
             },
-            SiteBaseline {
-                text: converged_text,
-                visible_ids,
-                raw_hash,
-                expected_writeback_hash: None,
-            },
-        ];
-
-        for site in ReplicaSite::all() {
-            let idx = site_index(site);
-            let needs_write = match &snapshots[idx] {
-                DiskSnapshot::Text {
-                    raw_hash: cur_hash, ..
-                } => *cur_hash != raw_hash,
-                _ => true,
-            };
-            if needs_write {
-                let abs = self.abs_path(site, rel);
-                write_file_with_retry(&abs, &encoded)?;
-                self.metrics.writeback_count += 1;
-                self.expected_deletions.remove(&(site, rel.to_path_buf()));
-                sites_arr[idx].expected_writeback_hash = Some(raw_hash);
-                written_sites.push(site);
-            }
-        }
-
+        };
+        let [s0, s1, s2] = ingested_sites;
         self.files.insert(
             rel.to_path_buf(),
             TrackedFile {
                 doc,
                 line_ending,
-                sites: sites_arr,
+                doc_hash: raw_hash,
+                sites: [
+                    make_site_baseline(s0),
+                    make_site_baseline(s1),
+                    make_site_baseline(s2),
+                ],
             },
         );
+
+        let written_sites = self.write_converged_to_replicas(
+            rel,
+            &snapshots,
+            &converged_text,
+            &visible_ids,
+            &encoded,
+            raw_hash,
+        )?;
         if is_gitignore_path(rel) {
             self.refresh_ignore_rules();
         }
@@ -1186,6 +1228,7 @@ impl SyncEngine {
             }
         }
         self.files.remove(rel);
+        self.suspended_files.remove(rel);
         if is_gitignore_path(rel) {
             self.refresh_ignore_rules();
         }
@@ -1231,24 +1274,11 @@ impl SyncEngine {
         Ok(written_sites)
     }
 
-    /// 判断相对路径是否属于应排除组件、按员工注入的 `CO-SOUL.md` 或命中 `.gitignore` 规则。
-    fn is_ignored_rel_path(&self, rel: &Path) -> bool {
-        if rel.as_os_str().is_empty() || has_excluded_component(rel) {
-            return true;
-        }
-        if self.ignore_root_co_soul && is_root_co_soul(rel) {
-            return true;
-        }
-        if let Some(gi) = &self.gitignore {
-            let abs = self.roots[0].join(rel);
-            if gi
-                .matched_path_or_any_parents(&abs, abs.is_dir())
-                .is_ignore()
-            {
-                return true;
-            }
-        }
-        false
+    /// 判断相对路径是否属于结构排除组件或按员工注入的 `CO-SOUL.md`（不含 `.gitignore` 规则）。
+    fn is_structurally_excluded_rel_path(&self, rel: &Path) -> bool {
+        rel.as_os_str().is_empty()
+            || has_excluded_component(rel)
+            || (self.ignore_root_co_soul && is_root_co_soul(rel))
     }
 
     /// 拼接指定站点与相对路径的绝对磁盘路径。
@@ -1314,19 +1344,6 @@ pub(crate) fn normalize_rel_path(path: &Path) -> Result<PathBuf, PairError> {
     Ok(out)
 }
 
-/// 为 `dev-worktree/` 构建 `.gitignore` 匹配器。
-fn build_gitignore(dev_root: &Path) -> Option<Gitignore> {
-    let gi_file = dev_root.join(".gitignore");
-    if !fs::symlink_metadata(&gi_file)
-        .is_ok_and(|meta| meta.file_type().is_file() && !meta.file_type().is_symlink())
-    {
-        return None;
-    }
-    let mut builder = GitignoreBuilder::new(dev_root);
-    let _ = builder.add(gi_file);
-    builder.build().ok()
-}
-
 /// 计算字节切片的 64 位 FNV-1a 确定性哈希。
 fn hash_bytes(bytes: &[u8]) -> u64 {
     let mut hasher = Fnv::new();
@@ -1363,17 +1380,6 @@ fn is_binary_bytes(bytes: &[u8]) -> bool {
     std::str::from_utf8(bytes).is_err()
 }
 
-/// 判断 I/O 错误是否属于 Windows 文件共享锁导致的瞬时可重试错误。
-fn is_transient_lock_error(err: &io::Error) -> bool {
-    if err.kind() == io::ErrorKind::PermissionDenied {
-        return true;
-    }
-    matches!(
-        err.raw_os_error(),
-        Some(WIN_ERROR_SHARING_VIOLATION | WIN_ERROR_LOCK_VIOLATION)
-    )
-}
-
 /// 读取文件磁盘快照并分类（不存在 / 二进制 / UTF-8 文本）。
 fn read_disk_snapshot(path: &Path) -> Result<DiskSnapshot, PairError> {
     match read_file_optional_with_retry(path)? {
@@ -1395,106 +1401,4 @@ fn read_disk_snapshot(path: &Path) -> Result<DiskSnapshot, PairError> {
             })
         }
     }
-}
-
-/// 带 Windows 共享锁短暂重试的文件读取。
-fn read_file_with_retry(path: &Path) -> Result<Vec<u8>, PairError> {
-    let mut last_err = None;
-    for attempt in 0..6 {
-        match fs::read(path) {
-            Ok(bytes) => return Ok(bytes),
-            Err(e) if is_transient_lock_error(&e) && attempt < 5 => {
-                last_err = Some(e);
-                thread::sleep(Duration::from_millis(12 * (attempt + 1)));
-            }
-            Err(e) => {
-                return Err(PairError::io(
-                    format!("读取文件 `{}` 失败", path.display()),
-                    e,
-                ));
-            }
-        }
-    }
-    Err(PairError::io(
-        format!("读取文件 `{}` 失败", path.display()),
-        last_err.unwrap_or_else(|| io::Error::other("未知读取错误")),
-    ))
-}
-
-/// 读取可能不存在的文件，遇到 Windows 共享锁时短暂重试。
-fn read_file_optional_with_retry(path: &Path) -> Result<Option<Vec<u8>>, PairError> {
-    let mut last_err = None;
-    for attempt in 0..6 {
-        match fs::read(path) {
-            Ok(bytes) => return Ok(Some(bytes)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) if is_transient_lock_error(&e) && attempt < 5 => {
-                last_err = Some(e);
-                thread::sleep(Duration::from_millis(12 * (attempt + 1)));
-            }
-            Err(e) => {
-                return Err(PairError::io(
-                    format!("读取文件 `{}` 失败", path.display()),
-                    e,
-                ));
-            }
-        }
-    }
-    Err(PairError::io(
-        format!("读取文件 `{}` 失败", path.display()),
-        last_err.unwrap_or_else(|| io::Error::other("未知读取错误")),
-    ))
-}
-
-/// 带父目录自动创建与 Windows 共享锁短暂重试的文件写入。
-fn write_file_with_retry(path: &Path, bytes: &[u8]) -> Result<(), PairError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| PairError::io(format!("创建父目录 `{}` 失败", parent.display()), e))?;
-    }
-    let mut last_err = None;
-    for attempt in 0..6 {
-        match fs::write(path, bytes) {
-            Ok(()) => return Ok(()),
-            Err(e) if is_transient_lock_error(&e) && attempt < 5 => {
-                last_err = Some(e);
-                thread::sleep(Duration::from_millis(12 * (attempt + 1)));
-            }
-            Err(e) => {
-                return Err(PairError::io(
-                    format!("写回文件 `{}` 失败", path.display()),
-                    e,
-                ));
-            }
-        }
-    }
-    Err(PairError::io(
-        format!("写回文件 `{}` 失败", path.display()),
-        last_err.unwrap_or_else(|| io::Error::other("未知写入错误")),
-    ))
-}
-
-/// 带 Windows 共享锁短暂重试的文件删除。
-fn remove_file_with_retry(path: &Path) -> Result<(), PairError> {
-    let mut last_err = None;
-    for attempt in 0..6 {
-        match fs::remove_file(path) {
-            Ok(()) => return Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) if is_transient_lock_error(&e) && attempt < 5 => {
-                last_err = Some(e);
-                thread::sleep(Duration::from_millis(12 * (attempt + 1)));
-            }
-            Err(e) => {
-                return Err(PairError::io(
-                    format!("删除文件 `{}` 失败", path.display()),
-                    e,
-                ));
-            }
-        }
-    }
-    Err(PairError::io(
-        format!("删除文件 `{}` 失败", path.display()),
-        last_err.unwrap_or_else(|| io::Error::other("未知删除错误")),
-    ))
 }

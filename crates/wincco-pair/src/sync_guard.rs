@@ -12,10 +12,51 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
-use crate::crdt::ReplicaSite;
+use crate::crdt::{CrdtOp, OpId, ReplicaSite};
+use crate::error::PairError;
+
+/// Windows 文件共享锁冲突错误码（`ERROR_SHARING_VIOLATION`）。
+const WIN_ERROR_SHARING_VIOLATION: i32 = 32;
+/// Windows 文件区域锁冲突错误码（`ERROR_LOCK_VIOLATION`）。
+const WIN_ERROR_LOCK_VIOLATION: i32 = 33;
+
+/// 将单个副本相对其基线生成的本地 [`CrdtOp`] 列表映射为该副本落盘文本对应的最新 [`OpId`] 序列。
+///
+/// 在写回其余副本前先用此结果推进已吸收改动的站点基线，确保后续写回失败重试时不会对同一编辑
+/// 重复生成新的操作 ID。
+pub(crate) fn visible_ids_after_local_ops(base_ids: &[OpId], ops: &[CrdtOp]) -> Vec<OpId> {
+    let mut nodes: Vec<(OpId, bool)> = base_ids.iter().map(|&id| (id, false)).collect();
+    for &op in ops {
+        match op {
+            CrdtOp::Delete { target } => {
+                if let Some(node) = nodes.iter_mut().find(|(id, _)| *id == target) {
+                    node.1 = true;
+                }
+            }
+            CrdtOp::Insert {
+                id, origin_left, ..
+            } => {
+                let pos = match origin_left {
+                    None => 0,
+                    Some(left) => nodes
+                        .iter()
+                        .position(|(nid, _)| *nid == left)
+                        .map_or(nodes.len(), |idx| idx + 1),
+                };
+                nodes.insert(pos, (id, false));
+            }
+        }
+    }
+    nodes
+        .into_iter()
+        .filter_map(|(id, deleted)| (!deleted).then_some(id))
+        .collect()
+}
 
 /// 某相对路径在单个副本站点上的安全元数据分类（全程仅使用 `symlink_metadata`，不跟随符号链接）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,4 +276,117 @@ pub(crate) fn is_walk_not_found(err: &ignore::Error) -> bool {
 /// 判断相对路径的叶文件名是否为 `.gitignore`。
 pub(crate) fn is_gitignore_path(rel: &Path) -> bool {
     rel.file_name() == Some(std::ffi::OsStr::new(".gitignore"))
+}
+
+/// 判断 I/O 错误是否属于 Windows 文件共享锁导致的瞬时可重试错误。
+fn is_transient_lock_error(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    matches!(
+        err.raw_os_error(),
+        Some(WIN_ERROR_SHARING_VIOLATION | WIN_ERROR_LOCK_VIOLATION)
+    )
+}
+
+/// 带 Windows 共享锁短暂重试的文件读取。
+pub(crate) fn read_file_with_retry(path: &Path) -> Result<Vec<u8>, PairError> {
+    let mut last_err = None;
+    for attempt in 0..6 {
+        match fs::read(path) {
+            Ok(bytes) => return Ok(bytes),
+            Err(e) if is_transient_lock_error(&e) && attempt < 5 => {
+                last_err = Some(e);
+                thread::sleep(Duration::from_millis(12 * (attempt + 1)));
+            }
+            Err(e) => {
+                return Err(PairError::io(
+                    format!("读取文件 `{}` 失败", path.display()),
+                    e,
+                ));
+            }
+        }
+    }
+    Err(PairError::io(
+        format!("读取文件 `{}` 失败", path.display()),
+        last_err.unwrap_or_else(|| io::Error::other("未知读取错误")),
+    ))
+}
+
+/// 读取可能不存在的文件，遇到 Windows 共享锁时短暂重试。
+pub(crate) fn read_file_optional_with_retry(path: &Path) -> Result<Option<Vec<u8>>, PairError> {
+    let mut last_err = None;
+    for attempt in 0..6 {
+        match fs::read(path) {
+            Ok(bytes) => return Ok(Some(bytes)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if is_transient_lock_error(&e) && attempt < 5 => {
+                last_err = Some(e);
+                thread::sleep(Duration::from_millis(12 * (attempt + 1)));
+            }
+            Err(e) => {
+                return Err(PairError::io(
+                    format!("读取文件 `{}` 失败", path.display()),
+                    e,
+                ));
+            }
+        }
+    }
+    Err(PairError::io(
+        format!("读取文件 `{}` 失败", path.display()),
+        last_err.unwrap_or_else(|| io::Error::other("未知读取错误")),
+    ))
+}
+
+/// 带父目录自动创建与 Windows 共享锁短暂重试的文件写入。
+pub(crate) fn write_file_with_retry(path: &Path, bytes: &[u8]) -> Result<(), PairError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| PairError::io(format!("创建父目录 `{}` 失败", parent.display()), e))?;
+    }
+    let mut last_err = None;
+    for attempt in 0..6 {
+        match fs::write(path, bytes) {
+            Ok(()) => return Ok(()),
+            Err(e) if is_transient_lock_error(&e) && attempt < 5 => {
+                last_err = Some(e);
+                thread::sleep(Duration::from_millis(12 * (attempt + 1)));
+            }
+            Err(e) => {
+                return Err(PairError::io(
+                    format!("写回文件 `{}` 失败", path.display()),
+                    e,
+                ));
+            }
+        }
+    }
+    Err(PairError::io(
+        format!("写回文件 `{}` 失败", path.display()),
+        last_err.unwrap_or_else(|| io::Error::other("未知写入错误")),
+    ))
+}
+
+/// 带 Windows 共享锁短暂重试的文件删除。
+pub(crate) fn remove_file_with_retry(path: &Path) -> Result<(), PairError> {
+    let mut last_err = None;
+    for attempt in 0..6 {
+        match fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if is_transient_lock_error(&e) && attempt < 5 => {
+                last_err = Some(e);
+                thread::sleep(Duration::from_millis(12 * (attempt + 1)));
+            }
+            Err(e) => {
+                return Err(PairError::io(
+                    format!("删除文件 `{}` 失败", path.display()),
+                    e,
+                ));
+            }
+        }
+    }
+    Err(PairError::io(
+        format!("删除文件 `{}` 失败", path.display()),
+        last_err.unwrap_or_else(|| io::Error::other("未知删除错误")),
+    ))
 }

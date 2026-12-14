@@ -516,6 +516,14 @@ fn inotify_poll_preserves_unrelated_files_and_retries_after_dir_scan_error() {
     fs::write(locked_sub.join("recovered.rs"), "pub fn recovered() {}\n").unwrap();
     fs::set_permissions(&locked_sub, fs::Permissions::from_mode(0o000)).unwrap();
 
+    // 以 root / CAP_DAC_OVERRIDE 运行的容器会绕过 chmod 000 权限位；确认当前进程确实无法读取后再断言扫描错误。
+    if fs::read_dir(&locked_sub).is_ok() {
+        fs::set_permissions(&locked_sub, fs::Permissions::from_mode(0o755)).unwrap();
+        engine.stop_watcher();
+        sandbox.cleanup().unwrap();
+        return;
+    }
+
     fs::rename(&staged, sandbox.agent_a_dir().join("locked_tree")).unwrap();
     fs::write(
         sandbox.agent_a_dir().join("src/lib.rs"),
@@ -764,6 +772,177 @@ fn watcher_registration_does_not_follow_cross_replica_directory_symlink() {
     assert!(
         synced,
         "禁用符号链接跟随后，跨副本目录符号链接不得劫持原目录的 inotify 监视事件"
+    );
+    sandbox.cleanup().unwrap();
+}
+
+#[test]
+fn writeback_retry_does_not_duplicate_edits_when_peer_is_temporarily_readonly() {
+    let tmp = TempDirGuard::new("writeback-retry-no-dup");
+    let repo = tmp.path().join("repo");
+    let storage = tmp.path().join("storage");
+    init_temp_repo(&repo, &[("src/lib.rs", b"pub fn base() {}\n")]);
+
+    let sandbox =
+        PairSandbox::create(&repo, None, "feature/writeback-retry", Some(&storage)).unwrap();
+    let mut engine = SyncEngine::new(&sandbox).unwrap();
+
+    let dev_file = sandbox.dev_worktree().join("src/lib.rs");
+    fs::set_permissions(&dev_file, fs::Permissions::from_mode(0o444)).unwrap();
+
+    // 兼容以 root / CAP_DAC_OVERRIDE 运行的容器：仅当只读权限位实际生效时继续验证写回重试。
+    if fs::OpenOptions::new().write(true).open(&dev_file).is_ok() {
+        fs::set_permissions(&dev_file, fs::Permissions::from_mode(0o644)).unwrap();
+        sandbox.cleanup().unwrap();
+        return;
+    }
+
+    // Agent A 插入一行，并在 Dev 只读期间重复触发多次同步重试；CRDT 文档不得重复应用同一编辑。
+    fs::write(
+        sandbox.agent_a_dir().join("src/lib.rs"),
+        "pub fn base() {}\npub fn inserted_once() {}\n",
+    )
+    .unwrap();
+    for _ in 0..3 {
+        assert!(
+            engine
+                .sync_file_from(ReplicaSite::AgentA, Path::new("src/lib.rs"))
+                .is_err(),
+            "Dev 副本只读时写回必须返回错误"
+        );
+    }
+
+    // 在 Dev 依然只读期间 Agent A 继续追加第二行并再次失败重试，应只增量吸收第二行。
+    fs::write(
+        sandbox.agent_a_dir().join("src/lib.rs"),
+        "pub fn base() {}\npub fn inserted_once() {}\npub fn inserted_second() {}\n",
+    )
+    .unwrap();
+    assert!(
+        engine
+            .sync_file_from(ReplicaSite::AgentA, Path::new("src/lib.rs"))
+            .is_err()
+    );
+
+    // 恢复 Dev 可写权限后重试同步，三份副本必须精确收敛且每行仅出现一次。
+    fs::set_permissions(&dev_file, fs::Permissions::from_mode(0o644)).unwrap();
+    let _ = engine
+        .sync_file_from(ReplicaSite::AgentA, Path::new("src/lib.rs"))
+        .unwrap();
+    assert!(engine.flush_and_check_converged().unwrap());
+
+    let expected = "pub fn base() {}\npub fn inserted_once() {}\npub fn inserted_second() {}\n";
+    assert_eq!(fs::read_to_string(&dev_file).unwrap(), expected);
+    assert_eq!(
+        fs::read_to_string(sandbox.agent_a_dir().join("src/lib.rs")).unwrap(),
+        expected
+    );
+    assert_eq!(
+        fs::read_to_string(sandbox.agent_b_dir().join("src/lib.rs")).unwrap(),
+        expected
+    );
+    sandbox.cleanup().unwrap();
+}
+
+#[test]
+fn temporary_gitignore_preserves_baseline_and_nested_exception_overrides_root_pattern() {
+    let tmp = TempDirGuard::new("gitignore-resume-and-override");
+    let repo = tmp.path().join("repo");
+    let storage = tmp.path().join("storage");
+    init_temp_repo(
+        &repo,
+        &[
+            ("packages/.gitignore", b""),
+            ("packages/generated.txt", b"header\nshared-body\n"),
+            ("fixtures/.gitignore", b"!sample.json\n"),
+            ("fixtures/sample.json", b"{\"v\": 1}\n"),
+        ],
+    );
+
+    let sandbox =
+        PairSandbox::create(&repo, None, "feature/gitignore-resume", Some(&storage)).unwrap();
+    let mut engine = SyncEngine::new(&sandbox).unwrap();
+
+    // 1. 临时将已跟踪文件加入 `packages/.gitignore`，在 A 上修改后取消忽略；应复用原共享基线而不重复原文。
+    fs::write(
+        sandbox.dev_worktree().join("packages/.gitignore"),
+        "generated.txt\n",
+    )
+    .unwrap();
+    let _ = engine
+        .sync_file_from(ReplicaSite::Dev, Path::new("packages/.gitignore"))
+        .unwrap();
+
+    fs::write(
+        sandbox.agent_a_dir().join("packages/generated.txt"),
+        "header\nshared-body\nfrom-a\n",
+    )
+    .unwrap();
+    assert!(
+        engine.flush_and_check_converged().unwrap(),
+        "忽略期间仅修改 Agent A 的副本不得阻塞收敛校验"
+    );
+
+    // 取消忽略后重新同步，Dev 与 Agent B 应精确合并 `from-a` 且共享原文仅出现一次。
+    fs::write(sandbox.dev_worktree().join("packages/.gitignore"), "").unwrap();
+    assert!(engine.flush_and_check_converged().unwrap());
+    let expected_gen = "header\nshared-body\nfrom-a\n";
+    assert_eq!(
+        fs::read_to_string(sandbox.dev_worktree().join("packages/generated.txt")).unwrap(),
+        expected_gen
+    );
+    assert_eq!(
+        fs::read_to_string(sandbox.agent_a_dir().join("packages/generated.txt")).unwrap(),
+        expected_gen
+    );
+    assert_eq!(
+        fs::read_to_string(sandbox.agent_b_dir().join("packages/generated.txt")).unwrap(),
+        expected_gen
+    );
+
+    // 2. 根 `.gitignore` 新增 `*.json` 时，未被排除的 `fixtures/` 下 `!sample.json` 白名单仍须生效。
+    fs::write(sandbox.dev_worktree().join(".gitignore"), "*.json\n").unwrap();
+    let _ = engine
+        .sync_file_from(ReplicaSite::Dev, Path::new(".gitignore"))
+        .unwrap();
+
+    fs::write(
+        sandbox.agent_a_dir().join("fixtures/sample.json"),
+        "{\"v\": 2}\n",
+    )
+    .unwrap();
+    fs::write(
+        sandbox.agent_a_dir().join("fixtures/ignored.json"),
+        "{\"ignored\": true}\n",
+    )
+    .unwrap();
+    let _ = engine
+        .sync_file_from(ReplicaSite::AgentA, Path::new("fixtures/sample.json"))
+        .unwrap();
+    let ignored_outcome = engine
+        .sync_file_from(ReplicaSite::AgentA, Path::new("fixtures/ignored.json"))
+        .unwrap();
+    assert_eq!(ignored_outcome, SyncOutcome::Skipped);
+    assert!(engine.flush_and_check_converged().unwrap());
+
+    assert_eq!(
+        fs::read_to_string(sandbox.dev_worktree().join("fixtures/sample.json")).unwrap(),
+        "{\"v\": 2}\n"
+    );
+    assert_eq!(
+        fs::read_to_string(sandbox.agent_b_dir().join("fixtures/sample.json")).unwrap(),
+        "{\"v\": 2}\n"
+    );
+    assert!(
+        !sandbox
+            .dev_worktree()
+            .join("fixtures/ignored.json")
+            .exists(),
+        "未命中白名单的 fixtures/ignored.json 必须继续保持忽略"
+    );
+    assert!(
+        !sandbox.agent_b_dir().join("fixtures/ignored.json").exists(),
+        "未命中白名单的 fixtures/ignored.json 不得同步到 Agent B"
     );
     sandbox.cleanup().unwrap();
 }
