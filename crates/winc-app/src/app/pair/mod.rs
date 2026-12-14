@@ -13,6 +13,8 @@
 pub(crate) mod adapter;
 pub(crate) mod branches;
 pub(crate) mod follow;
+#[cfg(test)]
+mod layout_tests;
 pub(crate) mod multiline;
 pub(crate) mod panel;
 pub(crate) mod roster;
@@ -2419,6 +2421,9 @@ impl App {
                 if is_active_tab && !self.settings.open {
                     self.pair.active_field = PairFieldId::Composer;
                 }
+                if is_active_tab {
+                    self.relayout();
+                }
             }
             PairUiMessage::Updated {
                 task_id,
@@ -2455,6 +2460,9 @@ impl App {
                     tab.snapshot = Some(snap);
                 }
                 // 严格遵循规范：后台验证结束不得切走前台编辑器文档，也不得抢走设置焦点。
+                if self.pair.active_tab_id == task_id {
+                    self.relayout();
+                }
             }
             PairUiMessage::Resumed { task_id, snapshot } => {
                 if let Some(tab) = self.pair.tab_by_id_mut(task_id) {
@@ -2462,6 +2470,9 @@ impl App {
                     tab.delivery_error = None;
                     tab.note_timeline_entries(&snapshot.timeline);
                     tab.snapshot = Some(*snapshot);
+                }
+                if self.pair.active_tab_id == task_id {
+                    self.relayout();
                 }
             }
             PairUiMessage::Delivered { task_id, delivered } => {
@@ -2479,6 +2490,7 @@ impl App {
                 }
                 if self.pair.active_tab_id == task_id {
                     self.pair.follow.reset();
+                    self.relayout();
                 }
                 // 严禁调用 `switch_folder`（会关闭用户已打开的标签与终端）：原位刷新 Git 状态与分支列表即可。
                 self.git_refresh();
@@ -2499,6 +2511,7 @@ impl App {
                 }
                 if self.pair.active_tab_id == task_id {
                     self.pair.follow.reset();
+                    self.relayout();
                 }
                 self.notify(NoticeKind::Info, t!("pair-notice-aborted"));
             }
@@ -3513,22 +3526,20 @@ impl App {
         self.pair.active_snapshot().map(|s| &s.presences)
     }
 
-    /// 计算顶栏伙伴胶囊在当前字体下所需的总宽度（含间距与右侧标签间隔），供顶栏布局预留空间。
+    /// 计算单个顶栏伙伴胶囊在当前 UI 小号字体下的宽度（逻辑像素）。
+    ///
+    /// 直接复用真实字体系统（有渲染器时取渲染器的 `font_system()`，否则取 `self.frame.fonts`）
+    /// 测量标签字形宽度，彻底消除字符数估算偏差。
     #[must_use]
-    pub(in crate::app) fn pair_top_bar_pills_reserved_width(&self) -> f32 {
-        if !self.pair_active() {
-            return 0.0;
-        }
-        let approx_char = self.fonts.ui_small * 0.62;
-        let w_a = (self.pair.peer_pill_label(PairPeer::AgentA).chars().count() as f32
-            * approx_char
-            + 26.0)
-            .ceil();
-        let w_b = (self.pair.peer_pill_label(PairPeer::AgentB).chars().count() as f32
-            * approx_char
-            + 26.0)
-            .ceil();
-        w_a + crate::layout::pair::PAIR_PILL_GAP + w_b + crate::theme::TAB_GAP + 4.0
+    pub(in crate::app) fn pair_pill_width(&self, label: &str) -> f32 {
+        let font = cpui_render::Font::ui(self.fonts.ui_small);
+        let text_w = self
+            .frame
+            .renderer
+            .as_ref()
+            .map(|r| r.font_system().measure(font, label))
+            .unwrap_or_else(|| self.frame.fonts.measure(font, label));
+        (text_w + crate::layout::pair::PAIR_PILL_EXTRA_W).ceil()
     }
 }
 

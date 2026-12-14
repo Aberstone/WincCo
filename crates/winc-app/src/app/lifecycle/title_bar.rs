@@ -148,12 +148,6 @@ impl App {
         {
             l.tabs.w = (end - l.tabs.x).max(0.0);
         }
-        // 结对会话活跃时，在顶栏右端为两位伙伴在场胶囊留出空间。
-        let pair_w = self.pair_top_bar_pills_reserved_width();
-        if pair_w > 0.0 {
-            let l = &mut self.layout;
-            l.tabs.w = (l.tabs.w - pair_w).max(0.0);
-        }
     }
 
     /// 顶栏左端一组窗口按钮的右端距窗口左边缘的距离（逻辑像素），与 `place_window_controls`

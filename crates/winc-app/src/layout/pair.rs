@@ -11,6 +11,8 @@ use crate::theme::{TAB_GAP, TOP_BAR};
 pub const PAIR_PILL_H: f32 = 22.0;
 /// 顶栏两个伙伴胶囊之间的横向间距（逻辑像素）。
 pub const PAIR_PILL_GAP: f32 = 6.0;
+/// 单个顶栏伙伴胶囊除标签文字外的横向附加宽度（左内边距 7 + 圆点 6 + 圆点间距 6 + 右内边距 5，逻辑像素）。
+pub const PAIR_PILL_EXTRA_W: f32 = 24.0;
 /// 右侧停靠 `PairPanel` 顶栏内容相对窗口级按钮的水平安全间距（逻辑像素）。
 pub const PAIR_HEADER_RIGHT_GAP: f32 = 8.0;
 

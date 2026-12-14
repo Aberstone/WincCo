@@ -498,6 +498,7 @@ impl App {
         self.place_preview_button();
         self.place_browser_button();
         self.place_run_button();
+        self.place_pair_pills();
         self.place_split();
         self.place_merge_panes();
         self.place_minimap();
@@ -562,6 +563,38 @@ impl App {
         let fx = &self.motion.module_fx;
         let share = fx.run_file.share(self.may_run_active_file());
         self.layout.run_file = self.take_tab_button(share);
+    }
+
+    /// 结对会话活跃且处于前台聚焦窗格时，在标签栏右端紧贴其余按钮左侧放置两位伙伴在场胶囊，
+    /// 并从 `layout.tabs.w` 中扣减实际宽度；空间不足时自动隐藏，不与标签、`+`、`⌄` 重叠。
+    pub(in crate::app) fn place_pair_pills(&mut self) {
+        self.layout.pair_pills = None;
+        let is_front_focused = self
+            .panes
+            .front
+            .is_none_or(|f| f == self.editor.panes.focused);
+        if !self.pair_active() || !is_front_focused || self.panes.drawing_background {
+            return;
+        }
+
+        let label_a = self.pair.peer_pill_label(wincco_pair::PairPeer::AgentA);
+        let label_b = self.pair.peer_pill_label(wincco_pair::PairPeer::AgentB);
+        let w_a = self.pair_pill_width(&label_a);
+        let w_b = self.pair_pill_width(&label_b);
+        let total_w = w_a + crate::layout::pair::PAIR_PILL_GAP + w_b;
+
+        let l = &mut self.layout;
+        // 至少为标签栏保留新建按钮 `+` 与一个间距，极窄窗格下优雅降级不重叠、不下溢。
+        let min_tabs_w = BUTTON + TAB_GAP;
+        if l.tabs.w < total_w + TAB_GAP + min_tabs_w {
+            return;
+        }
+
+        let right_edge = l.tabs.right();
+        l.pair_pills = Some(crate::layout::pair::layout_top_bar_peer_pills(
+            l.top_bar, right_edge, w_a, w_b,
+        ));
+        l.tabs.w = (l.tabs.w - total_w - TAB_GAP).max(0.0);
     }
 
     /// 在标签栏右端按出现的比例 `share`（0 到 1）留出一个按钮，标签栏让出该处，返回按钮的位置；

@@ -1700,10 +1700,15 @@ fn draw_live_steering_card(
         .active_tab()
         .map_or(TargetPeer::Both, |t| t.composer_target);
     let rec_lbl = recipient_display_label(app, target);
-    let rec_need =
-        (frame.measure(Font::ui(app.fonts.ui_small), &rec_lbl) + 28.0).clamp(56.0, 140.0);
-    let avail_rec = (send_rect.x - 10.0 - (action_bar.x + 8.0)).max(48.0);
-    let rec_w = rec_need.min(avail_rec);
+    let avail_rec = (send_rect.x - 10.0 - (action_bar.x + 8.0)).max(0.0);
+    let rec_pad = recipient_popup_padding();
+    let shown_rec = truncate_end(
+        frame,
+        &rec_lbl,
+        app.fonts.ui,
+        (avail_rec - rec_pad).max(0.0),
+    );
+    let rec_w = recipient_popup_width(frame.measure(Font::ui(app.fonts.ui), &shown_rec), avail_rec);
     let rec_x = if card.w >= 520.0 {
         (send_rect.x - 10.0 - rec_w).max(action_bar.x + 8.0)
     } else {
@@ -1715,7 +1720,7 @@ fn draw_live_steering_card(
         app,
         frame,
         rec_rect,
-        &rec_lbl,
+        &shown_rec,
         false,
         rec_rect.contains(mx, my),
         clip,
@@ -2446,4 +2451,17 @@ fn timeline_tag(
         }
         TimelineEventKind::Error => (t!("pair-tag-error"), p.selected_inactive, p.error),
     }
+}
+
+/// 返回实时结对接收人 `controls::popup_value` 的水平总内边距（左 10 + 箭头与间距 16 + 右侧 `SETTINGS_GLYPH_PAD`），
+/// 与 `view/workspace/start.rs::draw_dropdown` 完全对齐。
+#[must_use]
+pub(in crate::view) fn recipient_popup_padding() -> f32 {
+    10.0 + 16.0 + crate::theme::SETTINGS_GLYPH_PAD
+}
+
+/// 根据 `Font::ui(app.fonts.ui)` 测得的文本宽度与可用空间，计算接收人 `popup_value` 控件宽度。
+#[must_use]
+pub(in crate::view) fn recipient_popup_width(text_w: f32, avail_rec: f32) -> f32 {
+    (recipient_popup_padding() + text_w).ceil().min(avail_rec)
 }

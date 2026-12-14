@@ -169,6 +169,9 @@ impl App {
         if l.terminal_return.w > 0.0 {
             controls.push(l.terminal_return);
         }
+        if let Some(pills) = l.pair_pills {
+            controls.extend(pills.pills.iter().map(|pill| pill.rect));
+        }
         controls
     }
 
@@ -709,12 +712,16 @@ impl App {
         }
         if y < TOP_BAR_END {
             // 结对顶栏伙伴胶囊与结对面板顶栏标签/按钮归客户区控件，不得触发标题栏拖动。
-            if self.pair_active()
-                && self
-                    .pair
-                    .top_bar_pills
-                    .iter()
-                    .any(|(r, _)| r.contains(x, y))
+            if self
+                .layout
+                .pair_pills
+                .is_some_and(|pills| pills.pills.iter().any(|pill| pill.rect.contains(x, y)))
+                || (self.pair_active()
+                    && self
+                        .pair
+                        .top_bar_pills
+                        .iter()
+                        .any(|(r, _)| r.contains(x, y)))
             {
                 return Target::Blocked;
             }
