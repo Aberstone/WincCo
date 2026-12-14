@@ -4,7 +4,7 @@
 #![cfg(target_os = "linux")]
 
 use std::fs;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -494,6 +494,95 @@ fn inotify_applies_ancestor_gitignore_when_moving_populated_subtree() {
             .agent_b_dir()
             .join("packages/new_pkg/nested/deep.local")
             .exists()
+    );
+    sandbox.cleanup().unwrap();
+}
+
+#[test]
+fn inotify_poll_preserves_unrelated_files_and_retries_after_dir_scan_error() {
+    let tmp = TempDirGuard::new("inotify-scan-err-retry");
+    let repo = tmp.path().join("repo");
+    let storage = tmp.path().join("storage");
+    init_temp_repo(&repo, &[("src/lib.rs", b"pub fn ok() {}\n")]);
+
+    let sandbox = PairSandbox::create(&repo, None, "feature/scan-retry", Some(&storage)).unwrap();
+    let mut engine = SyncEngine::new(&sandbox).unwrap();
+    engine.start_watcher().unwrap();
+
+    // 在外部构造包含不可读子目录的目录树并整体移入 `agent-a/locked_tree`，同时修改无关文件 `src/lib.rs`。
+    let staged = tmp.path().join("staged-locked");
+    let locked_sub = staged.join("secret_sub");
+    fs::create_dir_all(&locked_sub).unwrap();
+    fs::write(locked_sub.join("recovered.rs"), "pub fn recovered() {}\n").unwrap();
+    fs::set_permissions(&locked_sub, fs::Permissions::from_mode(0o000)).unwrap();
+
+    fs::rename(&staged, sandbox.agent_a_dir().join("locked_tree")).unwrap();
+    fs::write(
+        sandbox.agent_a_dir().join("src/lib.rs"),
+        "pub fn ok() { /* unrelated */ }\n",
+    )
+    .unwrap();
+
+    // 等待监视器同时捕获移入目录与无关文件；即使目录扫描返回权限错误，无关文件仍必须已同步到对端。
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut saw_scan_err = false;
+    let mut unrelated_synced = false;
+    while Instant::now() < deadline {
+        if engine.poll_watcher().is_err() {
+            saw_scan_err = true;
+        }
+        unrelated_synced = fs::read_to_string(sandbox.dev_worktree().join("src/lib.rs"))
+            .ok()
+            .as_deref()
+            == Some("pub fn ok() { /* unrelated */ }\n")
+            && fs::read_to_string(sandbox.agent_b_dir().join("src/lib.rs"))
+                .ok()
+                .as_deref()
+                == Some("pub fn ok() { /* unrelated */ }\n");
+        if saw_scan_err && unrelated_synced {
+            break;
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+
+    // 恢复目录读权限（确保无论断言成败都能正常清理临时目录）。
+    let locked_in_replica = sandbox.agent_a_dir().join("locked_tree/secret_sub");
+    fs::set_permissions(&locked_in_replica, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(unrelated_synced, "目录扫描出错时同批无关文件绝不可被丢弃");
+    assert!(
+        saw_scan_err,
+        "不可读子目录扫描应向上报告错误并将事件保留待重试"
+    );
+
+    // 恢复权限后不产生任何新的文件写入，仅再次调用 `poll_watcher()` 即应从重试队列补全同步。
+    let recovered = wait_until_synced(
+        &mut engine,
+        || {
+            fs::read_to_string(
+                sandbox
+                    .dev_worktree()
+                    .join("locked_tree/secret_sub/recovered.rs"),
+            )
+            .ok()
+            .as_deref()
+                == Some("pub fn recovered() {}\n")
+                && fs::read_to_string(
+                    sandbox
+                        .agent_b_dir()
+                        .join("locked_tree/secret_sub/recovered.rs"),
+                )
+                .ok()
+                .as_deref()
+                    == Some("pub fn recovered() {}\n")
+        },
+        Duration::from_secs(3),
+    );
+    engine.stop_watcher();
+
+    assert!(
+        recovered,
+        "保留的失败目录扫描信号应在后续 poll_watcher 中自动重试并同步"
     );
     sandbox.cleanup().unwrap();
 }

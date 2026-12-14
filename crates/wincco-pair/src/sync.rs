@@ -199,6 +199,8 @@ enum WatchSignal {
 struct LiveWatcher {
     watcher: RecommendedWatcher,
     rx: Receiver<WatchSignal>,
+    /// 上轮因扫描或同步错误未能处理的信号，留待下次 `poll_watcher` 重试，避免丢弃已排空的事件。
+    deferred: Vec<WatchSignal>,
 }
 
 /// 三向无回声 CRDT 文件同步引擎。
@@ -315,7 +317,11 @@ impl SyncEngine {
             })?;
         }
 
-        self.watcher = Some(LiveWatcher { watcher, rx });
+        self.watcher = Some(LiveWatcher {
+            watcher,
+            rx,
+            deferred: Vec::new(),
+        });
         Ok(())
     }
 
@@ -363,23 +369,43 @@ impl SyncEngine {
     pub fn poll_watcher(&mut self) -> Result<Vec<(PathBuf, SyncOutcome)>, PairError> {
         let mut rescan_all = false;
         let mut raw_paths = Vec::new();
-        if let Some(w) = &self.watcher {
+        if let Some(w) = self.watcher.as_mut() {
+            let mut enqueue = |signal: WatchSignal| match signal {
+                WatchSignal::Path { site, rel } => raw_paths.push((site, rel)),
+                WatchSignal::RescanAll => rescan_all = true,
+            };
+            for signal in std::mem::take(&mut w.deferred) {
+                enqueue(signal);
+            }
             while let Ok(signal) = w.rx.try_recv() {
-                match signal {
-                    WatchSignal::Path { site, rel } => raw_paths.push((site, rel)),
-                    WatchSignal::RescanAll => rescan_all = true,
-                }
+                enqueue(signal);
             }
         }
 
+        let mut retry_signals = Vec::new();
         let mut pending_events = Vec::new();
+        let mut first_scan_err: Option<PairError> = None;
+
         if rescan_all {
             // 先恢复三副本递归 watch，避免队列溢出窗口内新建的子目录在后续会话中持续失聪，再执行全量对账。
-            self.restore_recursive_watches()?;
+            if let Err(err) = self.restore_recursive_watches() {
+                retry_signals.push(WatchSignal::RescanAll);
+                retry_signals.extend(
+                    raw_paths
+                        .into_iter()
+                        .map(|(site, rel)| WatchSignal::Path { site, rel }),
+                );
+                self.stash_deferred_signals(retry_signals);
+                return Err(err);
+            }
             let mut candidates: BTreeSet<PathBuf> = self.files.keys().cloned().collect();
             for site in ReplicaSite::all() {
-                for rel in self.discover_replica_files(site)? {
-                    candidates.insert(rel);
+                match self.discover_replica_files(site) {
+                    Ok(paths) => candidates.extend(paths),
+                    Err(err) => {
+                        first_scan_err.get_or_insert(err);
+                        retry_signals.push(WatchSignal::RescanAll);
+                    }
                 }
             }
             for rel in candidates {
@@ -404,8 +430,17 @@ impl SyncEngine {
                     let Some(contained_dir) = self.resolve_contained_dir(site, &norm_rel) else {
                         continue;
                     };
-                    for child_rel in self.discover_files_in_dir(site, &contained_dir)? {
-                        pending_events.push((site, child_rel));
+                    match self.discover_files_in_dir(site, &contained_dir) {
+                        Ok(children) => {
+                            pending_events.extend(children.into_iter().map(|c| (site, c)));
+                        }
+                        Err(err) => {
+                            first_scan_err.get_or_insert(err);
+                            retry_signals.push(WatchSignal::Path {
+                                site,
+                                rel: norm_rel.clone(),
+                            });
+                        }
                     }
                     for child_rel in self.tracked_descendants(&norm_rel) {
                         if !self.has_symlink_component_within(site, &child_rel)
@@ -415,20 +450,14 @@ impl SyncEngine {
                         }
                     }
                 }
-                Ok(_) => {
-                    pending_events.push((site, norm_rel));
-                }
+                Ok(_) => pending_events.push((site, norm_rel)),
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
                     if self.files.contains_key(&norm_rel) {
-                        // 已知受跟踪普通文件的删除，直接入队，跳过目录后代前缀查询。
                         pending_events.push((site, norm_rel));
                     } else {
                         let removed_children = self.tracked_descendants(&norm_rel);
                         if !removed_children.is_empty() {
-                            // 目录被重命名或移除时只传播其受跟踪子文件，绝不把目录自身送入 `sync_file_from` 触发对端 `EISDIR`。
-                            for child_rel in removed_children {
-                                pending_events.push((site, child_rel));
-                            }
+                            pending_events.extend(removed_children.into_iter().map(|c| (site, c)));
                         } else if !self.is_dir_on_any_replica(&norm_rel) {
                             pending_events.push((site, norm_rel));
                         }
@@ -440,13 +469,33 @@ impl SyncEngine {
 
         let mut seen = BTreeSet::new();
         let mut outcomes = Vec::new();
-        for (site, rel) in pending_events {
+        let mut iter = pending_events.into_iter();
+        while let Some((site, rel)) = iter.next() {
             if seen.insert((site, rel.clone())) {
-                let outcome = self.sync_file_from(site, &rel)?;
-                outcomes.push((rel, outcome));
+                match self.sync_file_from(site, &rel) {
+                    Ok(outcome) => outcomes.push((rel, outcome)),
+                    Err(err) => {
+                        retry_signals.push(WatchSignal::Path { site, rel });
+                        retry_signals
+                            .extend(iter.map(|(s, r)| WatchSignal::Path { site: s, rel: r }));
+                        self.stash_deferred_signals(retry_signals);
+                        return Err(err);
+                    }
+                }
             }
         }
+        if let Some(err) = first_scan_err {
+            self.stash_deferred_signals(retry_signals);
+            return Err(err);
+        }
         Ok(outcomes)
+    }
+
+    /// 将尚未处理成功的监视器信号放回重试队列，待下次 `poll_watcher` 继续处理。
+    fn stash_deferred_signals(&mut self, signals: Vec<WatchSignal>) {
+        if let Some(w) = self.watcher.as_mut() {
+            w.deferred.extend(signals);
+        }
     }
 
     /// 将来自指定副本站点 `trigger_site` 的相对路径 `rel_path` 变动实时同步到其余两个副本。
@@ -792,8 +841,13 @@ impl SyncEngine {
 
         let mut out = Vec::new();
         for entry in walker {
-            let entry =
-                entry.map_err(|e| PairError::WatchError(format!("遍历副本目录失败：{e}")))?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(err) if is_walk_not_found(&err) => continue,
+                Err(err) => {
+                    return Err(PairError::WatchError(format!("遍历副本目录失败：{err}")));
+                }
+            };
             if entry.path() == root || entry.path_is_symlink() {
                 continue;
             }
@@ -1244,6 +1298,16 @@ fn build_ancestor_gitignores(root: &Path, rel_dir: &Path) -> Vec<Gitignore> {
         }
     }
     matchers
+}
+
+/// 判断 `ignore` 遍历器错误是否全部由遍历期间消失的条目（`NotFound`）引起。
+fn is_walk_not_found(err: &ignore::Error) -> bool {
+    match err {
+        ignore::Error::Partial(errs) => !errs.is_empty() && errs.iter().all(is_walk_not_found),
+        other => other
+            .io_error()
+            .is_some_and(|io_err| io_err.kind() == io::ErrorKind::NotFound),
+    }
 }
 
 /// 按由浅入深顺序评估 `.gitignore` 规则链，深层白名单可覆盖浅层忽略规则。
