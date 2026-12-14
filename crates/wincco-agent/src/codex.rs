@@ -377,7 +377,7 @@ pub(crate) fn start_codex_session(config: SessionConfig) -> Result<AgentSession,
     let mut args = vec!["app-server".to_owned(), "--stdio".to_owned()];
     args.extend(config.extra_args.iter().cloned());
 
-    let mut process = ManagedProcess::spawn(&binary, &args, &config.cwd, &config.env)?;
+    let mut process = ManagedProcess::spawn_agent(&binary, &args, &config.cwd, &config.env)?;
     let stdin = process
         .take_stdin()
         .ok_or_else(|| AgentError::Protocol("无法获取 codex app-server 标准输入管道".into()))?;

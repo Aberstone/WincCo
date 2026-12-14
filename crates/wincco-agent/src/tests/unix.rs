@@ -1185,7 +1185,7 @@ fn unix_xdg_pnpm_discovery_and_shim_path_augmentation_work_under_minimal_path() 
     let xdg_data = dir.path().join("xdg-data");
 
     // 1. Linux 默认 XDG 数据目录 `$HOME/.local/share/pnpm/bin/codex` 可被回退发现，且同目录辅助脚本
-    //    在初始 `PATH=/usr/bin:/bin` 时也能通过 `PATH` 尾部补全被解析执行。
+    //    在初始 `PATH` 仅指向空目录（隔离宿主机 `/usr/bin/codex`）时也能通过 `PATH` 尾部补全被解析执行。
     let home_pnpm_dir = home_dir.join(".local/share/pnpm/bin");
     let sibling_helper = home_pnpm_dir.join("codex-sibling-helper");
     write_executable_script(&sibling_helper, "#!/bin/sh\necho 'codex-cli 0.177.4'\n");
@@ -1196,7 +1196,10 @@ fn unix_xdg_pnpm_discovery_and_shim_path_augmentation_work_under_minimal_path() 
     );
 
     let env_home_xdg = vec![
-        ("PATH".into(), "/usr/bin:/bin".into()),
+        (
+            "PATH".into(),
+            minimal_path_dir.to_string_lossy().into_owned(),
+        ),
         ("HOME".into(), home_dir.to_string_lossy().into_owned()),
         ("XDG_DATA_HOME".into(), String::new()),
         ("PNPM_HOME".into(), String::new()),
@@ -1211,7 +1214,7 @@ fn unix_xdg_pnpm_discovery_and_shim_path_augmentation_work_under_minimal_path() 
     assert_eq!(resolved_home, home_pnpm_codex);
 
     let probe = AgentSession::probe_readiness(&AgentKind::Codex, None, &env_home_xdg)
-        .expect("probe fallback pnpm shim under minimal PATH=/usr/bin:/bin");
+        .expect("probe fallback pnpm shim under isolated minimal PATH");
     assert_eq!(probe.binary, home_pnpm_codex);
     assert_eq!(probe.version.as_deref(), Some("0.177.4"));
 
@@ -1262,6 +1265,7 @@ fn unix_xdg_pnpm_discovery_and_shim_path_augmentation_work_under_minimal_path() 
             "XDG_DATA_HOME".into(),
             xdg_data.to_string_lossy().into_owned(),
         ),
+        ("GEMINI_HOME".into(), String::new()),
     ];
     let target = resolve_agy_launch(None, &agy_env).expect("discover XDG agy binary");
     assert!(target.is_cli_server);

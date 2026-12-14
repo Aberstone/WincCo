@@ -9,6 +9,8 @@
 use std::collections::BTreeMap;
 #[cfg(windows)]
 use std::ffi::OsStr;
+#[cfg(not(windows))]
+use std::ffi::OsString;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -59,7 +61,7 @@ impl From<ExitStatus> for ProcessExit {
 }
 
 impl ManagedProcess {
-    /// 以无控制台窗口、独立进程组和管道化 `stdin`/`stdout`/`stderr` 启动命令。
+    /// 以无控制台窗口、独立进程组和管道化 `stdin`/`stdout`/`stderr` 启动普通子进程（原样保留调用方环境）。
     ///
     /// 支持 Windows 下的 `.exe`、`.cmd` 与 `.bat` 目标。
     ///
@@ -72,7 +74,26 @@ impl ManagedProcess {
         cwd: &Path,
         env_overrides: &[(String, String)],
     ) -> io::Result<Self> {
-        let mut command = build_command(program, args, Some(cwd), env_overrides);
+        let command = build_command(program, args, Some(cwd), env_overrides);
+        Self::spawn_configured(command)
+    }
+
+    /// 启动智能体 CLI / 包装脚本子进程（在 Unix 上按需向 `PATH` 尾部补全脚本所在目录与 `node` 目录）。
+    ///
+    /// # Errors
+    ///
+    /// 当进程无法创建或管道分配失败时返回底层 [`io::Error`]。
+    pub(crate) fn spawn_agent(
+        program: &Path,
+        args: &[String],
+        cwd: &Path,
+        env_overrides: &[(String, String)],
+    ) -> io::Result<Self> {
+        let command = build_agent_command(program, args, Some(cwd), env_overrides);
+        Self::spawn_configured(command)
+    }
+
+    fn spawn_configured(mut command: Command) -> io::Result<Self> {
         configure_background_process(&mut command);
 
         command
@@ -233,13 +254,10 @@ fn spawn_command_retry_busy(command: &mut Command) -> io::Result<Child> {
     command.spawn()
 }
 
-/// 构造待执行的 [`Command`]，并在保留宿主环境的前提下合并环境变量覆盖项。
+/// 构造待执行的 [`Command`]，并在保留宿主环境的前提下原样合并环境变量覆盖项（不修改 `PATH`）。
 ///
-/// - Windows 下对 `.cmd` / `.bat` 包装脚本使用 `Command::new(program)`，由 Rust 标准库按
-///   安全转义规则经由 `cmd.exe` 启动，同时保证 `stdin`/`stdout`/`stderr` 管道直连。
-/// - Unix 下若通过回退路径解析到不在当前 `PATH` 中的包装脚本（如 Linux 桌面启动器最小 `PATH` 下
-///   的 pnpm/npm `codex` 脚本），仅向 `PATH` 末尾追加脚本所在目录及可发现的 `node` 目录，绝不覆盖
-///   调用方显式靠前的 `PATH` 优先级。
+/// Windows 下对 `.cmd` / `.bat` 包装脚本使用 `Command::new(program)`，由 Rust 标准库按
+/// 安全转义规则经由 `cmd.exe` 启动，同时保证 `stdin`/`stdout`/`stderr` 管道直连。
 pub(crate) fn build_command(
     program: &Path,
     args: &[String],
@@ -256,6 +274,21 @@ pub(crate) fn build_command(
             cmd.env(key, value);
         }
     }
+    cmd
+}
+
+/// 构造用于智能体 CLI 启动与版本/登录探测的 [`Command`]。
+///
+/// Unix 下若通过回退路径解析到不在当前 `PATH` 中的包装脚本（如 Linux 桌面启动器最小 `PATH` 下
+/// 的 pnpm/npm `codex` 脚本），在完整保留原始 `PATH` 字节（含非 UTF-8 项与空当前目录项）的前提下，
+/// 仅向 `PATH` 末尾追加脚本所在目录及可发现的 `node` 目录。
+pub(crate) fn build_agent_command(
+    program: &Path,
+    args: &[String],
+    cwd: Option<&Path>,
+    env_overrides: &[(String, String)],
+) -> Command {
+    let mut cmd = build_command(program, args, cwd, env_overrides);
     #[cfg(not(windows))]
     if let Some(augmented_path) = augmented_unix_path(program, env_overrides) {
         cmd.env("PATH", augmented_path);
@@ -281,31 +314,51 @@ pub(crate) fn sorted_semver_subdirs(versions_dir: &Path, tail: &Path) -> Vec<Pat
     dirs.into_iter().map(|(_, _, path)| path).collect()
 }
 
-/// 为 Unix 包装脚本（如 pnpm/npm shim）按需补全 `PATH` 尾部目录。
-///
-/// 仅向有效 `PATH` 末尾追加尚未包含的 `program` 所在目录；若当前 `PATH` 中缺少可执行的 `node`，
-/// 再补充解析到的规范父目录或常见用户态/系统态 `node` 目录，避免 `.desktop` / AppImage 最小环境
-/// 下 `exec node` 失败。
+/// 读取合并后的原始操作系统环境变量值（覆盖列表优先于当前进程环境，保留非 UTF-8 字节）。
 #[cfg(not(windows))]
-fn augmented_unix_path(
+fn effective_env_os(env_overrides: &[(String, String)], key: &str) -> Option<OsString> {
+    for (k, v) in env_overrides.iter().rev() {
+        if k == key {
+            return Some(OsString::from(v));
+        }
+    }
+    std::env::var_os(key)
+}
+
+/// 为 Unix 智能体包装脚本（如 pnpm/npm shim）按需补全 `PATH` 尾部目录。
+///
+/// 以原始 [`OsString`] 读取并保留调用方 `PATH`（不丢弃非 UTF-8 目录或空当前目录项），仅向末尾追加
+/// 尚未包含的 `program` 所在目录；若当前 `PATH` 中缺少可执行的 `node`，再补充解析到的规范父目录或
+/// 常见用户态/系统态 `node` 目录，避免 `.desktop` / AppImage 最小环境下 `exec node` 失败。
+#[cfg(not(windows))]
+fn augmented_unix_path(program: &Path, env_overrides: &[(String, String)]) -> Option<OsString> {
+    let current_path = effective_env_os(env_overrides, "PATH");
+    augmented_unix_path_from(current_path.as_deref(), program, env_overrides)
+}
+
+/// 以显式传入的 `current_path`（[`OsStr`](std::ffi::OsStr)）计算尾部追加后的 Unix `PATH`，便于单元测试非 UTF-8 与空项保留。
+#[cfg(not(windows))]
+fn augmented_unix_path_from(
+    current_path: Option<&std::ffi::OsStr>,
     program: &Path,
     env_overrides: &[(String, String)],
-) -> Option<std::ffi::OsString> {
-    let current_path = effective_env(env_overrides, "PATH").unwrap_or_default();
-    let mut dirs: Vec<PathBuf> = std::env::split_paths(&current_path)
-        .filter(|d| !d.as_os_str().is_empty())
-        .collect();
-    let mut changed = false;
+) -> Option<OsString> {
+    let existing_dirs: Vec<PathBuf> = current_path
+        .map(|raw| std::env::split_paths(raw).collect())
+        .unwrap_or_default();
+    let mut extras: Vec<PathBuf> = Vec::new();
 
     if let Some(parent) = program.parent()
         && parent.is_absolute()
-        && !dirs.iter().any(|d| d == parent)
+        && !existing_dirs.iter().any(|d| d == parent)
     {
-        dirs.push(parent.to_path_buf());
-        changed = true;
+        extras.push(parent.to_path_buf());
     }
 
-    let has_node = dirs.iter().any(|d| is_executable_file(&d.join("node")));
+    let has_node = existing_dirs
+        .iter()
+        .chain(&extras)
+        .any(|d| !d.as_os_str().is_empty() && is_executable_file(&d.join("node")));
     if !has_node {
         let canon_parent = winc_config::files::canonicalize(program)
             .ok()
@@ -313,17 +366,28 @@ fn augmented_unix_path(
             .filter(|dir| dir.is_absolute() && is_executable_file(&dir.join("node")));
         let node_dir = canon_parent.or_else(|| find_unix_node_bin_dir(env_overrides));
         if let Some(dir) = node_dir
-            && !dirs.iter().any(|d| d == &dir)
+            && !existing_dirs.iter().any(|d| d == &dir)
+            && !extras.iter().any(|d| d == &dir)
         {
-            dirs.push(dir);
-            changed = true;
+            extras.push(dir);
         }
     }
 
-    if changed {
-        std::env::join_paths(&dirs).ok()
+    if extras.is_empty() {
+        return None;
+    }
+
+    if let Some(orig) = current_path
+        && !orig.is_empty()
+    {
+        let mut out = orig.to_os_string();
+        for dir in extras {
+            out.push(":");
+            out.push(dir.as_os_str());
+        }
+        Some(out)
     } else {
-        None
+        std::env::join_paths(&extras).ok()
     }
 }
 
@@ -400,7 +464,7 @@ pub(crate) fn run_command_with_timeout(
     env_overrides: &[(String, String)],
     timeout: Duration,
 ) -> Result<(ExitStatus, String), AgentError> {
-    let mut cmd = build_command(program, args, cwd, env_overrides);
+    let mut cmd = build_agent_command(program, args, cwd, env_overrides);
     configure_background_process(&mut cmd);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -485,7 +549,7 @@ pub(crate) fn run_command_capture_streams(
     env_overrides: &[(String, String)],
     timeout: Duration,
 ) -> Result<(ExitStatus, String, String), AgentError> {
-    let mut cmd = build_command(program, args, cwd, env_overrides);
+    let mut cmd = build_agent_command(program, args, cwd, env_overrides);
     configure_background_process(&mut cmd);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1271,5 +1335,62 @@ mod unix_pgid_tests {
         let started = Instant::now();
         proc.kill_and_wait(Duration::from_secs(2));
         assert!(started.elapsed() < Duration::from_millis(250));
+    }
+
+    #[test]
+    fn augmented_unix_path_preserves_non_utf8_and_empty_components() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("wincco-agent-path-osstr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shim_dir = dir.join("shim-bin");
+        std::fs::create_dir_all(&shim_dir).expect("create shim dir");
+        let node_bin = shim_dir.join("node");
+        std::fs::write(&node_bin, "#!/bin/sh\nexit 0\n").expect("write node");
+        std::fs::set_permissions(&node_bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod node");
+
+        let shim = shim_dir.join("codex");
+        let raw_path = OsStr::from_bytes(b":/bad/\xff/bin::/usr/bin:");
+        let augmented =
+            augmented_unix_path_from(Some(raw_path), &shim, &[]).expect("should append shim_dir");
+        let expected_prefix = b":/bad/\xff/bin::/usr/bin::";
+        let actual_bytes = augmented.as_bytes();
+        assert!(
+            actual_bytes.starts_with(expected_prefix),
+            "原始非 UTF-8 字节与空当前目录项必须原样保留，实际为 {:?}",
+            actual_bytes
+        );
+        assert_eq!(
+            &actual_bytes[expected_prefix.len()..],
+            shim_dir.as_os_str().as_bytes()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn managed_process_spawn_preserves_explicit_minimal_path_without_augmentation() {
+        let cwd = std::env::temp_dir();
+        let custom_path = "/tmp/wincco-toolchain-only".to_owned();
+        let mut proc = ManagedProcess::spawn(
+            Path::new("/bin/sh"),
+            &["-c".to_owned(), "printf '%s' \"$PATH\"".to_owned()],
+            &cwd,
+            &[("PATH".to_owned(), custom_path.clone())],
+        )
+        .expect("spawn general terminal command");
+        let mut stdout = proc.take_stdout().expect("stdout");
+        let mut out = String::new();
+        stdout.read_to_string(&mut out).expect("read stdout");
+        let exit = proc.wait().expect("wait child");
+        assert!(exit.success);
+        assert_eq!(
+            out, custom_path,
+            "普通终端命令（ACP terminal/create）不得被自动追加 `/bin` 等目录"
+        );
     }
 }

@@ -622,7 +622,7 @@ pub(crate) fn start_acp_session(config: SessionConfig) -> Result<AgentSession, A
     };
     args.extend(config.extra_args.iter().cloned());
 
-    let mut process = ManagedProcess::spawn(&program, &args, &config.cwd, &env)?;
+    let mut process = ManagedProcess::spawn_agent(&program, &args, &config.cwd, &env)?;
     let stdin = process
         .take_stdin()
         .ok_or_else(|| AgentError::Protocol("无法获取 ACP 服务器标准输入管道".into()))?;

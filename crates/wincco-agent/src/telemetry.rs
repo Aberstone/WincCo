@@ -186,7 +186,7 @@ fn query_codex_telemetry_inner(
 
     let cwd = std::env::temp_dir();
     let args = vec!["app-server".to_owned(), "--stdio".to_owned()];
-    let mut process = match ManagedProcess::spawn(&binary, &args, &cwd, env) {
+    let mut process = match ManagedProcess::spawn_agent(&binary, &args, &cwd, env) {
         Ok(p) => p,
         Err(err) => {
             let mut t = HarnessTelemetry::unavailable(
