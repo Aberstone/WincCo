@@ -637,6 +637,7 @@ pub struct PairSession {
     consecutive_relays_without_edit: usize,
     total_suppressed_relays: usize,
     last_preview: Option<DeliveryPreview>,
+    last_finish_synced_dev_files: Vec<PathBuf>,
 }
 
 impl PairSession {
@@ -699,6 +700,7 @@ impl PairSession {
             consecutive_relays_without_edit: 0,
             total_suppressed_relays: 0,
             last_preview: None,
+            last_finish_synced_dev_files: Vec::new(),
         };
 
         let req_text = session.config.requirement.clone();
@@ -897,6 +899,11 @@ impl PairSession {
     /// 3. 在 `dev-worktree/` 运行可选验证测试命令并生成 [`DeliveryPreview`]，进入
     ///    [`PairSessionState::ReadyForDelivery`]。
     ///
+    /// 取出最近一次 [`Self::request_finish`] 期间实际同步写入或删除 `dev-worktree/` 的相对文件路径列表。
+    pub fn take_finish_synced_dev_files(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.last_finish_synced_dev_files)
+    }
+
     /// # Errors
     ///
     /// 当会话状态不合法、三目录尚未收敛或验证命令/Git 差异收集失败时返回 [`PairError`]。
@@ -912,7 +919,14 @@ impl PairSession {
                 actual: self.state.as_str(),
             });
         }
+        let restore_state =
+            if self.state == PairSessionState::ReadyForDelivery && self.last_preview.is_some() {
+                PairSessionState::ReadyForDelivery
+            } else {
+                PairSessionState::Active
+            };
         self.state = PairSessionState::Finishing;
+        self.last_finish_synced_dev_files.clear();
 
         if self.agent_a.is_turn_active() {
             let _ = self.agent_a.cancel();
@@ -921,10 +935,34 @@ impl PairSession {
             let _ = self.agent_b.cancel();
         }
 
-        let _ = self.poll()?;
-        let converged = self.sync_engine.flush_and_check_converged()?;
+        let poll_report = match self.poll() {
+            Ok(report) => report,
+            Err(err) => {
+                self.state = restore_state;
+                return Err(err);
+            }
+        };
+        for rel in poll_report.synced_dev_files {
+            if !self.last_finish_synced_dev_files.contains(&rel) {
+                self.last_finish_synced_dev_files.push(rel);
+            }
+        }
+
+        let (converged, flush_dev_files) =
+            match self.sync_engine.flush_and_check_converged_with_dev_paths() {
+                Ok(res) => res,
+                Err(err) => {
+                    self.state = restore_state;
+                    return Err(err);
+                }
+            };
+        for rel in flush_dev_files {
+            if !self.last_finish_synced_dev_files.contains(&rel) {
+                self.last_finish_synced_dev_files.push(rel);
+            }
+        }
         if !converged {
-            self.state = PairSessionState::Active;
+            self.state = restore_state;
             return Err(PairError::WatchError(
                 "三目录尚未完全收敛，请检查磁盘锁定或重试结束流程".to_owned(),
             ));
@@ -937,7 +975,7 @@ impl PairSession {
         {
             Ok(p) => p,
             Err(err) => {
-                self.state = PairSessionState::Active;
+                self.state = restore_state;
                 return Err(err);
             }
         };

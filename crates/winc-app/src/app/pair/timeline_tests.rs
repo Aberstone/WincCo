@@ -526,3 +526,470 @@ fn virtualization_visible_window_and_anchor_lookup_scale_to_5000_entries() {
         );
     }
 }
+
+#[allow(clippy::disallowed_methods)]
+mod runtime_finish_regression_tests {
+    use std::collections::{HashMap, VecDeque};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use wincco_pair::{
+        PairAgent, PairAgentEvent, PairError, PairSandbox, PairSession, PairSessionConfig,
+        PairSessionState,
+    };
+
+    use super::super::panel::PairTaskStage;
+    use super::super::roster::default_employees;
+    use super::super::runtime::{RunningPair, drain_worker_batch};
+    use super::super::{PairCommand, PairUiMessage};
+    use crate::app::App;
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TempDirGuard {
+        path: PathBuf,
+        readonly_files: Vec<PathBuf>,
+    }
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            let millis = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis());
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "wincco-runtime-test-{prefix}-{millis}-{}-{seq}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("创建临时测试目录失败");
+            Self {
+                path,
+                readonly_files: Vec::new(),
+            }
+        }
+
+        fn set_readonly(&mut self, file: &Path, readonly: bool) {
+            let mut perms = fs::metadata(file).expect("读取文件权限失败").permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(readonly);
+            fs::set_permissions(file, perms).expect("更新文件权限失败");
+            if readonly {
+                self.readonly_files.push(file.to_path_buf());
+            }
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            for file in &self.readonly_files {
+                if let Ok(meta) = fs::metadata(file) {
+                    let mut perms = meta.permissions();
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    perms.set_readonly(false);
+                    let _ = fs::set_permissions(file, perms);
+                }
+            }
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn init_git_repo(dir: &Path, files: &[(&str, &[u8])]) {
+        fs::create_dir_all(dir).expect("创建测试仓库失败");
+        let run = |args: &[&str]| {
+            let mut cmd = Command::new("git");
+            cmd.current_dir(dir).args(args);
+            for var in [
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                "GIT_CONFIG",
+                "GIT_OBJECT_DIRECTORY",
+                "GIT_DIR",
+                "GIT_WORK_TREE",
+                "GIT_IMPLICIT_WORK_TREE",
+                "GIT_GRAFT_FILE",
+                "GIT_INDEX_FILE",
+                "GIT_NO_REPLACE_OBJECTS",
+                "GIT_REPLACE_REF_BASE",
+                "GIT_PREFIX",
+                "GIT_SHALLOW_FILE",
+                "GIT_COMMON_DIR",
+            ] {
+                cmd.env_remove(var);
+            }
+            let out = cmd.output().expect("执行 git 失败");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "WincCo Test"]);
+        run(&["config", "user.email", "test@wincco.local"]);
+        run(&["config", "core.autocrlf", "false"]);
+        for (rel, body) in files {
+            let abs = dir.join(rel);
+            if let Some(parent) = abs.parent() {
+                fs::create_dir_all(parent).expect("创建父目录失败");
+            }
+            fs::write(&abs, body).expect("写入初始文件失败");
+        }
+        run(&["add", "-A"]);
+        run(&["commit", "-m", "chore: init"]);
+    }
+
+    type CancelHook = Box<dyn FnMut(&mut VecDeque<PairAgentEvent>) + Send>;
+
+    struct MockPairAgent {
+        events: Arc<Mutex<VecDeque<PairAgentEvent>>>,
+        active: bool,
+        on_cancel: Option<CancelHook>,
+    }
+
+    impl MockPairAgent {
+        fn new(
+            events: Arc<Mutex<VecDeque<PairAgentEvent>>>,
+            active: bool,
+            on_cancel: Option<CancelHook>,
+        ) -> Self {
+            Self {
+                events,
+                active,
+                on_cancel,
+            }
+        }
+    }
+
+    impl PairAgent for MockPairAgent {
+        fn prompt(&mut self, _text: &str) -> Result<(), PairError> {
+            Ok(())
+        }
+
+        fn steer(&mut self, _text: &str, _interrupt: bool) -> Result<(), PairError> {
+            Ok(())
+        }
+
+        fn cancel(&mut self) -> Result<(), PairError> {
+            self.active = false;
+            if let Some(hook) = self.on_cancel.as_mut() {
+                let mut q = self.events.lock().unwrap();
+                hook(&mut q);
+            }
+            Ok(())
+        }
+
+        fn try_recv(&mut self) -> Option<PairAgentEvent> {
+            self.events.lock().unwrap().pop_front()
+        }
+
+        fn is_turn_active(&self) -> bool {
+            self.active
+        }
+
+        fn shutdown(&mut self) {}
+    }
+
+    fn make_running_pair(
+        tmp: &TempDirGuard,
+        branch: &str,
+        files: &[(&str, &[u8])],
+        events_a: Arc<Mutex<VecDeque<PairAgentEvent>>>,
+        active_a: bool,
+        on_cancel_a: Option<CancelHook>,
+    ) -> RunningPair {
+        let repo = tmp.path.join("repo");
+        let storage = tmp.path.join("sandboxes");
+        init_git_repo(&repo, files);
+        let sandbox =
+            PairSandbox::create(&repo, None, branch, Some(&storage)).expect("创建结对沙盒失败");
+        let agent_a = MockPairAgent::new(events_a, active_a, on_cancel_a);
+        let agent_b = MockPairAgent::new(Arc::new(Mutex::new(VecDeque::new())), false, None);
+        let session = PairSession::start(
+            sandbox,
+            Box::new(agent_a),
+            Box::new(agent_b),
+            PairSessionConfig::new("Runtime regression test"),
+        )
+        .expect("启动测试会话失败");
+        let employees = default_employees();
+        RunningPair::from_session_for_test(session, employees[0].clone(), employees[1].clone())
+    }
+
+    #[test]
+    fn queued_wake_poll_before_request_finish_delivers_dev_paths_changed() {
+        let tmp = TempDirGuard::new("wake-then-finish");
+        let events_a = Arc::new(Mutex::new(VecDeque::new()));
+        let active = make_running_pair(
+            &tmp,
+            "feat/wake-finish",
+            &[("note.txt", b"v1\n")],
+            Arc::clone(&events_a),
+            false,
+            None,
+        );
+        let snap = active.snapshot();
+        let dev_note = snap.dev_worktree.join("note.txt");
+        let agent_a_note = snap
+            .dev_worktree
+            .parent()
+            .unwrap()
+            .join("agent-a")
+            .join("note.txt");
+        fs::write(&agent_a_note, b"v2 from agent a\n").expect("写入 agent-a/note.txt 失败");
+        events_a
+            .lock()
+            .unwrap()
+            .push_back(PairAgentEvent::FileWritten(agent_a_note));
+
+        let task_id = 42_u64;
+        let mut running = HashMap::new();
+        running.insert(task_id, active);
+
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (ui_tx, ui_rx) = mpsc::channel();
+        let mut proxy = None;
+        let shell = winc_editor::shell::Shell::default();
+        let mut known_repo_roots = Vec::new();
+        let wake_pending = Arc::new(AtomicBool::new(true));
+
+        // 连续 WakePoll 后紧跟 RequestFinish：合并 WakePoll 并在 RequestFinish 之前冲刷 poll！
+        cmd_tx.send(PairCommand::WakePoll).unwrap();
+        cmd_tx
+            .send(PairCommand::RequestFinish {
+                task_id,
+                test_command: None,
+            })
+            .unwrap();
+
+        let stopped = drain_worker_batch(
+            Some(PairCommand::WakePoll),
+            &cmd_rx,
+            &cmd_tx,
+            &ui_tx,
+            &mut proxy,
+            &shell,
+            &mut running,
+            &mut known_repo_roots,
+            &wake_pending,
+        );
+        assert!(!stopped);
+
+        let messages: Vec<PairUiMessage> = ui_rx.try_iter().collect();
+        let updated_idx = messages.iter().position(|msg| {
+            matches!(
+                msg,
+                PairUiMessage::Updated {
+                    task_id: id,
+                    dev_paths_changed,
+                    ..
+                } if *id == task_id && dev_paths_changed.contains(&dev_note)
+            )
+        });
+        let finish_idx = messages.iter().position(|msg| {
+            matches!(
+                msg,
+                PairUiMessage::FinishReady { task_id: id, .. } if *id == task_id
+            )
+        });
+        assert!(
+            updated_idx.is_some(),
+            "Queued WakePoll + RequestFinish must emit dev_paths_changed for modified file"
+        );
+        assert!(
+            finish_idx.is_some(),
+            "RequestFinish must emit FinishReady after syncing"
+        );
+        assert!(
+            updated_idx.unwrap() < finish_idx.unwrap(),
+            "Updated(dev_paths_changed) must arrive before FinishReady"
+        );
+    }
+
+    #[test]
+    fn request_finish_cancel_write_delivers_dev_paths_changed_without_prior_wake_poll() {
+        let tmp = TempDirGuard::new("cancel-write-finish");
+        let events_a = Arc::new(Mutex::new(VecDeque::new()));
+        let late_path_slot: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+        let hook_slot = Arc::clone(&late_path_slot);
+        let on_cancel: CancelHook = Box::new(move |queue| {
+            if let Some(path) = hook_slot.lock().unwrap().clone() {
+                fs::write(&path, b"written during cancel\n").expect("写入 late.txt 失败");
+                queue.push_back(PairAgentEvent::FileWritten(path));
+            }
+        });
+        let active = make_running_pair(
+            &tmp,
+            "feat/cancel-write",
+            &[("late.txt", b"before\n")],
+            Arc::clone(&events_a),
+            true,
+            Some(on_cancel),
+        );
+        let snap = active.snapshot();
+        let dev_late = snap.dev_worktree.join("late.txt");
+        let agent_a_late = snap
+            .dev_worktree
+            .parent()
+            .unwrap()
+            .join("agent-a")
+            .join("late.txt");
+        *late_path_slot.lock().unwrap() = Some(agent_a_late);
+
+        let task_id = 77_u64;
+        let mut running = HashMap::new();
+        running.insert(task_id, active);
+
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (ui_tx, ui_rx) = mpsc::channel();
+        let mut proxy = None;
+        let shell = winc_editor::shell::Shell::default();
+        let mut known_repo_roots = Vec::new();
+        let wake_pending = Arc::new(AtomicBool::new(false));
+
+        let stopped = drain_worker_batch(
+            Some(PairCommand::RequestFinish {
+                task_id,
+                test_command: None,
+            }),
+            &cmd_rx,
+            &cmd_tx,
+            &ui_tx,
+            &mut proxy,
+            &shell,
+            &mut running,
+            &mut known_repo_roots,
+            &wake_pending,
+        );
+        assert!(!stopped);
+
+        let messages: Vec<PairUiMessage> = ui_rx.try_iter().collect();
+        let saw_dev_reload = messages.iter().any(|msg| {
+            matches!(
+                msg,
+                PairUiMessage::Updated {
+                    task_id: id,
+                    delta,
+                    dev_paths_changed,
+                } if *id == task_id
+                    && delta.state == PairSessionState::Active
+                    && dev_paths_changed.contains(&dev_late)
+            )
+        });
+        assert!(
+            saw_dev_reload,
+            "File written during agent cancel inside request_finish must still emit dev_paths_changed"
+        );
+        assert!(messages.iter().any(|msg| matches!(
+            msg,
+            PairUiMessage::FinishReady { task_id: id, .. } if *id == task_id
+        )));
+    }
+
+    #[test]
+    fn request_finish_error_restores_active_and_keeps_pair_tab_stage_live() {
+        let mut tmp = TempDirGuard::new("finish-error-live");
+        let events_a = Arc::new(Mutex::new(VecDeque::new()));
+        let active = make_running_pair(
+            &tmp,
+            "feat/finish-err",
+            &[("blocked.txt", b"orig\n")],
+            Arc::clone(&events_a),
+            false,
+            None,
+        );
+        let initial_snap = active.snapshot();
+        let dev_blocked = initial_snap.dev_worktree.join("blocked.txt");
+        let agent_a_blocked = initial_snap
+            .dev_worktree
+            .parent()
+            .unwrap()
+            .join("agent-a")
+            .join("blocked.txt");
+
+        let mut app = App::for_test(
+            winc_editor::Editor::default(),
+            winc_config::Config::default(),
+        );
+        app.click_pair_panel_button();
+        let task_id = app.pair.active_tab_id;
+        app.pair_apply_ui_message(PairUiMessage::Started {
+            task_id,
+            snapshot: Box::new(initial_snap),
+        });
+        assert_eq!(app.pair.active_tab().unwrap().stage(), PairTaskStage::Live);
+
+        // 制造写回失败：dev-worktree/blocked.txt 只读，agent-a/blocked.txt 有改动。
+        tmp.set_readonly(&dev_blocked, true);
+        fs::write(&agent_a_blocked, b"modified\n").expect("写入 agent-a/blocked.txt 失败");
+
+        let mut running = HashMap::new();
+        running.insert(task_id, active);
+
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (ui_tx, ui_rx) = mpsc::channel();
+        let mut proxy = None;
+        let shell = winc_editor::shell::Shell::default();
+        let mut known_repo_roots = Vec::new();
+        let wake_pending = Arc::new(AtomicBool::new(false));
+
+        let stopped = drain_worker_batch(
+            Some(PairCommand::RequestFinish {
+                task_id,
+                test_command: None,
+            }),
+            &cmd_rx,
+            &cmd_tx,
+            &ui_tx,
+            &mut proxy,
+            &shell,
+            &mut running,
+            &mut known_repo_roots,
+            &wake_pending,
+        );
+        assert!(!stopped);
+
+        assert_eq!(
+            running.get(&task_id).unwrap().session_state(),
+            PairSessionState::Active,
+            "request_finish 失败后后端会话状态必须回滚为 Active，不能停留在 Finishing"
+        );
+
+        let messages: Vec<PairUiMessage> = ui_rx.try_iter().collect();
+        let mut saw_finish_error = false;
+        for msg in messages {
+            if let PairUiMessage::Updated { ref delta, .. } = msg {
+                assert_ne!(
+                    delta.state,
+                    PairSessionState::Finishing,
+                    "失败的 RequestFinish 绝不能向 UI 发布 Finishing 状态"
+                );
+            }
+            if matches!(
+                msg,
+                PairUiMessage::Error {
+                    task_id: Some(id),
+                    context: "finish",
+                    ..
+                } if id == task_id
+            ) {
+                saw_finish_error = true;
+            }
+            app.pair_apply_ui_message(msg);
+        }
+        assert!(saw_finish_error, "应向 UI 推送 finish 错误消息");
+
+        let tab = app.pair.active_tab().unwrap();
+        assert_eq!(
+            tab.snapshot.as_ref().unwrap().state,
+            PairSessionState::Active
+        );
+        assert_eq!(tab.stage(), PairTaskStage::Live);
+        assert!(tab.busy.is_none());
+
+        tmp.set_readonly(&dev_blocked, false);
+    }
+}
