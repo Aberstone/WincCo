@@ -913,9 +913,15 @@ for raw in sys.stdin:
         &mut events,
         |e| matches!(e, AgentEvent::MessageChunk { text } if text == "T2:queued-second"),
     );
-    wait_for_event(&session, Duration::from_secs(10), &mut events, |e| {
-        matches!(e, AgentEvent::TurnFinished { .. })
-    });
+    let finished_count = events
+        .iter()
+        .filter(|e| matches!(e, AgentEvent::TurnFinished { .. }))
+        .count();
+    if finished_count < 2 {
+        wait_for_event(&session, Duration::from_secs(10), &mut events, |e| {
+            matches!(e, AgentEvent::TurnFinished { .. })
+        });
+    }
 
     session.shutdown();
 

@@ -75,11 +75,11 @@ impl ManagedProcess {
         let mut command = build_command(program, args, Some(cwd), env_overrides);
         configure_background_process(&mut command);
 
-        let child = command
+        command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
+            .stderr(Stdio::piped());
+        let child = spawn_command_retry_busy(&mut command)?;
 
         #[cfg(windows)]
         let job = job_for(&child);
@@ -211,6 +211,26 @@ impl Drop for ManagedProcess {
     fn drop(&mut self) {
         self.kill_and_wait(Duration::from_secs(2));
     }
+}
+
+/// 启动子进程；在 Linux 多线程并发 `fork`/`exec` 窗口中若短暂命中 `ETXTBSY`（`ExecutableFileBusy`），
+/// 执行短时指数退避重试，避免因兄弟线程尚未完成 `execve` 释放 `O_CLOEXEC` 写句柄而偶发启动失败。
+fn spawn_command_retry_busy(command: &mut Command) -> io::Result<Child> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut delay_ms = 5u64;
+        for attempt in 0..6 {
+            match command.spawn() {
+                Ok(child) => return Ok(child),
+                Err(err) if err.raw_os_error() == Some(libc::ETXTBSY) && attempt < 5 => {
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                    delay_ms *= 2;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    command.spawn()
 }
 
 /// 构造待执行的 [`Command`]，并在保留宿主环境的前提下合并环境变量覆盖项。
@@ -382,11 +402,10 @@ pub(crate) fn run_command_with_timeout(
 ) -> Result<(ExitStatus, String), AgentError> {
     let mut cmd = build_command(program, args, cwd, env_overrides);
     configure_background_process(&mut cmd);
-    let mut child = cmd
-        .stdin(Stdio::null())
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+    let mut child = spawn_command_retry_busy(&mut cmd)?;
 
     #[cfg(windows)]
     let job = job_for(&child);
@@ -468,11 +487,10 @@ pub(crate) fn run_command_capture_streams(
 ) -> Result<(ExitStatus, String, String), AgentError> {
     let mut cmd = build_command(program, args, cwd, env_overrides);
     configure_background_process(&mut cmd);
-    let mut child = cmd
-        .stdin(Stdio::null())
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+    let mut child = spawn_command_retry_busy(&mut cmd)?;
 
     #[cfg(windows)]
     let job = job_for(&child);
