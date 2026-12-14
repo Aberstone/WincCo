@@ -4,9 +4,12 @@ use std::path::PathBuf;
 
 use cpui_render::{Font, Rect};
 use wincco_pair::{DualTrackState, PairPeer, PairSessionState, PeerPresence};
+use winit::event::MouseButton;
+use winit::window::CursorIcon;
 
 use super::{AgentPreset, PairSnapshot, PairUiMessage};
-use crate::app::App;
+use crate::app::input::mouse::Target;
+use crate::app::{App, Hover};
 use crate::layout::Layout;
 use crate::layout::pair::{PAIR_PILL_EXTRA_W, PAIR_PILL_GAP};
 use crate::theme::{BUTTON, STATUS_HEIGHT, TAB_GAP};
@@ -202,12 +205,18 @@ fn top_bar_pair_pills_anchor_and_click_on_focused_lower_column_split_pane() {
         .split(winc_editor::panes::Axis::Column)
         .expect("split column pane");
 
-    // 模拟上下分栏且焦点位于下方窗格：`top_bar` 留在窗口顶部，`tabs` 与 `editor` 位于下方窗格。
+    // 模拟上下分栏且焦点位于下方窗格：`top_bar` 留在窗口顶部，`tabs`、`editor` 与 `text` 位于下方窗格。
     prepare_app_layout(&mut app, 1440.0, 900.0);
     let lower_tabs = Rect::new(254.0, 450.0, 900.0, 40.0);
     let lower_editor = Rect::new(246.0, 490.0, 916.0, 380.0);
     app.layout.tabs = lower_tabs;
     app.layout.editor = lower_editor;
+    app.layout.text = Rect::new(
+        lower_editor.x + 40.0,
+        lower_editor.y,
+        lower_editor.w - 40.0,
+        lower_editor.h,
+    );
 
     app.place_pair_pills();
     let pills = app
@@ -234,7 +243,8 @@ fn top_bar_pair_pills_anchor_and_click_on_focused_lower_column_split_pane() {
     assert_eq!(pill_a.rect.intersect(pills.clip), pill_a.rect);
     assert_eq!(pill_b.rect.intersect(pills.clip), pill_b.rect);
 
-    // 模拟当前帧绘制登记 `top_bar_pills` 后，点击下方聚焦窗格中的胶囊能够正常切换跟随目标。
+    // 模拟当前帧绘制登记 `top_bar_pills` 后，走原生 `target_at`/`hover_at`/`on_mouse_move`/`on_mouse_down`
+    // 路径命中下方聚焦窗格中的胶囊并切换跟随目标。
     app.pair.top_bar_pills = pills
         .pills
         .into_iter()
@@ -242,8 +252,34 @@ fn top_bar_pair_pills_anchor_and_click_on_focused_lower_column_split_pane() {
         .collect();
     let click_x = pill_a.rect.x + 8.0;
     let click_y = pill_a.rect.y + 8.0;
-    assert!(app.pair_handle_workspace_click(click_x, click_y, winit::event::MouseButton::Left));
+    assert!(matches!(
+        app.target_at(click_x, click_y),
+        Target::PairPill(PairPeer::AgentA)
+    ));
+    assert_eq!(
+        app.hover_at(click_x, click_y),
+        Hover::PairPill(PairPeer::AgentA)
+    );
+    app.on_mouse_move(click_x, click_y);
+    assert_eq!(app.pointer.hover, Hover::PairPill(PairPeer::AgentA));
+    assert_eq!(app.pointer.cursor_icon, CursorIcon::Pointer);
+
+    app.on_mouse_down(MouseButton::Left);
     assert_eq!(app.pair.follow.following(), Some(PairPeer::AgentA));
+    // 再次点击同一枚胶囊取消跟随。
+    app.on_mouse_down(MouseButton::Left);
+    assert_eq!(app.pair.follow.following(), None);
+
+    // 点击第二枚胶囊切换到 AgentB。
+    let click_bx = pill_b.rect.x + 8.0;
+    let click_by = pill_b.rect.y + 8.0;
+    assert!(matches!(
+        app.target_at(click_bx, click_by),
+        Target::PairPill(PairPeer::AgentB)
+    ));
+    app.on_mouse_move(click_bx, click_by);
+    app.on_mouse_down(MouseButton::Left);
+    assert_eq!(app.pair.follow.following(), Some(PairPeer::AgentB));
 }
 
 #[test]
@@ -313,10 +349,126 @@ fn clicking_background_pane_tab_controls_after_relayout_does_not_hijack_to_pair_
     let click_x = new_pills.pills[1].rect.x + 8.0;
     let click_y = new_pills.pills[1].rect.y + 8.0;
 
-    // 3. 点击必须按上一帧实际绘制的 `top_bar_pills` 判定，不得被刚移动过来的 `layout.pair_pills` 劫持。
+    // 3. 点击必须按上一帧实际绘制的 `top_bar_pills` 经由 `target_at` / `on_mouse_down` 判定，
+    //    不得被刚移动过来的 `layout.pair_pills` 劫持为 `Target::PairPill`。
     assert!(
-        !app.pair_handle_workspace_click(click_x, click_y, winit::event::MouseButton::Left),
-        "后台窗格 `⌄`/`+` 的点击不得被 relayout 后新排布的 layout.pair_pills 劫持"
+        !matches!(app.target_at(click_x, click_y), Target::PairPill(_)),
+        "后台窗格 `⌄`/`+` 的点击不得被 relayout 后新排布的 layout.pair_pills 劫持为 PairPill"
     );
+    app.on_mouse_move(click_x, click_y);
+    app.on_mouse_down(MouseButton::Left);
     assert_eq!(app.pair.follow.following(), None);
+}
+
+#[test]
+fn overlays_covering_lower_pane_pair_pills_block_follow_click_and_hover() {
+    let mut app = App::for_test(
+        winc_editor::Editor::default(),
+        winc_config::Config::default(),
+    );
+    let tab_id = app.pair_new_tab();
+    app.pair_apply_ui_message(PairUiMessage::Started {
+        task_id: tab_id,
+        snapshot: Box::new(active_cjk_snapshot()),
+    });
+
+    app.run_action(crate::keymap::Action::NewFile);
+    let _lower_pane = app
+        .editor
+        .split(winc_editor::panes::Axis::Column)
+        .expect("split column pane");
+
+    // 上下分栏且焦点位于下方窗格：胶囊位于下方窗格标签栏，会被 Quick Open 或最大化 Git 面板覆盖。
+    prepare_app_layout(&mut app, 1440.0, 900.0);
+    let lower_tabs = Rect::new(254.0, 450.0, 900.0, 40.0);
+    let lower_editor = Rect::new(246.0, 490.0, 916.0, 380.0);
+    app.layout.tabs = lower_tabs;
+    app.layout.editor = lower_editor;
+    app.layout.text = Rect::new(
+        lower_editor.x + 40.0,
+        lower_editor.y,
+        lower_editor.w - 40.0,
+        lower_editor.h,
+    );
+
+    app.place_pair_pills();
+    let pills = app
+        .layout
+        .pair_pills
+        .expect("下方聚焦窗格应排布 pair_pills");
+    let [pill_a, pill_b] = pills.pills;
+    app.pair.top_bar_pills = pills
+        .pills
+        .into_iter()
+        .map(|pill| (pill.rect.intersect(pills.clip), pill.peer))
+        .collect();
+
+    let (ax, ay) = (pill_a.rect.x + 8.0, pill_a.rect.y + 8.0);
+    let (bx, by) = (pill_b.rect.x + 8.0, pill_b.rect.y + 8.0);
+
+    // 1. Quick Open (`l.picker`) 覆盖 `pill_a`，但未覆盖 `pill_b`：
+    //    - 点击 `pill_a` 所在处必须解析为 `Target::Picker` 且绝不切换跟随；
+    //    - 点击浮层外未遮挡的 `pill_b` 解析为 `Target::PairPill(AgentB)`，收起 Quick Open 并切换跟随。
+    app.overlays.picker.open = true;
+    app.layout.picker = Rect::new(pill_a.rect.x - 40.0, 80.0, pill_a.rect.w + 42.0, 460.0);
+    assert!(app.layout.picker.contains(ax, ay));
+    assert!(!app.layout.picker.contains(bx, by));
+
+    assert!(matches!(app.target_at(ax, ay), Target::Picker));
+    assert_ne!(app.hover_at(ax, ay), Hover::PairPill(PairPeer::AgentA));
+    app.on_mouse_move(ax, ay);
+    assert_ne!(app.pointer.hover, Hover::PairPill(PairPeer::AgentA));
+    assert_ne!(app.pointer.cursor_icon, CursorIcon::Pointer);
+    app.on_mouse_down(MouseButton::Left);
+    assert_eq!(app.pair.follow.following(), None);
+
+    assert!(matches!(
+        app.target_at(bx, by),
+        Target::PairPill(PairPeer::AgentB)
+    ));
+    assert_eq!(app.hover_at(bx, by), Hover::PairPill(PairPeer::AgentB));
+    app.on_mouse_move(bx, by);
+    assert_eq!(app.pointer.cursor_icon, CursorIcon::Pointer);
+    app.on_mouse_down(MouseButton::Left);
+    assert!(!app.overlays.picker.open);
+    assert_eq!(app.pair.follow.following(), Some(PairPeer::AgentB));
+
+    // 复原跟随状态，准备测试最大化 Git 面板。
+    app.pair_toggle_follow(PairPeer::AgentB);
+    assert_eq!(app.pair.follow.following(), None);
+
+    // 2. 最大化 Git 面板 (`git.panel.full`) 覆盖下方窗格标签栏与胶囊：
+    //    必须解析为 Git 面板目标，不得命中 `Target::PairPill`、不得显示胶囊指针或切换跟随。
+    app.git.panel.docked = true;
+    app.git.panel.open = true;
+    app.git.panel.full = true;
+    app.git
+        .panel
+        .docs
+        .push(winc_editor::Document::empty(winc_editor::DocumentId(901)));
+    app.layout.git_panel = Rect::new(246.0, 46.0, 1188.0, 828.0);
+    assert!(app.in_git_panel(ax, ay));
+    assert!(matches!(
+        app.target_at(ax, ay),
+        Target::GitPanel(_) | Target::Log(_) | Target::LogText
+    ));
+    assert_ne!(app.hover_at(ax, ay), Hover::PairPill(PairPeer::AgentA));
+    app.on_mouse_move(ax, ay);
+    assert_ne!(app.pointer.hover, Hover::PairPill(PairPeer::AgentA));
+    assert_ne!(app.pointer.cursor_icon, CursorIcon::Pointer);
+    app.on_mouse_down(MouseButton::Left);
+    assert_eq!(app.pair.follow.following(), None);
+
+    // 3. 关闭最大化 Git 面板后，下方窗格未遮挡的胶囊恢复为 `Target::PairPill` 并正常切换跟随。
+    app.git.panel.open = false;
+    app.git.panel.full = false;
+    assert!(matches!(
+        app.target_at(ax, ay),
+        Target::PairPill(PairPeer::AgentA)
+    ));
+    app.on_mouse_move(ax, ay);
+    assert_eq!(app.pointer.hover, Hover::PairPill(PairPeer::AgentA));
+    assert_eq!(app.pointer.cursor_icon, CursorIcon::Pointer);
+    app.on_mouse_down(MouseButton::Left);
+    assert_eq!(app.pair.follow.following(), Some(PairPeer::AgentA));
 }

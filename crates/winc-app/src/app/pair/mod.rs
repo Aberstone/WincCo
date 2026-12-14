@@ -1169,14 +1169,6 @@ impl PairState {
             .map(|(idx, _)| idx)
     }
 
-    /// 返回某位置命中 `top_bar_pills` 的下标。
-    #[must_use]
-    pub(crate) fn pair_pill_index_at(&self, x: f32, y: f32) -> Option<usize> {
-        self.top_bar_pills
-            .iter()
-            .position(|(rect, _)| rect.contains(x, y))
-    }
-
     /// 判断一条时间线事件是否通过当前活动任务的轨道筛选器。
     #[must_use]
     pub(crate) fn matches_timeline_filter(
@@ -2719,21 +2711,17 @@ impl App {
             }
             return;
         }
-        let relevant = self.pair.workspace_modal_open()
-            || self.pair_panel_shown()
-            || !self.pair.top_bar_pills.is_empty();
+        let relevant = self.pair.workspace_modal_open() || self.pair_panel_shown();
         if !relevant {
             return;
         }
         let old_state = (
             PairState::hit_index_in(&self.pair.dropdown_hits, old_x, old_y),
             PairState::hit_index_in(&self.pair.panel_hits, old_x, old_y),
-            self.pair.pair_pill_index_at(old_x, old_y),
         );
         let new_state = (
             PairState::hit_index_in(&self.pair.dropdown_hits, x, y),
             PairState::hit_index_in(&self.pair.panel_hits, x, y),
-            self.pair.pair_pill_index_at(x, y),
         );
         if old_state != new_state {
             self.request_redraw();
@@ -2750,7 +2738,6 @@ impl App {
         if PairState::hit_index_in(&self.pair.dropdown_hits, x, y).is_some()
             || PairState::hit_index_in(&self.pair.settings_hits, x, y).is_some()
             || PairState::hit_index_in(&self.pair.panel_hits, x, y).is_some()
-            || self.pair.pair_pill_index_at(x, y).is_some()
         {
             self.request_redraw();
         }
@@ -2805,9 +2792,12 @@ impl App {
         false
     }
 
-    /// 处理工作区级结对浮层、顶栏伙伴胶囊、面板分隔条与底部 `PairPanel` 的鼠标点击；消费时返回 `true`。
+    /// 处理工作区级结对浮层与右侧 `PairPanel` 的鼠标点击；消费时返回 `true`。
     ///
-    /// 调用前提：已经排除了 `alert`、`popup`、`settings`、`form_dialog` 与 `picker` 等更高层浮层！
+    /// 顶栏/聚焦窗格标签栏伙伴在场胶囊不在此处提前拦截，而是统一经 [`App::target_at`] 解析为
+    /// `Target::PairPill`，以确保被 Quick Open、全屏图查看器、编辑器卡片或最大化 Git 面板遮挡时不会误触发。
+    ///
+    /// 调用前提：已经排除了 `alert`、`popup`、`settings` 与 `form_dialog` 等更高层浮层！
     pub(in crate::app) fn pair_handle_workspace_click(
         &mut self,
         x: f32,
@@ -2835,20 +2825,7 @@ impl App {
             return false;
         }
 
-        // 2. 顶栏/聚焦窗格标签栏伙伴在场胶囊：仅命中当前已绘制帧登记的 `top_bar_pills`，
-        //    避免点击后台窗格 `⌄`/`+` 触发 `switch_pane` + `relayout` 后将点击劫持到新排布的胶囊。
-        if let Some(peer) = self
-            .pair
-            .top_bar_pills
-            .iter()
-            .find(|(rect, _)| rect.contains(x, y))
-            .map(|(_, p)| *p)
-        {
-            self.pair_toggle_follow(peer);
-            return true;
-        }
-
-        // 3. 右侧 Agent 结对面板内命中项（包括标签、标签 ×、+ 与三栏交互）；顶栏空白处交给标题栏拖动窗口。
+        // 2. 右侧 Agent 结对面板内命中项（包括标签、标签 ×、+ 与三栏交互）；顶栏空白处交给标题栏拖动窗口。
         if self.in_pair_panel(x, y) {
             if let Some(idx) = PairState::hit_index_in(&self.pair.panel_hits, x, y) {
                 let hit = self.pair.panel_hits[idx].1.clone();

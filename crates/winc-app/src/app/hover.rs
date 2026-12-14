@@ -39,6 +39,8 @@ pub enum Hover {
     Browser,
     /// 标签栏右端「运行当前文件」。
     RunFile,
+    /// 聚焦窗格标签栏右侧的结对伙伴在场胶囊。
+    PairPill(wincco_pair::PairPeer),
     /// Markdown 预览里的链接（`MarkdownPreview::links` 的序号）。
     MarkdownLink(usize),
     /// 链接地址补全列表的第几行。

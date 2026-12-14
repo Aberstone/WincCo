@@ -32,7 +32,6 @@ pub(in crate::view) fn draw_pair_top_bar_pills(app: &mut App, frame: &mut Frame<
 
     let label_a = app.pair.peer_pill_label(PairPeer::AgentA);
     let label_b = app.pair.peer_pill_label(PairPeer::AgentB);
-    let (mx, my) = app.pair_mouse_position();
     let following = app.pair.follow.following();
     let presences = app.pair.active_snapshot().map(|s| s.presences.clone());
     let clip = pills.clip;
@@ -40,7 +39,7 @@ pub(in crate::view) fn draw_pair_top_bar_pills(app: &mut App, frame: &mut Frame<
         let (peer_bg, _) = peer_colors(app, pill.peer);
         let p = &*app.palette;
         let is_following = following == Some(pill.peer);
-        let hovered = pill.rect.contains(mx, my);
+        let hovered = app.pointer.hover == crate::app::Hover::PairPill(pill.peer);
         let active_dot = presences.as_ref().is_some_and(|ps| {
             let idx = usize::from(pill.peer == PairPeer::AgentB);
             ps[idx].activity_kind != PeerActivityKind::Idle

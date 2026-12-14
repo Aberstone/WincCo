@@ -318,6 +318,7 @@ impl App {
             Target::Preview(mode) => Hover::Preview(mode),
             Target::Browser => Hover::Browser,
             Target::RunFile => Hover::RunFile,
+            Target::PairPill(peer) => Hover::PairPill(peer),
             Target::MarkdownLink(link) => Hover::MarkdownLink(link),
             Target::Suggest(row) => Hover::Suggest(row),
             Target::SelectionTool(tool) => Hover::SelectionTool(tool),
@@ -419,7 +420,7 @@ impl App {
             && matches!(self.target_at(x, y), Target::CombinedBody | Target::Diff(_))
     }
 
-    pub(super) fn target_at(&self, x: f32, y: f32) -> Target {
+    pub(in crate::app) fn target_at(&self, x: f32, y: f32) -> Target {
         if self.picker_chooses_form_base() {
             if let Some(target) = self.list_scrollbar_at(Scrollbar::Picker, x, y) {
                 return target;
@@ -636,6 +637,17 @@ impl App {
         if l.run_file.contains(x, y) && self.may_run_active_file() {
             return Target::RunFile;
         }
+        if self.pair_active()
+            && !under_panel
+            && !self.pair.workspace_modal_open()
+            && let Some(&(_, peer)) = self
+                .pair
+                .top_bar_pills
+                .iter()
+                .find(|(rect, _)| rect.contains(x, y))
+        {
+            return Target::PairPill(peer);
+        }
         if l.terminal_return.contains(x, y) && self.editor.active().is_some_and(|doc| doc.terminal)
         {
             return Target::TerminalHeader(crate::app::terminal::HeaderHit::Panel);
@@ -711,17 +723,12 @@ impl App {
             return Target::TerminalListEdge(group);
         }
         if y < TOP_BAR_END {
-            // 结对顶栏伙伴胶囊与结对面板顶栏标签/按钮归客户区控件，不得触发标题栏拖动。
+            // 结对顶栏伙伴胶囊（含尚未绘制的新排布位置）与结对面板顶栏标签/按钮归客户区控件，
+            // 不得触发标题栏拖动。
             if self
                 .layout
                 .pair_pills
                 .is_some_and(|pills| pills.pills.iter().any(|pill| pill.rect.contains(x, y)))
-                || (self.pair_active()
-                    && self
-                        .pair
-                        .top_bar_pills
-                        .iter()
-                        .any(|(r, _)| r.contains(x, y)))
             {
                 return Target::Blocked;
             }
@@ -1166,7 +1173,7 @@ impl App {
 
 /// 窗口中某一点上最上层的可交互目标，见 [`App::target_at`]。
 #[derive(Debug, Clone, Copy)]
-pub(super) enum Target {
+pub(in crate::app) enum Target {
     /// 在文件中查找的对话框中的部位。
     SearchDialog(crate::app::workspace::search_dialog::DialogPart),
     /// 辅助栏的「搜索」标签中的部位。
@@ -1221,6 +1228,8 @@ pub(super) enum Target {
     Browser,
     /// 标签栏右端「运行当前文件」。
     RunFile,
+    /// 聚焦窗格标签栏右侧的结对伙伴在场胶囊。
+    PairPill(wincco_pair::PairPeer),
     /// Markdown 预览中的链接，参数为其在本帧 `links` 中的下标。
     MarkdownLink(usize),
     /// 链接地址补全列表的一行，参数为行号。
