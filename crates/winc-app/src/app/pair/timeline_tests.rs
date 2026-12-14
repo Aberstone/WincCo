@@ -539,7 +539,7 @@ mod runtime_finish_regression_tests {
 
     use wincco_pair::{
         PairAgent, PairAgentEvent, PairError, PairSandbox, PairSession, PairSessionConfig,
-        PairSessionState,
+        PairSessionState, PeerIntentKind, TimelineEventKind,
     };
 
     use super::super::panel::PairTaskStage;
@@ -624,6 +624,7 @@ mod runtime_finish_regression_tests {
 
     struct MockPairAgent {
         events: Arc<Mutex<VecDeque<PairAgentEvent>>>,
+        steers_received: Arc<Mutex<Vec<String>>>,
         active: bool,
         on_cancel: Option<CancelHook>,
     }
@@ -631,11 +632,13 @@ mod runtime_finish_regression_tests {
     impl MockPairAgent {
         fn new(
             events: Arc<Mutex<VecDeque<PairAgentEvent>>>,
+            steers_received: Arc<Mutex<Vec<String>>>,
             active: bool,
             on_cancel: Option<CancelHook>,
         ) -> Self {
             Self {
                 events,
+                steers_received,
                 active,
                 on_cancel,
             }
@@ -647,7 +650,8 @@ mod runtime_finish_regression_tests {
             Ok(())
         }
 
-        fn steer(&mut self, _text: &str, _interrupt: bool) -> Result<(), PairError> {
+        fn steer(&mut self, text: &str, _interrupt: bool) -> Result<(), PairError> {
+            self.steers_received.lock().unwrap().push(text.to_owned());
             Ok(())
         }
 
@@ -676,6 +680,7 @@ mod runtime_finish_regression_tests {
         branch: &str,
         files: &[(&str, &[u8])],
         events_a: Arc<Mutex<VecDeque<PairAgentEvent>>>,
+        steers_b: Arc<Mutex<Vec<String>>>,
         active_a: bool,
         on_cancel_a: Option<CancelHook>,
     ) -> RunningPair {
@@ -684,8 +689,14 @@ mod runtime_finish_regression_tests {
         init_git_repo(&repo, files);
         let sandbox =
             PairSandbox::create(&repo, None, branch, Some(&storage)).expect("创建结对沙盒失败");
-        let agent_a = MockPairAgent::new(events_a, active_a, on_cancel_a);
-        let agent_b = MockPairAgent::new(Arc::new(Mutex::new(VecDeque::new())), false, None);
+        let agent_a = MockPairAgent::new(
+            events_a,
+            Arc::new(Mutex::new(Vec::new())),
+            active_a,
+            on_cancel_a,
+        );
+        let agent_b =
+            MockPairAgent::new(Arc::new(Mutex::new(VecDeque::new())), steers_b, false, None);
         let session = PairSession::start(
             sandbox,
             Box::new(agent_a),
@@ -698,14 +709,17 @@ mod runtime_finish_regression_tests {
     }
 
     #[test]
-    fn queued_wake_poll_before_request_finish_delivers_dev_paths_changed() {
+    fn queued_wake_poll_before_request_finish_delivers_dev_paths_changed_without_relaying_proposal()
+    {
         let tmp = TempDirGuard::new("wake-then-finish");
         let events_a = Arc::new(Mutex::new(VecDeque::new()));
+        let steers_b = Arc::new(Mutex::new(Vec::new()));
         let active = make_running_pair(
             &tmp,
             "feat/wake-finish",
             &[("note.txt", b"v1\n")],
             Arc::clone(&events_a),
+            Arc::clone(&steers_b),
             false,
             None,
         );
@@ -718,10 +732,14 @@ mod runtime_finish_regression_tests {
             .join("agent-a")
             .join("note.txt");
         fs::write(&agent_a_note, b"v2 from agent a\n").expect("写入 agent-a/note.txt 失败");
-        events_a
-            .lock()
-            .unwrap()
-            .push_back(PairAgentEvent::FileWritten(agent_a_note));
+        {
+            let mut q = events_a.lock().unwrap();
+            // 同时排队一条原本在 Active 态会触发对端 Steering 转发的 `[PROPOSAL]` 与一条文件写入事件。
+            q.push_back(PairAgentEvent::MessageChunk(
+                "[PROPOSAL] Refactor router before finish\n".to_owned(),
+            ));
+            q.push_back(PairAgentEvent::FileWritten(agent_a_note));
+        }
 
         let task_id = 42_u64;
         let mut running = HashMap::new();
@@ -734,7 +752,8 @@ mod runtime_finish_regression_tests {
         let mut known_repo_roots = Vec::new();
         let wake_pending = Arc::new(AtomicBool::new(true));
 
-        // 连续 WakePoll 后紧跟 RequestFinish：合并 WakePoll 并在 RequestFinish 之前冲刷 poll！
+        // 连续 WakePoll 后紧跟 RequestFinish：绝不在 Active 态预轮询（避免转发 [PROPOSAL]），
+        // 由 request_finish 在 Finishing 态排空并把 dev_paths_changed 回传至 UI。
         cmd_tx.send(PairCommand::WakePoll).unwrap();
         cmd_tx
             .send(PairCommand::RequestFinish {
@@ -755,6 +774,12 @@ mod runtime_finish_regression_tests {
             &wake_pending,
         );
         assert!(!stopped);
+
+        assert!(
+            steers_b.lock().unwrap().is_empty(),
+            "Queued WakePoll + RequestFinish must NOT relay pending [PROPOSAL] steer to peer B: {:?}",
+            steers_b.lock().unwrap()
+        );
 
         let messages: Vec<PairUiMessage> = ui_rx.try_iter().collect();
         let updated_idx = messages.iter().position(|msg| {
@@ -785,6 +810,30 @@ mod runtime_finish_regression_tests {
             updated_idx.unwrap() < finish_idx.unwrap(),
             "Updated(dev_paths_changed) must arrive before FinishReady"
         );
+
+        let finish_snap = messages
+            .iter()
+            .find_map(|msg| match msg {
+                PairUiMessage::FinishReady { snapshot, .. } => Some(snapshot.as_ref()),
+                _ => None,
+            })
+            .expect("FinishReady snapshot expected");
+        assert!(
+            finish_snap.timeline.iter().any(|e| matches!(
+                e.kind,
+                TimelineEventKind::ThoughtUpdate {
+                    intent: Some(PeerIntentKind::Proposal)
+                }
+            )),
+            "Pending [PROPOSAL] should still be recorded in timeline"
+        );
+        assert!(
+            !finish_snap
+                .timeline
+                .iter()
+                .any(|e| matches!(e.kind, TimelineEventKind::PeerSteerRelayed { .. })),
+            "No PeerSteerRelayed entry should be emitted during RequestFinish"
+        );
     }
 
     #[test]
@@ -804,6 +853,7 @@ mod runtime_finish_regression_tests {
             "feat/cancel-write",
             &[("late.txt", b"before\n")],
             Arc::clone(&events_a),
+            Arc::new(Mutex::new(Vec::new())),
             true,
             Some(on_cancel),
         );
@@ -876,6 +926,7 @@ mod runtime_finish_regression_tests {
             "feat/finish-err",
             &[("blocked.txt", b"orig\n")],
             Arc::clone(&events_a),
+            Arc::new(Mutex::new(Vec::new())),
             false,
             None,
         );

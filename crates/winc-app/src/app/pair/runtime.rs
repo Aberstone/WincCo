@@ -455,9 +455,11 @@ fn run_worker(
     }
 }
 
-/// 轮询所有处于 `Active` 状态的会话，并在轮询前清除合并唤醒标志以避免丢失轮询期间新到达的事件。
+/// 轮询所有处于 `Active` 状态的会话（可跳过即将进入收尾或中止的目标任务），
+/// 并在轮询前清除合并唤醒标志以避免丢失轮询期间新到达的事件。
 fn poll_all_active(
     running: &mut HashMap<u64, RunningPair>,
+    exclude_task_id: Option<u64>,
     wake_pending: &AtomicBool,
     ui_tx: &Sender<PairUiMessage>,
     proxy: &Option<WindowProxy>,
@@ -465,7 +467,9 @@ fn poll_all_active(
     wake_pending.swap(false, Ordering::AcqRel);
     let active_ids: Vec<u64> = running
         .iter()
-        .filter(|(_, a)| a.session.state() == PairSessionState::Active)
+        .filter(|(id, a)| {
+            a.session.state() == PairSessionState::Active && exclude_task_id != Some(**id)
+        })
         .map(|(id, _)| *id)
         .collect();
     for task_id in active_ids {
@@ -475,8 +479,10 @@ fn poll_all_active(
     }
 }
 
-/// 排空通道中所有已就绪指令：合并连续 `WakePoll`，但在任意非 `WakePoll` 状态指令执行前
-/// 先冲刷挂起的轮询（保证 `dev_paths_changed` 不会因重排被 `RequestFinish` 等指令吞掉）。
+/// 排空通道中所有已就绪指令：合并连续 `WakePoll`，在非 `WakePoll` 状态指令执行前冲刷
+/// 其他任务的挂起轮询；对即将执行 `RequestFinish` / `Abort` 的目标任务不执行 `Active` 态预轮询，
+/// 防止在收尾前向对端转发待处理 `[PROPOSAL]` Steering，同时由 `request_finish` 在 `Finishing` 态
+/// 排空并回传所有 `dev_paths_changed`。
 ///
 /// 返回 `true` 表示收到 `PairCommand::Shutdown`，调用方应退出工作循环。
 #[allow(clippy::too_many_arguments)]
@@ -506,7 +512,13 @@ pub(super) fn drain_worker_batch(
             continue;
         }
         if pending_poll && !matches!(cmd, PairCommand::Shutdown) {
-            poll_all_active(running, wake_pending, ui_tx, proxy);
+            let exclude_task_id = match &cmd {
+                PairCommand::RequestFinish { task_id, .. } | PairCommand::Abort { task_id, .. } => {
+                    Some(*task_id)
+                }
+                _ => None,
+            };
+            poll_all_active(running, exclude_task_id, wake_pending, ui_tx, proxy);
             pending_poll = false;
         }
         match cmd {
@@ -875,7 +887,7 @@ pub(super) fn drain_worker_batch(
         next_cmd = cmd_rx.try_recv().ok();
     }
 
-    poll_all_active(running, wake_pending, ui_tx, proxy);
+    poll_all_active(running, None, wake_pending, ui_tx, proxy);
     false
 }
 
@@ -901,8 +913,9 @@ fn collect_finish_dev_paths(active: &mut RunningPair, prev_timeline: usize) -> V
     dev_paths_changed
 }
 
-/// 处理 `PairCommand::RequestFinish`：先拉取最新同步路径，再执行收尾收敛；
-/// 无论成功还是失败，均将实际修改的 `dev-worktree/` 路径回传给编辑器重读，且失败时绝不推送 `Finishing` 状态。
+/// 处理 `PairCommand::RequestFinish`：直接进入 `PairSession::request_finish`（立即切入 `Finishing`
+/// 以禁止对端转发，随后取消回合、排空事件并收敛三目录），并将所有实际写入/删除 `dev-worktree/` 的路径
+/// 回传给编辑器重读；失败时一律回退至 `Active` 并清除陈旧预览。
 fn handle_request_finish(
     task_id: u64,
     test_command: Option<&str>,
@@ -910,9 +923,6 @@ fn handle_request_finish(
     ui_tx: &Sender<PairUiMessage>,
     proxy: &Option<WindowProxy>,
 ) {
-    if active.session.state() == PairSessionState::Active {
-        poll_active_session(task_id, active, ui_tx, proxy);
-    }
     let prev_state = active.session.state();
     let prev_timeline = active.session.timeline().len();
     match active.session.request_finish(test_command) {
