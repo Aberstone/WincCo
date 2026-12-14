@@ -1,8 +1,10 @@
-//! 进程启动、Windows 进程树清理、标准错误尾部缓冲、工作区路径隔离与版本/可执行文件解析。
+//! 进程启动、跨平台进程树清理、标准错误尾部缓冲、工作区路径隔离与版本/可执行文件解析。
 //!
-//! Windows 上子进程以 `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` 启动并绑定到
-//! `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 作业对象；主动终止时还会尝试调用 `taskkill /PID <pid> /T /F`
-//! 并终止整个作业对象，确保 `.cmd` 或 Node 包装脚本派生的子进程不会被孤立残留。
+//! - Windows 上子进程以 `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` 启动并绑定到
+//!   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 作业对象；主动终止时还会尝试调用 `taskkill /PID <pid> /T /F`
+//!   并终止整个作业对象，确保 `.cmd` 或 Node 包装脚本派生的子进程不会被孤立残留。
+//! - Unix / macOS 上子进程以独立进程组（`process_group(0)`）启动，终止时向 `-pgid` 发送
+//!   `SIGKILL` 并轮询 `kill(-pgid, 0)` 直到返回 `ESRCH`，确保孙进程树全部退出后再返回。
 
 use std::collections::BTreeMap;
 #[cfg(windows)]
@@ -168,12 +170,17 @@ impl ManagedProcess {
         }
     }
 
-    /// 终止子进程及其整个进程树，并同步等待直属子进程退出及 Windows 作业对象内所有活动进程归零。
+    /// 终止子进程及其整个进程树，并同步等待直属子进程及全部后代进程彻底退出。
     ///
-    /// 在 Windows 上，`TerminateJobObject` 属于异步内核操作；轮询 `QueryInformationJobObject`
-    /// 直到 `ActiveProcesses == 0` 可保证所有后代进程（如 `cmd.exe`、`node.exe`、`codex.exe`、
-    /// `agy.exe`、终端工具）彻底释放 `cwd` 目录句柄，避免紧随其后的目录清理触发 `os error 32`。
+    /// - Windows 上 `TerminateJobObject` 属于异步内核操作；轮询 `QueryInformationJobObject`
+    ///   直到 `ActiveProcesses == 0` 可保证所有后代进程（如 `cmd.exe`、`node.exe`、`codex.exe`、
+    ///   `agy.exe`、终端工具）彻底释放 `cwd` 目录句柄，避免紧随其后的目录清理触发 `os error 32`。
+    /// - Unix / macOS 上向独立进程组 `-pgid` 发送 `SIGKILL` 并回收直属子进程后，轮询
+    ///   `kill(-pgid, 0)` 直到返回 `ESRCH`，确保组内所有孙进程彻底退出后再清理目录。
     pub(crate) fn kill_and_wait(&mut self, timeout: Duration) {
+        #[cfg(unix)]
+        let group = libc::pid_t::try_from(self.child.id()).ok();
+
         self.kill();
         let deadline = Instant::now() + timeout;
 
@@ -191,6 +198,11 @@ impl ManagedProcess {
 
         #[cfg(windows)]
         wait_job_empty(self.job.as_ref(), deadline);
+
+        #[cfg(unix)]
+        if let Some(pgid) = group {
+            wait_process_group_empty(pgid, deadline);
+        }
     }
 }
 
@@ -257,19 +269,18 @@ pub(crate) fn run_command_with_timeout(
             break status;
         }
         if Instant::now() >= deadline {
-            kill_child_and_job(&mut child, {
-                #[cfg(windows)]
-                {
-                    job.as_ref()
-                }
-                #[cfg(not(windows))]
-                {
-                    ()
-                }
-            });
             #[cfg(windows)]
-            drop(job);
+            {
+                kill_child_and_job(&mut child, job.as_ref());
+                drop(job);
+            }
+            #[cfg(not(windows))]
+            kill_child_process_group(&mut child);
             let _ = child.wait();
+            #[cfg(unix)]
+            if let Ok(pgid) = libc::pid_t::try_from(child.id()) {
+                wait_process_group_empty(pgid, Instant::now() + Duration::from_secs(1));
+            }
             return Err(AgentError::Timeout(format!(
                 "命令 {:?} {:?} 执行超过 {}s",
                 program,
@@ -280,11 +291,17 @@ pub(crate) fn run_command_with_timeout(
         std::thread::sleep(Duration::from_millis(15));
     };
 
-    // 在接收管道读线程结果之前先终止并关闭作业对象，确保继承了管道写端的派生孙进程立刻关闭句柄，避免永久阻塞。
+    // 在接收管道读线程结果之前先终止并清理进程树，确保继承了管道写端的派生孙进程立刻关闭句柄，避免永久阻塞。
     #[cfg(windows)]
     {
         let _ = terminate_job(job.as_ref());
         drop(job);
+    }
+    #[cfg(unix)]
+    if let Ok(group) = libc::pid_t::try_from(child.id())
+        && may_signal_group(group, true)
+    {
+        terminate_unix_process_group(group);
     }
 
     let mut combined = Vec::new();
@@ -338,19 +355,18 @@ pub(crate) fn run_command_capture_streams(
             break status;
         }
         if Instant::now() >= deadline {
-            kill_child_and_job(&mut child, {
-                #[cfg(windows)]
-                {
-                    job.as_ref()
-                }
-                #[cfg(not(windows))]
-                {
-                    ()
-                }
-            });
             #[cfg(windows)]
-            drop(job);
+            {
+                kill_child_and_job(&mut child, job.as_ref());
+                drop(job);
+            }
+            #[cfg(not(windows))]
+            kill_child_process_group(&mut child);
             let _ = child.wait();
+            #[cfg(unix)]
+            if let Ok(pgid) = libc::pid_t::try_from(child.id()) {
+                wait_process_group_empty(pgid, Instant::now() + Duration::from_secs(1));
+            }
             return Err(AgentError::Timeout(format!(
                 "命令 {:?} {:?} 执行超过 {}s",
                 program,
@@ -361,11 +377,17 @@ pub(crate) fn run_command_capture_streams(
         std::thread::sleep(Duration::from_millis(15));
     };
 
-    // 在接收管道读线程结果之前先终止并关闭作业对象，确保继承了管道写端的派生孙进程立刻关闭句柄，避免永久阻塞。
+    // 在接收管道读线程结果之前先终止并清理进程树，确保继承了管道写端的派生孙进程立刻关闭句柄，避免永久阻塞。
     #[cfg(windows)]
     {
         let _ = terminate_job(job.as_ref());
         drop(job);
+    }
+    #[cfg(unix)]
+    if let Ok(group) = libc::pid_t::try_from(child.id())
+        && may_signal_group(group, true)
+    {
+        terminate_unix_process_group(group);
     }
 
     let stdout = stdout_rx
@@ -465,9 +487,44 @@ fn kill_child_and_job(child: &mut Child, job: Option<&std::os::windows::io::Owne
     let _ = child.kill();
 }
 
+#[cfg(unix)]
+#[allow(unsafe_code, reason = "通过 Unix 进程组向组内残留孙进程发送 SIGKILL")]
+fn terminate_unix_process_group(group: libc::pid_t) {
+    // SAFETY: 负 PID 指向已创建的独立进程组，`kill` 仅发送信号，不访问调用方内存。
+    unsafe { libc::kill(-group, libc::SIGKILL) };
+}
+
+/// 轮询 Unix 独立进程组 `-pgid` 是否已经全部退出（`kill(-pgid, 0)` 返回 `ESRCH`），直至归零或超过 `deadline`。
+#[cfg(unix)]
+#[allow(
+    unsafe_code,
+    reason = "通过 libc::kill(-pgid, 0) 检测独立进程组内是否仍有存活后代进程"
+)]
+fn wait_process_group_empty(group: libc::pid_t, deadline: Instant) {
+    if group <= 0 {
+        return;
+    }
+    loop {
+        // SAFETY: 信号 0 不向进程发送实际信号，仅探测进程组 `-group` 是否存在存活进程。
+        let rc = unsafe { libc::kill(-group, 0) };
+        if rc == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            return;
+        }
+        if Instant::now() >= deadline {
+            return;
+        }
+        // 若仍有后代进程存活，补发一次 SIGKILL 后短暂退避等待内核回收。
+        if rc == 0 {
+            // SAFETY: 负 PID 指向独立进程组，仅发送 SIGKILL。
+            unsafe { libc::kill(-group, libc::SIGKILL) };
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[cfg(not(windows))]
 #[allow(unsafe_code, reason = "超时后通过进程组终止探测子进程")]
-fn kill_child_and_job(child: &mut Child, _job: ()) {
+fn kill_child_process_group(child: &mut Child) {
     if let Ok(group) = libc::pid_t::try_from(child.id()) {
         // SAFETY: 负 PID 指向独立进程组。
         unsafe { libc::kill(-group, libc::SIGKILL) };
@@ -657,35 +714,76 @@ pub fn resolve_confined_path(
     Ok(resolved)
 }
 
-/// 对可能尚未存在的路径执行规范化：已存在前缀做真实路径解析，未存在后缀做词法规约。
+/// 对可能尚未存在或包含符号链接（如 macOS `/var` -> `/private/var`、`/tmp` -> `/private/tmp`）
+/// 的路径执行逐段规范化：已存在前缀与符号链接（含悬空符号链接）均按真实目标展开，未存在后缀做词法规约。
 fn canonicalize_with_nonexistent_tail(path: &Path) -> Result<PathBuf, AgentError> {
-    let mut existing = path.to_path_buf();
-    let mut tail_parts: Vec<std::ffi::OsString> = Vec::new();
+    resolve_components_with_symlinks(path, 0)
+}
 
-    while !existing.exists() {
-        let Some(name) = existing.file_name() else {
-            break;
-        };
-        tail_parts.push(name.to_os_string());
-        if !existing.pop() {
-            break;
+/// 递归解析路径组件与符号链接（限制最大展开深度以防止循环符号链接死循环）。
+fn resolve_components_with_symlinks(path: &Path, depth: usize) -> Result<PathBuf, AgentError> {
+    const MAX_SYMLINK_DEPTH: usize = 40;
+    if depth > MAX_SYMLINK_DEPTH {
+        return Err(AgentError::InvalidConfig(format!(
+            "路径 {:?} 符号链接层级过深，已拒绝访问",
+            path
+        )));
+    }
+
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(prefix) => cur.push(prefix.as_os_str()),
+            Component::RootDir => cur.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if cur.exists() {
+                    cur = canonicalize_strip_verbatim(&cur).map_err(|err| {
+                        AgentError::InvalidConfig(format!("无法解析路径 {:?}：{err}", cur))
+                    })?;
+                }
+                if !matches!(
+                    cur.components().next_back(),
+                    None | Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    cur.pop();
+                }
+            }
+            Component::Normal(part) => {
+                cur.push(part);
+                if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                    if meta.file_type().is_symlink() {
+                        if cur.exists() {
+                            cur = canonicalize_strip_verbatim(&cur).map_err(|err| {
+                                AgentError::InvalidConfig(format!("无法解析路径 {:?}：{err}", cur))
+                            })?;
+                        } else {
+                            // 悬空符号链接也必须解析其目标，防止通过尚未创建的目标绕过工作区隔离。
+                            let target = std::fs::read_link(&cur).map_err(|err| {
+                                AgentError::InvalidConfig(format!(
+                                    "无法读取符号链接 {:?}：{err}",
+                                    cur
+                                ))
+                            })?;
+                            let expanded = if target.is_absolute() {
+                                target
+                            } else {
+                                cur.parent()
+                                    .map_or_else(|| target.clone(), |p| p.join(&target))
+                            };
+                            cur = resolve_components_with_symlinks(&expanded, depth + 1)?;
+                        }
+                    } else if cur.exists() {
+                        cur = canonicalize_strip_verbatim(&cur).map_err(|err| {
+                            AgentError::InvalidConfig(format!("无法解析路径 {:?}：{err}", cur))
+                        })?;
+                    }
+                }
+            }
         }
     }
 
-    let mut base = if existing.exists() {
-        canonicalize_strip_verbatim(&existing).map_err(|err| {
-            AgentError::InvalidConfig(format!("无法解析路径 {:?}：{err}", existing))
-        })?
-    } else {
-        strip_verbatim_prefix(&existing)
-    };
-
-    tail_parts.reverse();
-    for part in tail_parts {
-        base.push(part);
-    }
-
-    Ok(normalize_lexical(&base))
+    Ok(normalize_lexical(&cur))
 }
 
 /// 词法规约 `.` 与 `..` 组件（不触发磁盘访问）。

@@ -2,9 +2,11 @@
 //!
 //! 参照 `OrchestratorInc/agent-orchestrator` 的 `agyacp` 与 `chatdriver/acp` 生产设计实现：
 //! - 二进制解析顺序：`program_override`（不存在直接报错，绝不静默回退）→ `agy.exe`/`agy`
-//!   （`PATH` 或 `%LOCALAPPDATA%\agy\bin\agy.exe`）：当 `agy --version >= 1.5.4` 时直接启动
+//!   （`PATH` 或平台常见安装路径，如 Windows 的 `%LOCALAPPDATA%\agy\bin\agy.exe`、macOS / Unix 的
+//!   `$HOME/.local/bin/agy`、`$HOME/.antigravity/bin/agy`、`/Applications/Antigravity.app/...`、
+//!   `/opt/homebrew/bin/agy`、`/usr/local/bin/agy`）：当 `agy --version >= 1.5.4` 时直接启动
 //!   `agy acp --app-data-dir antigravity-acp`（若设置了 `GEMINI_HOME`，追加 `--gemini-dir`）；
-//!   更旧版本或无 `agy` 时回退到同目录或 `PATH` 下的 `agy_acp_server`，并自动设置
+//!   更旧版本或无 `agy` 时回退到同目录、`PATH` 或平台常见安装目录下的 `agy_acp_server`，并自动设置
 //!   `ANTIGRAVITY_HARNESS_PATH`（若真实二进制同目录存在 `localharness_external`）。
 //! - 始终设置 `AGY_ACP_DISABLE_WORKSPACE_TRUST=1`（除非调用方显式覆写），避免自动化会话卡在工作区信任提示。
 //! - 绝不对 `agy acp` 调用 ACP `authenticate`（复用了本机 CLI 登录态，调用会触发浏览器登录流）。
@@ -219,7 +221,16 @@ pub fn resolve_agy_launch(
     #[cfg(not(windows))]
     let server_names = ["agy_acp_server", "agy_acp_server.par"];
 
-    if let Some(server) = find_in_path(&server_names, &launch_env) {
+    if let Some(server) = find_in_path(&server_names, &launch_env).or_else(|| {
+        #[cfg(not(windows))]
+        {
+            find_unix_agy_binary_fallback(&server_names, &launch_env)
+        }
+        #[cfg(windows)]
+        {
+            None
+        }
+    }) {
         maybe_inject_harness_path(&server, &mut launch_env);
         return Ok(AgyLaunchTarget {
             program: server,
@@ -301,9 +312,31 @@ pub fn probe_agy_signed_in(
     }
 }
 
-/// 默认 `agy` 可执行路径缓存，键为 `(PATH, LOCALAPPDATA)`，命中前校验文件仍存在。
-fn agy_cli_cache() -> &'static Mutex<HashMap<(String, String), PathBuf>> {
-    static CACHE: OnceLock<Mutex<HashMap<(String, String), PathBuf>>> = OnceLock::new();
+/// 默认 `agy` 可执行路径缓存键，覆盖 Windows 与 Unix / macOS 的搜索环境变量。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct AgyBinaryKey {
+    path: String,
+    #[cfg(windows)]
+    local_app_data: String,
+    #[cfg(not(windows))]
+    home: String,
+}
+
+impl AgyBinaryKey {
+    fn from_env(env: &[(String, String)]) -> Self {
+        Self {
+            path: effective_env(env, "PATH").unwrap_or_default(),
+            #[cfg(windows)]
+            local_app_data: effective_env(env, "LOCALAPPDATA").unwrap_or_default(),
+            #[cfg(not(windows))]
+            home: effective_env(env, "HOME").unwrap_or_default(),
+        }
+    }
+}
+
+/// 默认 `agy` 可执行路径缓存，按当前搜索环境变量索引，命中前校验文件仍可执行。
+fn agy_cli_cache() -> &'static Mutex<HashMap<AgyBinaryKey, PathBuf>> {
+    static CACHE: OnceLock<Mutex<HashMap<AgyBinaryKey, PathBuf>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -314,10 +347,7 @@ fn agy_version_cache() -> &'static Mutex<HashMap<BinaryFingerprint, SemVer>> {
 }
 
 fn find_agy_cli(env: &[(String, String)]) -> Option<PathBuf> {
-    let cache_key = (
-        effective_env(env, "PATH").unwrap_or_default(),
-        effective_env(env, "LOCALAPPDATA").unwrap_or_default(),
-    );
+    let cache_key = AgyBinaryKey::from_env(env);
     if let Ok(guard) = agy_cli_cache().lock()
         && let Some(cached) = guard.get(&cache_key)
         && is_executable_file(cached)
@@ -345,6 +375,11 @@ fn find_agy_cli(env: &[(String, String)]) -> Option<PathBuf> {
         }
     }
 
+    #[cfg(not(windows))]
+    if resolved.is_none() {
+        resolved = find_unix_agy_binary_fallback(&names, env);
+    }
+
     if let Some(ref found) = resolved
         && let Ok(mut guard) = agy_cli_cache().lock()
     {
@@ -352,6 +387,33 @@ fn find_agy_cli(env: &[(String, String)]) -> Option<PathBuf> {
     }
 
     resolved
+}
+
+/// 在 Unix / macOS 的常见安装位置中回退查找 `agy` 或 `agy_acp_server` 可执行文件。
+#[cfg(not(windows))]
+fn find_unix_agy_binary_fallback(names: &[&str], env: &[(String, String)]) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(home) = effective_env(env, "HOME").filter(|s| !s.trim().is_empty()) {
+        let home_dir = PathBuf::from(home);
+        dirs.push(home_dir.join(".local/bin"));
+        dirs.push(home_dir.join(".antigravity/bin"));
+        dirs.push(home_dir.join("Applications/Antigravity.app/Contents/Resources/app/bin"));
+    }
+    dirs.push(PathBuf::from(
+        "/Applications/Antigravity.app/Contents/Resources/app/bin",
+    ));
+    dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    dirs.push(PathBuf::from("/usr/local/bin"));
+
+    for dir in dirs {
+        for name in names {
+            let candidate = dir.join(name);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 fn find_sibling_acp_server(cli_binary: &Path) -> Option<PathBuf> {

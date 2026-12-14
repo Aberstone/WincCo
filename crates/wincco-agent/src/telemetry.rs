@@ -289,7 +289,7 @@ fn query_codex_telemetry_inner(
     }
 
     rpc.close_write();
-    process.kill();
+    process.kill_and_wait(Duration::from_secs(1));
 
     HarnessTelemetry {
         kind: AgentKind::Codex,
@@ -1044,10 +1044,18 @@ fn parse_json_payload(stdout: &str) -> Option<Json> {
 
 /// 尽力从 `~/.gemini` 中的非敏感账号元数据文件读取邮箱（不读取任何令牌或密钥）。
 fn read_gemini_account_email(env: &[(String, String)]) -> Option<String> {
+    #[cfg(windows)]
     let home = effective_env(env, "USERPROFILE")
-        .or_else(|| effective_env(env, "HOME"))
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| effective_env(env, "HOME").filter(|s| !s.trim().is_empty()))
+        .map(std::path::PathBuf::from)?;
+    #[cfg(not(windows))]
+    let home = effective_env(env, "HOME")
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| effective_env(env, "USERPROFILE").filter(|s| !s.trim().is_empty()))
         .map(std::path::PathBuf::from)?;
     let gemini_dir = effective_env(env, "GEMINI_HOME")
+        .filter(|s| !s.trim().is_empty())
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| home.join(".gemini"));
     let accounts_path = gemini_dir.join("google_accounts.json");
@@ -1412,5 +1420,47 @@ mod tests {
         assert!(!standard.is_default);
         assert!(standard.service_tiers.is_empty());
         assert_eq!(standard.fast_tier(), None);
+    }
+
+    #[test]
+    fn reads_gemini_account_email_from_home_and_gemini_home() {
+        let base = std::env::temp_dir().join(format!(
+            "wincco-telemetry-gemini-email-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let default_gemini = base.join("home").join(".gemini");
+        let custom_gemini = base.join("custom-gemini");
+        std::fs::create_dir_all(&default_gemini).unwrap();
+        std::fs::create_dir_all(&custom_gemini).unwrap();
+        std::fs::write(
+            default_gemini.join("google_accounts.json"),
+            r#"{"active": "home-user@example.com"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            custom_gemini.join("google_accounts.json"),
+            r#"{"active": "custom-user@example.com"}"#,
+        )
+        .unwrap();
+
+        let home_str = base.join("home").to_string_lossy().into_owned();
+        let custom_str = custom_gemini.to_string_lossy().into_owned();
+
+        let from_home = read_gemini_account_email(&[
+            ("HOME".into(), home_str.clone()),
+            ("USERPROFILE".into(), home_str.clone()),
+            ("GEMINI_HOME".into(), String::new()),
+        ]);
+        assert_eq!(from_home.as_deref(), Some("home-user@example.com"));
+
+        let from_custom = read_gemini_account_email(&[
+            ("HOME".into(), home_str.clone()),
+            ("USERPROFILE".into(), home_str),
+            ("GEMINI_HOME".into(), custom_str),
+        ]);
+        assert_eq!(from_custom.as_deref(), Some("custom-user@example.com"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -1,9 +1,10 @@
 //! Codex `app-server` 后端驱动。
 //!
 //! 参照 `OrchestratorInc/agent-orchestrator` 的 `codexappserver` 生产设计实现：
-//! - 二进制解析顺序：`program_override`（不存在直接报错，绝不静默回退）→ `PATH`（优先 `codex.exe` /
-//!   `codex.cmd`）→ Windows 常见安装路径（`%LOCALAPPDATA%\pnpm\bin\codex.cmd`、
-//!   `%APPDATA%\npm\codex.cmd`）。
+//! - 二进制解析顺序：`program_override`（不存在直接报错，绝不静默回退）→ `PATH`（Windows 优先
+//!   `codex.exe` / `codex.cmd`，Unix / macOS 查找 `codex`）→ 平台常见安装路径（Windows 的
+//!   `%LOCALAPPDATA%\pnpm\bin\codex.cmd`、`%APPDATA%\npm\codex.cmd`；macOS / Unix 的 Homebrew、
+//!   `/usr/local/bin`、`$HOME/.local/bin`、pnpm、Volta、npm-global、Bun 与 NVM 节点目录）。
 //! - 版本校验：`codex --version` 至少为 `0.146.0`。
 //! - 传输协议：启动 `<codex> app-server --stdio`，采用无 `"jsonrpc"` 字段的 `NDJSON` 帧。
 //! - 工作区隔离：始终以 `sandbox = "workspace-write"`、`approvalPolicy = "never"` 启动线程，
@@ -67,10 +68,51 @@ impl AgentDriver for CodexDriver {
     }
 }
 
-type CodexBinaryKey = (String, String, String);
+/// 默认 `codex` 可执行路径缓存键，覆盖 Windows 与 Unix / macOS 的搜索环境变量。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CodexBinaryKey {
+    path: String,
+    #[cfg(windows)]
+    local_app_data: String,
+    #[cfg(windows)]
+    app_data: String,
+    #[cfg(not(windows))]
+    home: String,
+    #[cfg(not(windows))]
+    pnpm_home: String,
+    #[cfg(not(windows))]
+    volta_home: String,
+    #[cfg(not(windows))]
+    nvm_bin: String,
+    #[cfg(not(windows))]
+    nvm_dir: String,
+}
+
+impl CodexBinaryKey {
+    fn from_env(env: &[(String, String)]) -> Self {
+        Self {
+            path: effective_env(env, "PATH").unwrap_or_default(),
+            #[cfg(windows)]
+            local_app_data: effective_env(env, "LOCALAPPDATA").unwrap_or_default(),
+            #[cfg(windows)]
+            app_data: effective_env(env, "APPDATA").unwrap_or_default(),
+            #[cfg(not(windows))]
+            home: effective_env(env, "HOME").unwrap_or_default(),
+            #[cfg(not(windows))]
+            pnpm_home: effective_env(env, "PNPM_HOME").unwrap_or_default(),
+            #[cfg(not(windows))]
+            volta_home: effective_env(env, "VOLTA_HOME").unwrap_or_default(),
+            #[cfg(not(windows))]
+            nvm_bin: effective_env(env, "NVM_BIN").unwrap_or_default(),
+            #[cfg(not(windows))]
+            nvm_dir: effective_env(env, "NVM_DIR").unwrap_or_default(),
+        }
+    }
+}
+
 type CodexVersionEntry = (Option<SemVer>, String);
 
-/// 默认 `codex` 可执行路径缓存，键为 `(PATH, LOCALAPPDATA, APPDATA)`，命中前重新校验文件仍存在。
+/// 默认 `codex` 可执行路径缓存，按当前搜索环境变量索引，命中前重新校验文件仍可执行。
 fn codex_binary_cache() -> &'static Mutex<HashMap<CodexBinaryKey, PathBuf>> {
     static CACHE: OnceLock<Mutex<HashMap<CodexBinaryKey, PathBuf>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -84,8 +126,8 @@ fn codex_version_cache() -> &'static Mutex<HashMap<BinaryFingerprint, CodexVersi
 
 /// 解析 Codex 可执行文件路径。
 ///
-/// 顺序为：`program_override`（显式存在性检查，不回退）→ 进程内缓存 → `PATH`（`codex.exe`、`codex.cmd`、
-/// `codex`）→ Windows 默认 pnpm/npm 全局目录。
+/// 顺序为：`program_override`（显式存在性检查，不回退）→ 进程内缓存 → `PATH`（Windows 上优先
+/// `codex.exe` / `codex.cmd`，Unix / macOS 上查找 `codex`）→ 平台默认安装目录。
 ///
 /// # Errors
 ///
@@ -98,11 +140,7 @@ pub fn resolve_codex_binary(
         return validate_program_override(override_path);
     }
 
-    let cache_key = (
-        effective_env(env, "PATH").unwrap_or_default(),
-        effective_env(env, "LOCALAPPDATA").unwrap_or_default(),
-        effective_env(env, "APPDATA").unwrap_or_default(),
-    );
+    let cache_key = CodexBinaryKey::from_env(env);
     if let Ok(guard) = codex_binary_cache().lock()
         && let Some(cached) = guard.get(&cache_key)
         && is_executable_file(cached)
@@ -138,6 +176,11 @@ pub fn resolve_codex_binary(
         }
     }
 
+    #[cfg(not(windows))]
+    if resolved.is_none() {
+        resolved = find_unix_codex_fallback(env);
+    }
+
     if let Some(found) = resolved {
         if let Ok(mut guard) = codex_binary_cache().lock() {
             guard.insert(cache_key, found.clone());
@@ -146,8 +189,66 @@ pub fn resolve_codex_binary(
     }
 
     Err(AgentError::BinaryNotFound(
-        "未在 PATH 或默认 pnpm/npm 目录中找到 codex 可执行文件".into(),
+        "未在 PATH 或常见安装目录中找到 codex 可执行文件".into(),
     ))
+}
+
+/// 在 Unix / macOS 的标准包管理器与版本管理器安装路径中回退查找 `codex` 可执行文件。
+#[cfg(not(windows))]
+fn find_unix_codex_fallback(env: &[(String, String)]) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    if let Some(pnpm_home) = effective_env(env, "PNPM_HOME").filter(|s| !s.trim().is_empty()) {
+        let base = PathBuf::from(pnpm_home);
+        candidates.push(base.join("codex"));
+        candidates.push(base.join("bin").join("codex"));
+    }
+    if let Some(volta_home) = effective_env(env, "VOLTA_HOME").filter(|s| !s.trim().is_empty()) {
+        candidates.push(PathBuf::from(volta_home).join("bin").join("codex"));
+    }
+    if let Some(nvm_bin) = effective_env(env, "NVM_BIN").filter(|s| !s.trim().is_empty()) {
+        candidates.push(PathBuf::from(nvm_bin).join("codex"));
+    }
+
+    let home = effective_env(env, "HOME")
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    if let Some(ref home_dir) = home {
+        candidates.push(home_dir.join(".local/bin/codex"));
+        candidates.push(home_dir.join("Library/pnpm/codex"));
+        candidates.push(home_dir.join("Library/pnpm/bin/codex"));
+        candidates.push(home_dir.join(".volta/bin/codex"));
+        candidates.push(home_dir.join(".npm-global/bin/codex"));
+        candidates.push(home_dir.join(".bun/bin/codex"));
+    }
+
+    let nvm_root = effective_env(env, "NVM_DIR")
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|h| h.join(".nvm")));
+    if let Some(nvm_dir) = nvm_root {
+        let versions_dir = nvm_dir.join("versions/node");
+        if let Ok(entries) = std::fs::read_dir(versions_dir) {
+            let mut version_dirs: Vec<(Option<SemVer>, String, PathBuf)> = entries
+                .flatten()
+                .map(|entry| {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let ver = SemVer::parse_from_output(&name);
+                    (ver, name, entry.path().join("bin/codex"))
+                })
+                .collect();
+            // 优先检查较高版本的 Node 安装目录。
+            version_dirs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+            for (_, _, path) in version_dirs {
+                candidates.push(path);
+            }
+        }
+    }
+
+    candidates.push(PathBuf::from("/opt/homebrew/bin/codex"));
+    candidates.push(PathBuf::from("/usr/local/bin/codex"));
+
+    candidates.into_iter().find(|p| is_executable_file(p))
 }
 
 /// 探测本机 Codex 安装状态与版本兼容性（要求 `>= 0.146.0`）。
