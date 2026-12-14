@@ -708,6 +708,21 @@ impl App {
             return Target::TerminalListEdge(group);
         }
         if y < TOP_BAR_END {
+            // 结对顶栏伙伴胶囊与结对面板顶栏标签/按钮归客户区控件，不得触发标题栏拖动。
+            if self.pair_active()
+                && self
+                    .pair
+                    .top_bar_pills
+                    .iter()
+                    .any(|(r, _)| r.contains(x, y))
+            {
+                return Target::Blocked;
+            }
+            if self.pair_panel_shown()
+                && crate::app::pair::PairState::hit_index_in(&self.pair.panel_hits, x, y).is_some()
+            {
+                return Target::Blocked;
+            }
             // 前台以外窗格的标签栏控件：按下时先切换到该窗格（见 `on_mouse_down`）。
             if self.background_tab_controls().any(|r| r.contains(x, y)) {
                 return Target::Blocked;

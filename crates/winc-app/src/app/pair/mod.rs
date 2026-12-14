@@ -1310,7 +1310,8 @@ impl App {
     fn ensure_pair_runtime(&mut self) -> &PairRuntimeHandle {
         if self.pair.runtime.is_none() {
             let proxy = self.link.proxy.clone();
-            self.pair.runtime = Some(PairRuntimeHandle::spawn(proxy));
+            let shell = self.format.formatter.shell().clone();
+            self.pair.runtime = Some(PairRuntimeHandle::spawn(proxy, shell));
         }
         self.pair.runtime.as_ref().expect("刚初始化")
     }
@@ -2005,12 +2006,16 @@ impl App {
 
     /// 判断是否仍有打开的标签或当前工作区指向 `dev_worktree` 内部：若为真，则交付或取消时必须保留
     /// `dev-worktree/` 并写入 `.winc-pair-retired` 墓碑，绝不破坏已打开的标签页。
+    ///
+    /// 在 macOS 上会先按最深已存在祖先规范化符号链接（如 `/var` → `/private/var`），并在
+    /// Windows 与 macOS 上按默认大小写不敏感文件系统语义比较路径。
     #[must_use]
     pub(crate) fn pair_should_keep_dev_worktree(&self, dev_worktree: &Path) -> bool {
         let norm = |p: &Path| {
-            let s = p.to_string_lossy().replace('\\', "/");
+            let resolved = canonicalize_best_effort(p);
+            let s = resolved.to_string_lossy().replace('\\', "/");
             let s = s.strip_prefix("//?/").unwrap_or(&s).trim_end_matches('/');
-            if cfg!(windows) {
+            if cfg!(any(windows, target_os = "macos")) {
                 s.to_ascii_lowercase()
             } else {
                 s.to_owned()
@@ -2700,15 +2705,18 @@ impl App {
             return true;
         }
 
-        // 3. 底部 Agent 结对面板内命中项（包括标签、标签 ×、+、最大化、隐藏及三栏交互）。
+        // 3. 右侧 Agent 结对面板内命中项（包括标签、标签 ×、+ 与三栏交互）；顶栏空白处交给标题栏拖动窗口。
         if self.in_pair_panel(x, y) {
             if let Some(idx) = PairState::hit_index_in(&self.pair.panel_hits, x, y) {
                 let hit = self.pair.panel_hits[idx].1.clone();
                 self.execute_pair_hit(hit, x, y);
-            } else {
-                self.set_focus(Focus::Pair);
-                self.request_redraw();
+                return true;
             }
+            if y < crate::theme::TOP_BAR_END {
+                return false;
+            }
+            self.set_focus(Focus::Pair);
+            self.request_redraw();
             return true;
         }
 
@@ -3122,7 +3130,11 @@ impl App {
         if modal.is_none() && self.focus != Focus::Pair {
             return false;
         }
-        let ctrl = self.pointer.modifiers.control_key() || self.pointer.modifiers.super_key();
+        let cmd = if cfg!(target_os = "macos") {
+            self.pointer.modifiers.super_key()
+        } else {
+            self.pointer.modifiers.control_key()
+        };
 
         match &event.logical_key {
             Key::Named(NamedKey::Escape) => {
@@ -3160,7 +3172,7 @@ impl App {
             }
             Key::Named(NamedKey::Enter) => match self.pair.active_field {
                 PairFieldId::Composer if modal.is_none() => {
-                    if ctrl {
+                    if cmd {
                         self.pair_dispatch_composer();
                     } else if let Some(tab) = self.pair.active_tab_mut() {
                         tab.composer.insert_newline();
@@ -3169,7 +3181,7 @@ impl App {
                     true
                 }
                 PairFieldId::Requirement if modal.is_none() => {
-                    if ctrl {
+                    if cmd {
                         self.submit_pair_create();
                     } else if let Some(tab) = self.pair.active_tab_mut() {
                         tab.form.requirement.insert_newline();
@@ -3282,6 +3294,14 @@ impl App {
         path.strip_prefix(&snap.dev_worktree)
             .ok()
             .map(Path::to_path_buf)
+            .or_else(|| {
+                let norm_path = canonicalize_best_effort(path);
+                let norm_dev = canonicalize_best_effort(&snap.dev_worktree);
+                norm_path
+                    .strip_prefix(&norm_dev)
+                    .ok()
+                    .map(Path::to_path_buf)
+            })
     }
 
     /// 返回当前活动任务两位伙伴的实时协同在场状态。
@@ -3289,4 +3309,26 @@ impl App {
     pub(crate) fn pair_presences(&self) -> Option<&[PeerPresence; 2]> {
         self.pair.active_snapshot().map(|s| &s.presences)
     }
+}
+
+/// 尽力规范化路径（叶文件尚未存在时沿最深已存在祖先规范化），消除 macOS `/var` 与 `/private/var` 差异。
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(canon) = winc_config::files::canonicalize(path) {
+        return canon;
+    }
+    let mut existing = path.to_path_buf();
+    let mut tail = Vec::new();
+    while let Some(name) = existing.file_name() {
+        tail.push(name.to_os_string());
+        if !existing.pop() {
+            return path.to_path_buf();
+        }
+        if let Ok(mut base) = winc_config::files::canonicalize(&existing) {
+            for part in tail.into_iter().rev() {
+                base.push(part);
+            }
+            return base;
+        }
+    }
+    path.to_path_buf()
 }

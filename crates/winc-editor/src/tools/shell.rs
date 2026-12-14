@@ -128,6 +128,18 @@ impl Shell {
         path_value(vars, cfg!(windows)).map(OsStr::to_os_string)
     }
 
+    /// 返回运行外部程序所用的 UTF-8 环境变量键值对列表。
+    ///
+    /// 第一次调用时会向用户的登录 shell 查询环境（见 `environment::resolve`），应在后台线程调用；
+    /// 测试中使用 [`Shell::with_vars`] 注入的固定环境，不启动外部登录 shell。
+    #[must_use]
+    pub fn env_vars(&self) -> Vec<(String, String)> {
+        self.vars()
+            .iter()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v.to_str()?.to_owned())))
+            .collect()
+    }
+
     /// 重新列出 `PATH` 各目录的文件，返回清单是否有变化。
     ///
     /// 要读取每个目录，应在后台线程调用；第一次调用要先取到环境，会等待。

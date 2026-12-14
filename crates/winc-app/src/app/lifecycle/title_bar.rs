@@ -120,7 +120,7 @@ impl App {
         let left = (shown && !buttons.left.is_empty())
             .then(|| group(&buttons.left, window.x + ISLAND_MARGIN + 6.0));
 
-        let pair_shown = self.pair_enabled() && !self.window.fullscreen;
+        let pair_shown = self.pair_enabled();
         let l = &mut self.layout;
         l.controls = right.unwrap_or_default();
         l.controls_left = left.unwrap_or_default();

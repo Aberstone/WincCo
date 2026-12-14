@@ -190,7 +190,10 @@ pub(crate) fn suggested_branch_for_issue(number: u64) -> String {
 }
 
 /// 列出当前 GitHub 仓库最近 15 条开放 Issue（通过 `gh issue list`）。
-pub(crate) fn list_github_issues(repo_root: &Path) -> Result<Vec<GitHubIssueSummary>, String> {
+pub(crate) fn list_github_issues(
+    repo_root: &Path,
+    env: &[(String, String)],
+) -> Result<Vec<GitHubIssueSummary>, String> {
     let (ok, stdout, stderr) = run_gh(
         repo_root,
         &[
@@ -203,6 +206,7 @@ pub(crate) fn list_github_issues(repo_root: &Path) -> Result<Vec<GitHubIssueSumm
             "--json",
             "number,title,labels,url",
         ],
+        env,
     )?;
     if !ok {
         return Err(friendly_gh_error(&stderr, &stdout));
@@ -214,6 +218,7 @@ pub(crate) fn list_github_issues(repo_root: &Path) -> Result<Vec<GitHubIssueSumm
 pub(crate) fn fetch_github_issue(
     repo_root: &Path,
     reference: &str,
+    env: &[(String, String)],
 ) -> Result<GitHubIssueDetail, String> {
     let Some(target) = normalize_issue_reference(reference) else {
         return Err("请输入 Issue 编号（如 #123）、owner/repo#123 或完整链接".to_owned());
@@ -227,6 +232,7 @@ pub(crate) fn fetch_github_issue(
             "--json",
             "number,title,body,labels,url,comments",
         ],
+        env,
     )?;
     if !ok {
         return Err(friendly_gh_error(&stderr, &stdout));
@@ -394,14 +400,22 @@ pub(crate) fn assemble_requirement_brief(
     Some(sections.join("\n\n---\n\n"))
 }
 
-/// 在指定仓库目录下静默运行 `gh` 子进程（带超时保护与无控制台窗口标志）。
-fn run_gh(cwd: &Path, args: &[&str]) -> Result<(bool, String, String), String> {
-    let mut cmd = Command::new("gh");
+/// 在指定仓库目录下静默运行 `gh` 子进程（带登录 shell 环境变量、超时保护与无控制台窗口标志）。
+fn run_gh(
+    cwd: &Path,
+    args: &[&str],
+    env: &[(String, String)],
+) -> Result<(bool, String, String), String> {
+    let program = resolve_gh_binary(env);
+    let mut cmd = Command::new(&program);
     cmd.current_dir(cwd)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -459,6 +473,89 @@ fn run_gh(cwd: &Path, args: &[&str]) -> Result<(bool, String, String), String> {
         return Err("调用 GitHub CLI（gh）超时，请检查网络或认证状态".to_owned());
     };
     Ok((status.success(), stdout, stderr))
+}
+
+/// 优先从登录 shell 的 `PATH` 解析 `gh` 可执行文件；macOS / Unix 找不到时回退检查常见安装目录。
+#[allow(
+    clippy::disallowed_methods,
+    reason = "在本地 PATH 与标准安装目录探测本机 GitHub CLI（gh）可执行文件"
+)]
+fn resolve_gh_binary(env: &[(String, String)]) -> PathBuf {
+    let path_val = env
+        .iter()
+        .rev()
+        .find(|(k, _)| {
+            if cfg!(windows) {
+                k.eq_ignore_ascii_case("PATH")
+            } else {
+                k == "PATH"
+            }
+        })
+        .map(|(_, v)| v.clone())
+        .or_else(|| std::env::var("PATH").ok());
+
+    #[cfg(windows)]
+    let names = ["gh.exe", "gh.cmd", "gh"];
+    #[cfg(not(windows))]
+    let names = ["gh"];
+
+    if let Some(path_str) = path_val {
+        for dir in std::env::split_paths(&path_str) {
+            for name in names {
+                let candidate = dir.join(name);
+                if is_executable_file(&candidate) {
+                    return candidate;
+                }
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        let mut fallbacks = vec![
+            PathBuf::from("/opt/homebrew/bin/gh"),
+            PathBuf::from("/usr/local/bin/gh"),
+        ];
+        if let Some(home) = env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "HOME")
+            .map(|(_, v)| v.clone())
+            .or_else(|| std::env::var("HOME").ok())
+            .filter(|s| !s.trim().is_empty())
+        {
+            fallbacks.push(PathBuf::from(home).join(".local/bin/gh"));
+        }
+        for candidate in fallbacks {
+            if is_executable_file(&candidate) {
+                return candidate;
+            }
+        }
+    }
+
+    PathBuf::from("gh")
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "检查本机 gh 可执行文件元数据与执行权限位"
+)]
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 fn friendly_gh_error(stderr: &str, stdout: &str) -> String {

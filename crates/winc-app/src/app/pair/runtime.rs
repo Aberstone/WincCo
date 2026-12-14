@@ -207,13 +207,13 @@ pub(crate) struct PairRuntimeHandle {
 
 impl PairRuntimeHandle {
     /// 启动结对后台线程并返回通信句柄。
-    pub(crate) fn spawn(proxy: Option<WindowProxy>) -> Self {
+    pub(crate) fn spawn(proxy: Option<WindowProxy>, shell: winc_editor::shell::Shell) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (ui_tx, ui_rx) = mpsc::channel();
         let wake_tx = cmd_tx.clone();
         let _ = thread::Builder::new()
             .name("wincco-pair".to_owned())
-            .spawn(move || run_worker(cmd_rx, wake_tx, ui_tx, proxy));
+            .spawn(move || run_worker(cmd_rx, wake_tx, ui_tx, proxy, shell));
         Self {
             tx: cmd_tx,
             rx: ui_rx,
@@ -307,6 +307,7 @@ fn run_worker(
     wake_tx: Sender<PairCommand>,
     ui_tx: Sender<PairUiMessage>,
     mut proxy: Option<WindowProxy>,
+    shell: winc_editor::shell::Shell,
 ) {
     let mut running: HashMap<u64, RunningPair> = HashMap::new();
     let mut known_repo_roots: Vec<PathBuf> = Vec::new();
@@ -340,8 +341,14 @@ fn run_worker(
                         remember_repo(active.session.sandbox().repo_root());
                         let _ = active.session.cancel();
                     }
+                    let env = shell.env_vars();
                     for repo_root in &known_repo_roots {
-                        let _ = PairSandbox::sweep_retired_sandboxes(repo_root, None, &[]);
+                        let _ = PairSandbox::sweep_retired_sandboxes_with_env(
+                            repo_root,
+                            None,
+                            &[],
+                            &env,
+                        );
                     }
                     break;
                 }
@@ -357,6 +364,7 @@ fn run_worker(
                     }
                     let ui_tx = ui_tx.clone();
                     let wake_proxy = fresh_proxy.or_else(|| proxy.clone());
+                    let probe_shell = shell.clone();
                     let _ = thread::Builder::new()
                         .name("wincco-telemetry-guard".to_owned())
                         .spawn(move || {
@@ -364,11 +372,13 @@ fn run_worker(
                             let spawned = thread::Builder::new()
                                 .name("wincco-telemetry".to_owned())
                                 .spawn(move || {
+                                    let env = probe_shell.env_vars();
                                     let res = run_telemetry_probe(
                                         usage_only,
                                         target,
                                         &cached_codex_models,
                                         &cached_agy_models,
+                                        &env,
                                     );
                                     let _ = done_tx.send(res);
                                 });
@@ -400,10 +410,12 @@ fn run_worker(
                 PairCommand::ListGitHubIssues { task_id, repo_root } => {
                     let ui_tx = ui_tx.clone();
                     let proxy = proxy.clone();
+                    let gh_shell = shell.clone();
                     let _ = thread::Builder::new()
                         .name("wincco-gh-list".to_owned())
                         .spawn(move || {
-                            let result = list_github_issues(&repo_root);
+                            let env = gh_shell.env_vars();
+                            let result = list_github_issues(&repo_root, &env);
                             emit_ui(
                                 &ui_tx,
                                 &proxy,
@@ -418,10 +430,12 @@ fn run_worker(
                 } => {
                     let ui_tx = ui_tx.clone();
                     let proxy = proxy.clone();
+                    let gh_shell = shell.clone();
                     let _ = thread::Builder::new()
                         .name("wincco-gh-view".to_owned())
                         .spawn(move || {
-                            let result = fetch_github_issue(&repo_root, &reference);
+                            let env = gh_shell.env_vars();
+                            let result = fetch_github_issue(&repo_root, &reference, &env);
                             emit_ui(
                                 &ui_tx,
                                 &proxy,
@@ -440,8 +454,13 @@ fn run_worker(
                     protected_paths,
                 } => {
                     remember_repo(&repo_root);
-                    let _ =
-                        PairSandbox::sweep_retired_sandboxes(&repo_root, None, &protected_paths);
+                    let env = shell.env_vars();
+                    let _ = PairSandbox::sweep_retired_sandboxes_with_env(
+                        &repo_root,
+                        None,
+                        &protected_paths,
+                        &env,
+                    );
                     if let Some(old) = running.remove(&task_id) {
                         let _ = old.session.cancel();
                     }
@@ -452,6 +471,7 @@ fn run_worker(
                         *employee_a,
                         *employee_b,
                         verify_command,
+                        &env,
                         &wake_tx,
                         &proxy,
                     ) {
@@ -686,8 +706,13 @@ fn run_worker(
                     protected_paths,
                 } => {
                     remember_repo(&repo_root);
-                    let _ =
-                        PairSandbox::sweep_retired_sandboxes(&repo_root, None, &protected_paths);
+                    let env = shell.env_vars();
+                    let _ = PairSandbox::sweep_retired_sandboxes_with_env(
+                        &repo_root,
+                        None,
+                        &protected_paths,
+                        &env,
+                    );
                 }
             }
         }
@@ -711,25 +736,26 @@ fn run_telemetry_probe(
     target: Option<AgentPreset>,
     cached_codex_models: &[DiscoveredModel],
     cached_agy_models: &[DiscoveredModel],
+    env: &[(String, String)],
 ) -> (Option<HarnessTelemetry>, Option<HarnessTelemetry>) {
     match (target, usage_only) {
         (Some(AgentPreset::Codex), true) => (
-            Some(query_codex_usage_only(None, cached_codex_models, &[])),
+            Some(query_codex_usage_only(None, cached_codex_models, env)),
             None,
         ),
-        (Some(AgentPreset::Codex), false) => (Some(query_codex_telemetry(None, &[])), None),
+        (Some(AgentPreset::Codex), false) => (Some(query_codex_telemetry(None, env)), None),
         (Some(AgentPreset::Agy), true) => (
             None,
-            Some(query_agy_usage_only(None, cached_agy_models, &[])),
+            Some(query_agy_usage_only(None, cached_agy_models, env)),
         ),
-        (Some(AgentPreset::Agy), false) => (None, Some(query_agy_telemetry(None, &[]))),
+        (Some(AgentPreset::Agy), false) => (None, Some(query_agy_telemetry(None, env))),
         (None, false) => {
-            let (codex, agy) = query_all_telemetry(&[]);
+            let (codex, agy) = query_all_telemetry(env);
             (Some(codex), Some(agy))
         }
         (None, true) => thread::scope(|scope| {
-            let h_codex = scope.spawn(|| query_codex_usage_only(None, cached_codex_models, &[]));
-            let h_agy = scope.spawn(|| query_agy_usage_only(None, cached_agy_models, &[]));
+            let h_codex = scope.spawn(|| query_codex_usage_only(None, cached_codex_models, env));
+            let h_agy = scope.spawn(|| query_agy_usage_only(None, cached_agy_models, env));
             (h_codex.join().ok(), h_agy.join().ok())
         }),
     }
@@ -748,10 +774,11 @@ fn start_pair_session(
     employee_a: AgentEmployee,
     employee_b: AgentEmployee,
     verify_command: Option<String>,
+    env: &[(String, String)],
     wake_tx: &Sender<PairCommand>,
     proxy: &Option<WindowProxy>,
 ) -> Result<RunningPair, wincco_pair::PairError> {
-    let sandbox = PairSandbox::create(repo_root, None, target_branch, None)?;
+    let sandbox = PairSandbox::create_with_env(repo_root, None, target_branch, None, env)?;
     let repo_has_root_co_soul = sandbox.dev_worktree().join(CO_SOUL_FILE_NAME).exists();
 
     if let Err(err) = inject_workspace_files(
@@ -796,6 +823,7 @@ fn start_pair_session(
     let agent_a = match AgentSessionPairAdapter::spawn(
         &employee_a,
         sandbox.agent_a_dir().to_path_buf(),
+        env.to_vec(),
         Some(prompt_a),
         Some(make_wake(wake_tx.clone(), proxy.clone())),
         Some(make_file_cb(wake_tx.clone())),
@@ -810,6 +838,7 @@ fn start_pair_session(
     let agent_b = match AgentSessionPairAdapter::spawn(
         &employee_b,
         sandbox.agent_b_dir().to_path_buf(),
+        env.to_vec(),
         Some(prompt_b),
         Some(make_wake(wake_tx.clone(), proxy.clone())),
         Some(make_file_cb(wake_tx.clone())),
@@ -862,17 +891,26 @@ fn sync_dev_saved(
     proxy: &Option<WindowProxy>,
 ) {
     let dev_root = active.session.sandbox().dev_worktree().to_path_buf();
-    let Ok(rel) = abs_path.strip_prefix(&dev_root) else {
+    let Some(rel) = abs_path
+        .strip_prefix(&dev_root)
+        .map(Path::to_path_buf)
+        .ok()
+        .or_else(|| {
+            let norm_abs = winc_config::files::canonicalize(abs_path).ok()?;
+            let norm_dev = winc_config::files::canonicalize(&dev_root).unwrap_or(dev_root.clone());
+            norm_abs.strip_prefix(&norm_dev).ok().map(Path::to_path_buf)
+        })
+    else {
         return;
     };
     match active
         .session
         .sync_engine_mut()
-        .sync_file_from(ReplicaSite::Dev, rel)
+        .sync_file_from(ReplicaSite::Dev, &rel)
     {
         Ok(SyncOutcome::Synced { written_sites, .. }) => {
             let dev_paths_changed = if written_sites.contains(&ReplicaSite::Dev) {
-                vec![dev_root.join(rel)]
+                vec![dev_root.join(&rel)]
             } else {
                 Vec::new()
             };
