@@ -345,36 +345,41 @@ impl App {
             return;
         }
 
-        // Agent 结对窗口级开关、右侧面板 6px 竖向分隔条拖动/双击复位、时间线快速滚动条与面板点击（低于设置与对话框，高于编辑区）。
-        if button == MouseButton::Left
-            && !self.pair.workspace_modal_open()
-            && self.pair_enabled()
-            && self.layout.pair_button.contains(x, y)
-        {
-            self.click_pair_panel_button();
-            return;
-        }
-        if button == MouseButton::Left
-            && self.pair_panel_shown()
-            && !self.pair.workspace_modal_open()
-            && self.layout.pair_divider.contains(x, y)
-        {
-            if self.click_count(x, y) == 2 {
-                self.reset_pair_panel_width();
-            } else {
-                let size = self.layout.pair_panel.w;
-                self.pointer.drag = Drag::PairPanelDivider { start: x, size };
+        // Agent 结对窗口级开关、右侧面板 6px 竖向分隔条拖动/双击复位、时间线快速滚动条与面板点击
+        // （低于设置、对话框、窗口边缘调整区与 CSD 窗口控制按钮，高于编辑区）。
+        let over_window_chrome = !self.pair.workspace_modal_open()
+            && (self.resize_edge_at(x, y).is_some() || self.window_control_at(x, y).is_some());
+        if !over_window_chrome {
+            if button == MouseButton::Left
+                && !self.pair.workspace_modal_open()
+                && self.pair_enabled()
+                && self.layout.pair_button.contains(x, y)
+            {
+                self.click_pair_panel_button();
+                return;
             }
-            return;
-        }
-        if button == MouseButton::Left
-            && let Some(grab) = self.list_scrollbar_grab(Scrollbar::PairTimeline, x, y)
-        {
-            self.grab_scrollbar(Scrollbar::PairTimeline, grab);
-            return;
-        }
-        if self.pair_handle_workspace_click(x, y, button) {
-            return;
+            if button == MouseButton::Left
+                && self.pair_panel_shown()
+                && !self.pair.workspace_modal_open()
+                && self.layout.pair_divider.contains(x, y)
+            {
+                if self.click_count(x, y) == 2 {
+                    self.reset_pair_panel_width();
+                } else {
+                    let size = self.layout.pair_panel.w;
+                    self.pointer.drag = Drag::PairPanelDivider { start: x, size };
+                }
+                return;
+            }
+            if button == MouseButton::Left
+                && let Some(grab) = self.list_scrollbar_grab(Scrollbar::PairTimeline, x, y)
+            {
+                self.grab_scrollbar(Scrollbar::PairTimeline, grab);
+                return;
+            }
+            if self.pair_handle_workspace_click(x, y, button) {
+                return;
+            }
         }
 
         // 全屏查看的图位于编辑区上层，落在其范围内的点击只由查看器处理。

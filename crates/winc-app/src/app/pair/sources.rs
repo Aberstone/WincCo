@@ -514,7 +514,10 @@ fn resolve_gh_binary(env: &[(String, String)]) -> PathBuf {
     {
         let mut fallbacks = vec![
             PathBuf::from("/opt/homebrew/bin/gh"),
+            PathBuf::from("/home/linuxbrew/.linuxbrew/bin/gh"),
             PathBuf::from("/usr/local/bin/gh"),
+            PathBuf::from("/usr/bin/gh"),
+            PathBuf::from("/snap/bin/gh"),
         ];
         if let Some(home) = env
             .iter()
@@ -524,7 +527,7 @@ fn resolve_gh_binary(env: &[(String, String)]) -> PathBuf {
             .or_else(|| std::env::var("HOME").ok())
             .filter(|s| !s.trim().is_empty())
         {
-            fallbacks.push(PathBuf::from(home).join(".local/bin/gh"));
+            fallbacks.insert(0, PathBuf::from(home).join(".local/bin/gh"));
         }
         for candidate in fallbacks {
             if is_executable_file(&candidate) {

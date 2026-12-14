@@ -116,18 +116,24 @@ fn draw_header_tabs(app: &mut App, frame: &mut Frame<'_>, header: Rect, record: 
     let btn_y = header.y + (header.h - BUTTON) / 2.0;
     let (mx, my) = app.pair_mouse_position();
 
-    // 右侧按窗口级 `pair_button` / `controls` 与本顶栏的交集留出空白。
-    let overlaps = |r: Rect| r.w > 0.0 && r.y < header.bottom() && r.bottom() > header.y;
-    let right_limit =
-        if overlaps(app.layout.pair_button) && app.layout.pair_button.x < header.right() {
-            app.layout.pair_button.x - 8.0
-        } else if overlaps(app.layout.controls) && app.layout.controls.x < header.right() {
-            app.layout.controls.x - 8.0
-        } else {
-            header.right() - 8.0
-        };
+    // 右侧按窗口级 `pair_button` / `controls` 与本顶栏的交集动态留白，
+    // 兼顾 Linux 右侧 CSD、左侧 CSD（GNOME）、原生 SSD（KDE/X11）与全屏模式。
+    let right_limit = crate::layout::pair::pair_panel_header_right_limit(
+        header,
+        app.layout.pair_button,
+        app.layout.controls,
+    );
+    let header_clip = Rect::new(
+        header.x,
+        header.y,
+        (right_limit - header.x).max(0.0),
+        header.h,
+    );
 
-    let tab_cap = TAB_MAX_W.min((header.w - 181.0).max(96.0));
+    // 先为紧随标签列表末尾的 `28×28` `+` 按钮和前间距 `TAB_GAP` 留位。
+    let tabs_left = header.x + TAB_INSET;
+    let tabs_room = (right_limit - tabs_left - TAB_GAP - BUTTON).max(0.0);
+    let tab_cap = TAB_MAX_W.min(tabs_room.max(48.0));
     // 标签内部结构：左缩 12 + 文字 + 间隔 4 + 16×16 关闭盒 + 右缩 6 = 38px。
     let chrome = 12.0 + 4.0 + 16.0 + 6.0;
     let tab_infos: Vec<(u64, String, f32)> = app
@@ -148,9 +154,6 @@ fn draw_header_tabs(app: &mut App, frame: &mut Frame<'_>, header: Rect, record: 
         .position(|(id, _, _)| *id == active_id)
         .unwrap_or(0);
 
-    // 先为紧随标签列表末尾的 `28×28` `+` 按钮和前间距 `TAB_GAP` 留位。
-    let tabs_left = header.x + TAB_INSET;
-    let tabs_room = (right_limit - tabs_left - TAB_GAP - BUTTON).max(0.0);
     let mut start = active_idx;
     let mut used = tab_infos.get(start).map_or(0.0, |(_, _, w)| *w);
     while start > 0 && used + TAB_GAP + tab_infos[start - 1].2 <= tabs_room {
@@ -233,25 +236,34 @@ fn draw_header_tabs(app: &mut App, frame: &mut Frame<'_>, header: Rect, record: 
         x = tab_rect.right() + TAB_GAP;
     }
 
-    // 紧随标签末尾的 `28×28` `+` 新建按钮。
+    // 紧随标签末尾的 `28×28` `+` 新建按钮（严格裁剪在 `right_limit` 左侧，绝不与 `pair_button` / `controls` 重叠）。
     let plus_x = x.min((right_limit - BUTTON).max(tabs_left));
     let plus_rect = Rect::new(plus_x, btn_y, BUTTON, BUTTON);
-    let plus_hovered = record && plus_rect.contains(mx, my);
-    draw_button(frame, &app.palette, plus_rect, header, plus_hovered, false);
-    icons::plus(
-        frame,
-        center(plus_rect),
-        9.0,
-        if plus_hovered { text_col } else { muted_col },
-        header,
-    );
-    if record {
-        record_hit(
-            app,
-            HitLayer::Panel,
-            plus_rect.intersect(header),
-            PairHit::NewTab,
+    if plus_rect.right() <= right_limit + 0.5 && header_clip.w > 0.0 {
+        let plus_hovered = record && plus_rect.contains(mx, my);
+        draw_button(
+            frame,
+            &app.palette,
+            plus_rect,
+            header_clip,
+            plus_hovered,
+            false,
         );
+        icons::plus(
+            frame,
+            center(plus_rect),
+            9.0,
+            if plus_hovered { text_col } else { muted_col },
+            header_clip,
+        );
+        if record {
+            record_hit(
+                app,
+                HitLayer::Panel,
+                plus_rect.intersect(header_clip),
+                PairHit::NewTab,
+            );
+        }
     }
 }
 
