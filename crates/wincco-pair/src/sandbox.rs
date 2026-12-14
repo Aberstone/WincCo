@@ -40,9 +40,10 @@ const REPOSITORY_ENV: [&str; 13] = [
 ];
 
 /// 复制副本和实时同步时始终排除的目录或特殊文件名。
-pub(crate) const EXCLUDED_NAMES: [&str; 8] = [
+pub(crate) const EXCLUDED_NAMES: [&str; 9] = [
     ".git",
     ".wincco",
+    ".DS_Store",
     "target",
     "node_modules",
     ".venv",
@@ -143,6 +144,8 @@ pub struct PairSandbox {
     dev_worktree: PathBuf,
     agent_a_dir: PathBuf,
     agent_b_dir: PathBuf,
+    /// 供 `git` 与验证命令继承的额外环境变量（如 macOS 图形界面启动时解析的登录 shell `PATH`）。
+    env: Vec<(String, String)>,
 }
 
 impl PairSandbox {
@@ -164,13 +167,31 @@ impl PairSandbox {
         target_branch: &str,
         storage_root: Option<&Path>,
     ) -> Result<Self, PairError> {
+        Self::create_with_env(repo_root, base_ref, target_branch, storage_root, &[])
+    }
+
+    /// 带显式环境变量覆盖创建单工作树三目录沙盒（供 macOS GUI 透传登录 shell `PATH` 等变量）。
+    ///
+    /// `env` 会应用于沙盒创建、`git` 操作及后续验证命令执行；仓库级 `GIT_*` 内部变量仍会被强制清理。
+    ///
+    /// # Errors
+    ///
+    /// 当 `repo_root` 不存在、`target_branch` 非法或已存在、`base_ref` 无法解析、
+    /// `git worktree add` 失败或复制副本时发生 I/O 错误时返回 [`PairError`]。
+    pub fn create_with_env(
+        repo_root: &Path,
+        base_ref: Option<&str>,
+        target_branch: &str,
+        storage_root: Option<&Path>,
+        env: &[(String, String)],
+    ) -> Result<Self, PairError> {
         if !repo_root.exists() {
             return Err(PairError::SandboxNotFound(repo_root.to_path_buf()));
         }
         let repo_root = normalize_path(repo_root)?;
 
-        validate_target_branch(&repo_root, target_branch)?;
-        let base_oid = resolve_base_oid(&repo_root, base_ref.unwrap_or("HEAD"))?;
+        validate_target_branch(&repo_root, target_branch, env)?;
+        let base_oid = resolve_base_oid(&repo_root, base_ref.unwrap_or("HEAD"), env)?;
 
         let session_id = next_session_id();
         let storage_parent = match storage_root {
@@ -204,6 +225,7 @@ impl PairSandbox {
                 OsStr::new(&base_oid),
             ],
             None,
+            env,
         );
         if let Err(err) = worktree_add {
             let _ = remove_dir_with_retry(&storage_dir);
@@ -217,6 +239,7 @@ impl PairSandbox {
                 &dev_worktree,
                 &agent_a_dir,
                 &agent_b_dir,
+                env,
             );
             return Err(err);
         }
@@ -230,7 +253,19 @@ impl PairSandbox {
             dev_worktree,
             agent_a_dir,
             agent_b_dir,
+            env: env.to_vec(),
         })
+    }
+
+    /// 返回沙盒为 `git` 与验证命令配置的额外环境变量覆盖表。
+    #[must_use]
+    pub fn env(&self) -> &[(String, String)] {
+        &self.env
+    }
+
+    /// 更新沙盒为 `git` 与验证命令配置的额外环境变量覆盖表。
+    pub fn set_env(&mut self, env: Vec<(String, String)>) {
+        self.env = env;
     }
 
     /// 返回本次沙盒会话的唯一标识符。
@@ -315,9 +350,12 @@ impl PairSandbox {
         timeout: Duration,
     ) -> Result<DeliveryPreview, PairError> {
         let test_result = match test_command {
-            Some(cmd) if !cmd.trim().is_empty() => {
-                Some(run_shell_command(&self.dev_worktree, cmd, timeout)?)
-            }
+            Some(cmd) if !cmd.trim().is_empty() => Some(run_shell_command(
+                &self.dev_worktree,
+                cmd,
+                timeout,
+                &self.env,
+            )?),
             _ => None,
         };
 
@@ -450,6 +488,7 @@ impl PairSandbox {
                         self.dev_worktree.as_os_str(),
                     ],
                     None,
+                    &self.env,
                 );
                 if remove_res.is_err() && self.dev_worktree.exists() {
                     let _ = remove_dir_with_retry(&self.dev_worktree);
@@ -457,6 +496,7 @@ impl PairSandbox {
                         &self.repo_root,
                         &[OsStr::new("worktree"), OsStr::new("prune")],
                         None,
+                        &self.env,
                     );
                 }
             } else {
@@ -464,6 +504,7 @@ impl PairSandbox {
                     &self.repo_root,
                     &[OsStr::new("worktree"), OsStr::new("prune")],
                     None,
+                    &self.env,
                 );
             }
         }
@@ -490,6 +531,17 @@ impl PairSandbox {
         repo_root: &Path,
         storage_root: Option<&Path>,
         protected_paths: &[PathBuf],
+    ) -> usize {
+        Self::sweep_retired_sandboxes_with_env(repo_root, storage_root, protected_paths, &[])
+    }
+
+    /// 带显式环境变量覆盖执行延迟非阻塞垃圾回收（供 macOS GUI 透传登录 shell `PATH`）。
+    #[must_use]
+    pub fn sweep_retired_sandboxes_with_env(
+        repo_root: &Path,
+        storage_root: Option<&Path>,
+        protected_paths: &[PathBuf],
+        env: &[(String, String)],
     ) -> usize {
         let Ok(norm_repo) = normalize_path(repo_root) else {
             return 0;
@@ -563,6 +615,7 @@ impl PairSandbox {
                         dev_worktree.as_os_str(),
                     ],
                     None,
+                    env,
                 );
                 if remove_res.is_err() && dev_worktree.exists() {
                     let _ = fs::remove_dir_all(&dev_worktree);
@@ -585,6 +638,7 @@ impl PairSandbox {
                 &norm_repo,
                 &[OsStr::new("worktree"), OsStr::new("prune")],
                 None,
+                env,
             );
         }
 
@@ -610,23 +664,20 @@ impl PairSandbox {
         effective_branch: &str,
         commit_message: &str,
     ) -> Result<DeliveredBranch, PairError> {
-        validate_target_branch(&self.repo_root, effective_branch)?;
+        validate_target_branch(&self.repo_root, effective_branch, &self.env)?;
 
         let head_out = run_git(
             &self.dev_worktree,
             &[OsStr::new("rev-parse"), OsStr::new("HEAD")],
             None,
+            &self.env,
         )?;
         let current_head = String::from_utf8_lossy(&head_out.stdout).trim().to_owned();
         let already_committed_ahead = current_head != self.base_oid;
 
-        run_git(
-            &self.dev_worktree,
-            &[OsStr::new("add"), OsStr::new("-A")],
-            None,
-        )?;
+        self.stage_all_excluding_macos_metadata(None)?;
 
-        let staged_clean = git_command(&self.dev_worktree, None)
+        let staged_clean = git_command(&self.dev_worktree, None, &self.env)
             .args(["diff", "--cached", "--quiet"])
             .status()
             .map_err(|e| PairError::io("检查暂存区改动失败", e))?;
@@ -646,6 +697,7 @@ impl PairSandbox {
                     OsStr::new(commit_message),
                 ],
                 None,
+                &self.env,
             )?;
         } else if already_committed_ahead {
             run_git(
@@ -657,6 +709,7 @@ impl PairSandbox {
                     OsStr::new(commit_message),
                 ],
                 None,
+                &self.env,
             )?;
         } else {
             run_git(
@@ -667,6 +720,7 @@ impl PairSandbox {
                     OsStr::new(commit_message),
                 ],
                 None,
+                &self.env,
             )?;
         }
 
@@ -674,6 +728,7 @@ impl PairSandbox {
             &self.dev_worktree,
             &[OsStr::new("rev-parse"), OsStr::new("HEAD")],
             None,
+            &self.env,
         )?;
         let commit_oid = String::from_utf8_lossy(&commit_out.stdout)
             .trim()
@@ -687,6 +742,7 @@ impl PairSandbox {
                 OsStr::new(&commit_oid),
             ],
             None,
+            &self.env,
         ) {
             let _ = run_git(
                 &self.dev_worktree,
@@ -696,6 +752,7 @@ impl PairSandbox {
                     OsStr::new(&self.base_oid),
                 ],
                 None,
+                &self.env,
             );
             return Err(err);
         }
@@ -707,6 +764,55 @@ impl PairSandbox {
             commit_oid,
             commit_message: commit_message.to_owned(),
         })
+    }
+
+    /// 暂存 `dev-worktree/` 的全部工作区改动，并自动撤销任何新增的 macOS Finder 元数据文件
+    /// （`.DS_Store`、`._*` `AppleDouble`），确保它们不会进入交付预览或最终本地分支提交。
+    fn stage_all_excluding_macos_metadata(
+        &self,
+        temp_index: Option<&Path>,
+    ) -> Result<(), PairError> {
+        run_git(
+            &self.dev_worktree,
+            &[OsStr::new("add"), OsStr::new("-A")],
+            temp_index,
+            &self.env,
+        )?;
+
+        let staged = run_git(
+            &self.dev_worktree,
+            &[
+                OsStr::new("diff"),
+                OsStr::new("--cached"),
+                OsStr::new("--name-only"),
+                OsStr::new("-z"),
+                OsStr::new(&self.base_oid),
+            ],
+            temp_index,
+            &self.env,
+        )?;
+
+        let metadata_paths: Vec<PathBuf> = staged
+            .stdout
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .map(|raw| PathBuf::from(String::from_utf8_lossy(raw).into_owned()))
+            .filter(|rel| is_macos_metadata_path(rel))
+            .collect();
+
+        if !metadata_paths.is_empty() {
+            let mut reset_args: Vec<&OsStr> = Vec::with_capacity(metadata_paths.len() + 4);
+            reset_args.push(OsStr::new("reset"));
+            reset_args.push(OsStr::new("-q"));
+            reset_args.push(OsStr::new(&self.base_oid));
+            reset_args.push(OsStr::new("--"));
+            for path in &metadata_paths {
+                reset_args.push(path.as_os_str());
+            }
+            let _ = run_git(&self.dev_worktree, &reset_args, temp_index, &self.env);
+        }
+
+        Ok(())
     }
 
     /// 在 `storage_dir` 写入 `.winc-pair-retired` 墓碑标记文件（尽力而为，忽略 I/O 错误）。
@@ -739,12 +845,9 @@ impl PairSandbox {
                 &self.dev_worktree,
                 &[OsStr::new("read-tree"), OsStr::new(&self.base_oid)],
                 Some(&tmp_index),
+                &self.env,
             )?;
-            run_git(
-                &self.dev_worktree,
-                &[OsStr::new("add"), OsStr::new("-A")],
-                Some(&tmp_index),
-            )?;
+            self.stage_all_excluding_macos_metadata(Some(&tmp_index))?;
 
             let status_out = run_git(
                 &self.dev_worktree,
@@ -756,6 +859,7 @@ impl PairSandbox {
                     OsStr::new(&self.base_oid),
                 ],
                 Some(&tmp_index),
+                &self.env,
             )?;
             let changed_files = parse_name_status_z(&status_out.stdout);
 
@@ -768,6 +872,7 @@ impl PairSandbox {
                     OsStr::new(&self.base_oid),
                 ],
                 Some(&tmp_index),
+                &self.env,
             )?;
             let unified_diff = String::from_utf8_lossy(&diff_out.stdout).into_owned();
             Ok((changed_files, unified_diff))
@@ -778,12 +883,26 @@ impl PairSandbox {
     }
 }
 
+/// 判断文件名是否为 macOS `AppleDouble` 资源分叉元数据文件（`._*`）。
+fn is_apple_double_name(name: &str) -> bool {
+    name.starts_with("._") && name.len() > 2
+}
+
+/// 判断相对路径中是否包含 macOS Finder 元数据文件（`.DS_Store` 或 `._*`）。
+fn is_macos_metadata_path(rel_path: &Path) -> bool {
+    rel_path.components().any(|c| {
+        c.as_os_str()
+            .to_str()
+            .is_some_and(|s| s == ".DS_Store" || is_apple_double_name(s))
+    })
+}
+
 /// 判断给定路径是否为副本复制与同步应排除的目录或文件。
 pub(crate) fn is_excluded_component(name: &OsStr) -> bool {
     let Some(s) = name.to_str() else {
         return false;
     };
-    EXCLUDED_NAMES.contains(&s)
+    EXCLUDED_NAMES.contains(&s) || is_apple_double_name(s)
 }
 
 /// 判断相对路径中是否包含任何应排除的目录或文件组件。
@@ -807,10 +926,13 @@ pub(crate) fn apply_no_window(command: &mut Command) {
     }
 }
 
-/// 构造已清理继承 `GIT_*` 环境变量并启用无窗口标志的 `git` 命令。
-fn git_command(cwd: &Path, temp_index: Option<&Path>) -> Command {
+/// 构造已应用环境覆盖、清理继承 `GIT_*` 环境变量并启用无窗口标志的 `git` 命令。
+fn git_command(cwd: &Path, temp_index: Option<&Path>, env: &[(String, String)]) -> Command {
     let mut cmd = Command::new("git");
     cmd.current_dir(cwd);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
     for var in REPOSITORY_ENV {
         cmd.env_remove(var);
     }
@@ -823,8 +945,13 @@ fn git_command(cwd: &Path, temp_index: Option<&Path>) -> Command {
 }
 
 /// 执行 `git` 子命令并校验零退出码。
-fn run_git(cwd: &Path, args: &[&OsStr], temp_index: Option<&Path>) -> Result<Output, PairError> {
-    let mut cmd = git_command(cwd, temp_index);
+fn run_git(
+    cwd: &Path,
+    args: &[&OsStr],
+    temp_index: Option<&Path>,
+    env: &[(String, String)],
+) -> Result<Output, PairError> {
+    let mut cmd = git_command(cwd, temp_index, env);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -850,11 +977,15 @@ fn run_git(cwd: &Path, args: &[&OsStr], temp_index: Option<&Path>) -> Result<Out
 }
 
 /// 校验目标分支名格式合法且在主仓库中尚未存在。
-fn validate_target_branch(repo_root: &Path, target_branch: &str) -> Result<(), PairError> {
+fn validate_target_branch(
+    repo_root: &Path,
+    target_branch: &str,
+    env: &[(String, String)],
+) -> Result<(), PairError> {
     if target_branch.trim().is_empty() {
         return Err(PairError::InvalidBranchName(target_branch.to_owned()));
     }
-    let format_status = git_command(repo_root, None)
+    let format_status = git_command(repo_root, None, env)
         .args(["check-ref-format", "--branch", target_branch])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -866,7 +997,7 @@ fn validate_target_branch(repo_root: &Path, target_branch: &str) -> Result<(), P
     }
 
     let ref_name = format!("refs/heads/{target_branch}");
-    let exists_status = git_command(repo_root, None)
+    let exists_status = git_command(repo_root, None, env)
         .args(["show-ref", "--verify", "--quiet", &ref_name])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -880,9 +1011,13 @@ fn validate_target_branch(repo_root: &Path, target_branch: &str) -> Result<(), P
 }
 
 /// 解析基线引用对应的完整提交哈希。
-fn resolve_base_oid(repo_root: &Path, base_ref: &str) -> Result<String, PairError> {
+fn resolve_base_oid(
+    repo_root: &Path,
+    base_ref: &str,
+    env: &[(String, String)],
+) -> Result<String, PairError> {
     let spec = format!("{base_ref}^{{commit}}");
-    let output = git_command(repo_root, None)
+    let output = git_command(repo_root, None, env)
         .args(["rev-parse", "--verify", &spec])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -911,7 +1046,7 @@ fn default_storage_root(repo_root: &Path) -> Result<PathBuf, PairError> {
     let root = parent.join(format!("{name}.pair"));
     fs::create_dir_all(&root)
         .map_err(|e| PairError::io(format!("创建默认沙盒根目录 `{}` 失败", root.display()), e))?;
-    Ok(root)
+    normalize_path(&root)
 }
 
 /// 查找默认沙盒父目录 `<repo_parent>/<repo_name>.pair`（不自动创建）。
@@ -929,9 +1064,29 @@ fn existing_default_storage_root(repo_root: &Path) -> Option<PathBuf> {
     }
 }
 
-/// 尽力规范化路径（目录已删除或无权访问时回退到原路径）。
-fn normalize_path_best_effort(path: &Path) -> PathBuf {
-    winc_config::files::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+/// 尽力规范化路径（目录已删除或叶文件尚未存在时，规范化最深已存在祖先目录以消除 macOS `/var` 符号链接差异）。
+pub(crate) fn normalize_path_best_effort(path: &Path) -> PathBuf {
+    if let Ok(canon) = winc_config::files::canonicalize(path) {
+        return canon;
+    }
+    let mut existing = path.to_path_buf();
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            return path.to_path_buf();
+        };
+        tail.push(name.to_os_string());
+        if !existing.pop() {
+            return path.to_path_buf();
+        }
+    }
+    let Ok(mut base) = winc_config::files::canonicalize(&existing) else {
+        return path.to_path_buf();
+    };
+    for part in tail.into_iter().rev() {
+        base.push(part);
+    }
+    base
 }
 
 /// 判断退役沙盒的 `dev-worktree` 是否被任意受保护路径（打开的标签页、工作区或终端）引用。
@@ -947,15 +1102,15 @@ fn is_dev_worktree_protected(dev_worktree: &Path, protected_paths: &[PathBuf]) -
     })
 }
 
-/// 生成跨平台统一分隔符的路径比较键（Windows 上不区分大小写）。
+/// 生成跨平台统一分隔符的路径比较键（Windows 与 macOS 默认文件系统均不区分大小写）。
 fn comparable_path_key(path: &Path) -> String {
     let s = path.to_string_lossy().replace('\\', "/");
     let trimmed = s.trim_end_matches('/');
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         trimmed.to_ascii_lowercase()
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         trimmed.to_owned()
     }
@@ -1049,6 +1204,7 @@ fn run_shell_command(
     cwd: &Path,
     command_str: &str,
     timeout: Duration,
+    env: &[(String, String)],
 ) -> Result<CommandCheckResult, PairError> {
     #[cfg(windows)]
     let mut cmd = {
@@ -1062,6 +1218,8 @@ fn run_shell_command(
     let mut cmd = {
         let mut c = Command::new("sh");
         c.args(["-c", command_str]);
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut c, 0);
         c
     };
 
@@ -1069,6 +1227,9 @@ fn run_shell_command(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
     for var in REPOSITORY_ENV {
         cmd.env_remove(var);
     }
@@ -1077,6 +1238,8 @@ fn run_shell_command(
     let mut child = cmd
         .spawn()
         .map_err(|e| PairError::io(format!("启动验证命令 `{command_str}` 失败"), e))?;
+    #[cfg(unix)]
+    let pgid = libc::pid_t::try_from(child.id()).ok();
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
@@ -1104,14 +1267,30 @@ fn run_shell_command(
             Ok(None) => {
                 if start.elapsed() >= timeout {
                     timed_out = true;
+                    #[cfg(unix)]
+                    if let Some(group) = pgid {
+                        kill_unix_process_group(group);
+                    }
                     let _ = child.kill();
                     let _ = child.wait();
+                    #[cfg(unix)]
+                    if let Some(group) = pgid {
+                        wait_unix_process_group_empty(
+                            group,
+                            Instant::now() + Duration::from_secs(1),
+                        );
+                    }
                     break None;
                 }
                 thread::sleep(Duration::from_millis(20));
             }
             Err(e) => {
+                #[cfg(unix)]
+                if let Some(group) = pgid {
+                    kill_unix_process_group(group);
+                }
                 let _ = child.kill();
+                let _ = child.wait();
                 return Err(PairError::io(
                     format!("等待验证命令 `{command_str}` 结束失败"),
                     e,
@@ -1119,6 +1298,16 @@ fn run_shell_command(
             }
         }
     };
+
+    // 验证命令正常退出后，也清理可能遗留并占用管道写端的后台孙进程，防止读线程永久阻塞。
+    #[cfg(unix)]
+    if !timed_out
+        && let Some(group) = pgid
+        && may_signal_unix_group(group)
+    {
+        kill_unix_process_group(group);
+        wait_unix_process_group_empty(group, Instant::now() + Duration::from_millis(500));
+    }
 
     let stdout = String::from_utf8_lossy(&stdout_handle.join().unwrap_or_default()).into_owned();
     let stderr = String::from_utf8_lossy(&stderr_handle.join().unwrap_or_default()).into_owned();
@@ -1133,6 +1322,54 @@ fn run_shell_command(
         stderr,
         timed_out,
     })
+}
+
+/// 向 Unix 独立进程组 `-group` 发送 `SIGKILL`，终止验证壳及其派生的全部子进程。
+#[cfg(unix)]
+#[allow(
+    unsafe_code,
+    reason = "超时或结束时通过 Unix 进程组终止验证命令及其全部子进程"
+)]
+fn kill_unix_process_group(group: libc::pid_t) {
+    if group > 0 {
+        // SAFETY: 负 PID 指向独立进程组，`kill` 仅发送信号，不访问调用方内存。
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+    }
+}
+
+/// 判断已回收组长的进程组是否可安全发信号（组长 PID 未被其他新进程复用）。
+#[cfg(unix)]
+#[allow(unsafe_code, reason = "查询已回收进程组组长 PID 是否已被复用")]
+fn may_signal_unix_group(group: libc::pid_t) -> bool {
+    if group <= 0 {
+        return false;
+    }
+    // SAFETY: `getpgid` 仅做只读查询，不访问调用方内存。
+    let pgid = unsafe { libc::getpgid(group) };
+    pgid == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+/// 轮询 Unix 独立进程组 `-group` 直到 `kill(-group, 0)` 返回 `ESRCH` 或超过 `deadline`。
+#[cfg(unix)]
+#[allow(unsafe_code, reason = "轮询验证命令的独立进程组是否已全部退出")]
+fn wait_unix_process_group_empty(group: libc::pid_t, deadline: Instant) {
+    if group <= 0 {
+        return;
+    }
+    loop {
+        // SAFETY: 信号 0 仅探测进程组是否存在存活成员。
+        let rc = unsafe { libc::kill(-group, 0) };
+        if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            return;
+        }
+        if Instant::now() >= deadline {
+            return;
+        }
+        if rc == 0 {
+            kill_unix_process_group(group);
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// 解析 `git diff --cached --name-status -z` 的 NUL 分隔输出。
@@ -1188,6 +1425,7 @@ fn cleanup_paths(
     dev_worktree: &Path,
     agent_a_dir: &Path,
     agent_b_dir: &Path,
+    env: &[(String, String)],
 ) -> Result<(), PairError> {
     if agent_a_dir.exists() {
         remove_dir_with_retry(agent_a_dir)?;
@@ -1205,6 +1443,7 @@ fn cleanup_paths(
                 dev_worktree.as_os_str(),
             ],
             None,
+            env,
         );
         if remove_res.is_err() && dev_worktree.exists() {
             remove_dir_with_retry(dev_worktree)?;
@@ -1212,6 +1451,7 @@ fn cleanup_paths(
                 repo_root,
                 &[OsStr::new("worktree"), OsStr::new("prune")],
                 None,
+                env,
             );
         }
     } else {
@@ -1219,6 +1459,7 @@ fn cleanup_paths(
             repo_root,
             &[OsStr::new("worktree"), OsStr::new("prune")],
             None,
+            env,
         );
     }
     if storage_dir.exists() {

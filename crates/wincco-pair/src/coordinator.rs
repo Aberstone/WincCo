@@ -22,7 +22,10 @@ use winc_core::hash::Fnv;
 
 use crate::crdt::ReplicaSite;
 use crate::error::PairError;
-use crate::sandbox::{DEFAULT_VERIFY_TIMEOUT, DeliveredBranch, DeliveryPreview, PairSandbox};
+use crate::sandbox::{
+    DEFAULT_VERIFY_TIMEOUT, DeliveredBranch, DeliveryPreview, PairSandbox,
+    normalize_path_best_effort,
+};
 use crate::sync::{SiteEditSpan, SyncEngine, SyncOutcome, normalize_rel_path};
 
 /// 结对会话中两位平等编码伙伴的标识。
@@ -1546,10 +1549,20 @@ impl PairSession {
     fn to_rel_path_for_peer(&self, peer: PairPeer, raw: &Path) -> Option<PathBuf> {
         let candidate = if raw.is_absolute() {
             let own_root = self.sandbox.replica_dir(peer.replica_site());
+            let dev_root = self.sandbox.dev_worktree();
             raw.strip_prefix(own_root)
-                .or_else(|_| raw.strip_prefix(self.sandbox.dev_worktree()))
+                .or_else(|_| raw.strip_prefix(dev_root))
+                .map(Path::to_path_buf)
+                .or_else(|_| {
+                    let norm_raw = normalize_path_best_effort(raw);
+                    let norm_own = normalize_path_best_effort(own_root);
+                    let norm_dev = normalize_path_best_effort(dev_root);
+                    norm_raw
+                        .strip_prefix(&norm_own)
+                        .or_else(|_| norm_raw.strip_prefix(&norm_dev))
+                        .map(Path::to_path_buf)
+                })
                 .ok()?
-                .to_path_buf()
         } else {
             raw.to_path_buf()
         };

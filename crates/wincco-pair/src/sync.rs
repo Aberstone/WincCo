@@ -26,7 +26,9 @@ use winc_core::hash::Fnv;
 
 use crate::crdt::{CrdtDoc, OpId, ReplicaSite, diff_to_ops, line_char_spans};
 use crate::error::PairError;
-use crate::sandbox::{PairSandbox, has_excluded_component, is_excluded_component};
+use crate::sandbox::{
+    PairSandbox, has_excluded_component, is_excluded_component, normalize_path_best_effort,
+};
 
 /// 二进制文件嗅探时最多检查的前缀字节数（8 KiB）。
 const BINARY_PROBE_BYTES: usize = 8192;
@@ -210,9 +212,9 @@ impl SyncEngine {
     /// 当读取 `dev-worktree/` 初始文件或解析 `.gitignore` 发生致命错误时返回 [`PairError`]。
     pub fn new(sandbox: &PairSandbox) -> Result<Self, PairError> {
         let roots = [
-            sandbox.dev_worktree().to_path_buf(),
-            sandbox.agent_a_dir().to_path_buf(),
-            sandbox.agent_b_dir().to_path_buf(),
+            normalize_path_best_effort(sandbox.dev_worktree()),
+            normalize_path_best_effort(sandbox.agent_a_dir()),
+            normalize_path_best_effort(sandbox.agent_b_dir()),
         ];
         let gitignore = build_gitignore(&roots[0]);
         let ignore_root_co_soul = !roots[0].join("CO-SOUL.md").exists();
@@ -276,12 +278,18 @@ impl SyncEngine {
             for path in event.paths {
                 for site in ReplicaSite::all() {
                     let root = &watch_roots[site_index(site)];
-                    if let Ok(rel) = path.strip_prefix(root)
+                    let stripped = path.strip_prefix(root).map(Path::to_path_buf).or_else(|_| {
+                        // macOS FSEvents 始终上报规范路径（如 `/private/var/...`），若调用方经由符号链接
+                        // 注册或事件路径含未规范前缀，按最深已存在祖先规范化后再匹配。
+                        let norm = normalize_path_best_effort(&path);
+                        norm.strip_prefix(root).map(Path::to_path_buf)
+                    });
+                    if let Ok(rel) = stripped
                         && !rel.as_os_str().is_empty()
-                        && !has_excluded_component(rel)
-                        && !(ignore_root_co_soul && is_root_co_soul(rel))
+                        && !has_excluded_component(&rel)
+                        && !(ignore_root_co_soul && is_root_co_soul(&rel))
                     {
-                        let _ = tx.send((site, rel.to_path_buf()));
+                        let _ = tx.send((site, rel));
                         break;
                     }
                 }
