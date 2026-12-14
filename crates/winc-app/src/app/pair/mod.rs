@@ -11,6 +11,7 @@
 //!    `dev-worktree/` 代码文档叠加 Winc CPUI 实时协同伙伴光标、姓名旗标、7% 编辑范围底色、滚动条刻度与顶栏跟随胶囊。
 
 pub(crate) mod adapter;
+pub(crate) mod branches;
 pub(crate) mod follow;
 pub(crate) mod multiline;
 pub(crate) mod panel;
@@ -35,6 +36,7 @@ use winit::event::{ElementState, KeyEvent, MouseButton};
 use winit::keyboard::{Key, NamedKey};
 
 pub(crate) use adapter::AgentPreset;
+pub(crate) use branches::{DiscoveredBranches, discover_from_git_state, merge_branch_sources};
 pub(crate) use follow::FollowController;
 pub(crate) use multiline::PairMultilineField;
 pub(crate) use panel::{PAIR_PANEL_HEADER, PairTaskStage, PairTaskTab};
@@ -113,6 +115,8 @@ pub(crate) enum PairModal {
     ServiceTierPicker,
     /// 右侧面板「发起结对」内锚定下拉：为指定席位选择 Agent（底部含 `+ 新建 Agent`）。
     AgentSlotDropdown(PairPeer),
+    /// 右侧面板「发起结对」内锚定下拉：选择创建工作树沙盒所基于的 Git 基线分支。
+    BaseBranchDropdown,
     /// 右侧面板「实时结对」补充要求底栏下拉：选择接收人（`双方` / Agent A / Agent B）。
     RecipientDropdown,
     /// `560px` 模态框：添加需求文件（打开的标签 / 项目文件 / 本地文件）。
@@ -149,6 +153,7 @@ impl PairModal {
                 | Self::EffortPicker
                 | Self::ServiceTierPicker
                 | Self::AgentSlotDropdown(_)
+                | Self::BaseBranchDropdown
                 | Self::RecipientDropdown
         )
     }
@@ -204,6 +209,10 @@ pub(crate) enum PairHit {
     OpenPairSettings,
     /// 底部面板「发起结对」：打开席位 A/B 的 Agent 选择下拉菜单。
     OpenAgentSlotDropdown(PairPeer),
+    /// 底部面板「发起结对」：打开「基于」基线分支选择下拉菜单。
+    OpenBaseBranchDropdown,
+    /// 底部面板「发起结对」：选中基线分支（`None` 表示跟随当前仓库 `HEAD`）。
+    SelectBaseBranch(Option<String>),
     /// 底部面板「发起结对」：为指定席位指派 Agent ID。
     AssignEmployee { peer: PairPeer, id: String },
     /// 跳转到「设置 › Agent 结对 › 新建 Agent」（可选保存后回填指定任务席位）。
@@ -436,6 +445,10 @@ pub(crate) struct PairCreateForm {
     /// 席位 A/B 的客户端回退值。
     pub(crate) agent_a: AgentPreset,
     pub(crate) agent_b: AgentPreset,
+    /// 用户显式选择的基线分支/引用（`None` 表示跟随当前仓库 `HEAD`）。
+    pub(crate) base_ref: Option<String>,
+    /// 选定 `base_ref` 时对应的仓库根目录，用于在切换工作区仓库后自动复位。
+    pub(crate) base_ref_repo: Option<PathBuf>,
     /// 目标本地交付分支名。
     pub(crate) target_branch: TextField,
     /// 可选验证命令。
@@ -463,6 +476,8 @@ impl Default for PairCreateForm {
             selected_employee_b: "zhiwu".to_owned(),
             agent_a: AgentPreset::Codex,
             agent_b: AgentPreset::Agy,
+            base_ref: None,
+            base_ref_repo: None,
             target_branch,
             verify_command: TextField::default(),
             error: None,
@@ -510,6 +525,10 @@ pub struct PairState {
     pub(crate) agy_refresh_started: Option<Instant>,
     /// 当前项目目录扫描缓存的候选文件路径（`(abs_path, rel_display)`）。
     pub(crate) project_files: Vec<(PathBuf, String)>,
+    /// 当前仓库后台探测到的基线分支缓存（即使 `config.git_enabled` 关闭也可用）。
+    pub(crate) base_branches_repo: Option<PathBuf>,
+    pub(crate) base_branches: DiscoveredBranches,
+    pub(crate) base_branches_loading: bool,
     /// 伙伴跟随控制器（用于主编辑器顶栏胶囊与自动跳转）。
     pub(crate) follow: FollowController,
     /// 当前打开的模态对话框或锚定下拉菜单。
@@ -533,13 +552,17 @@ pub struct PairState {
     pub(crate) effort_row_rect: Rect,
     pub(crate) service_tier_row_rect: Rect,
     pub(crate) agent_slot_rects: [Rect; 2],
+    pub(crate) base_branch_rect: Rect,
     pub(crate) recipient_rect: Rect,
     /// 本帧记录的底部面板可点击区域（仅当面板可见且未被隐藏时收集）。
     pub(crate) panel_hits: Vec<(Rect, PairHit)>,
     /// 本帧记录的「设置 › Agent 结对」页面可点击区域（与底部面板完全隔离）。
     pub(crate) settings_hits: Vec<(Rect, PairHit)>,
-    /// 本帧记录的顶层浮层/下拉菜单可点击区域（优先级最高）。
+    /// 本帧记录的顶层浮层/下拉菜单可点击区域（优先级最高，仅含视口内可见行）。
     pub(crate) dropdown_hits: Vec<(Rect, PairHit)>,
+    /// 本帧锚定下拉菜单的完整可选条目（含视口外滚动行，格式 `(content_top, content_bottom, hit)`），
+    /// 保证键盘 `↑`/`↓`/`Enter` 索引、高亮行与自动滚入视口完全一致。
+    pub(crate) dropdown_items: Vec<(f32, f32, PairHit)>,
     /// 本帧记录的主编辑器顶栏伙伴在场胶囊区域。
     pub(crate) top_bar_pills: Vec<(Rect, PairPeer)>,
 }
@@ -567,6 +590,9 @@ impl Default for PairState {
             codex_refresh_started: None,
             agy_refresh_started: None,
             project_files: Vec::new(),
+            base_branches_repo: None,
+            base_branches: DiscoveredBranches::default(),
+            base_branches_loading: false,
             follow: FollowController::default(),
             modal: None,
             active_field: PairFieldId::Requirement,
@@ -582,10 +608,12 @@ impl Default for PairState {
             effort_row_rect: Rect::default(),
             service_tier_row_rect: Rect::default(),
             agent_slot_rects: [Rect::default(); 2],
+            base_branch_rect: Rect::default(),
             recipient_rect: Rect::default(),
             panel_hits: Vec::new(),
             settings_hits: Vec::new(),
             dropdown_hits: Vec::new(),
+            dropdown_items: Vec::new(),
             top_bar_pills: Vec::new(),
         }
     }
@@ -597,6 +625,7 @@ impl PairState {
         self.panel_hits.clear();
         self.settings_hits.clear();
         self.dropdown_hits.clear();
+        self.dropdown_items.clear();
         self.top_bar_pills.clear();
         self.modal_viewport = Rect::default();
         self.requirement_rect = Rect::default();
@@ -606,6 +635,7 @@ impl PairState {
         self.effort_row_rect = Rect::default();
         self.service_tier_row_rect = Rect::default();
         self.agent_slot_rects = [Rect::default(); 2];
+        self.base_branch_rect = Rect::default();
         self.recipient_rect = Rect::default();
         for tab in &mut self.tabs {
             tab.timeline_viewport = Rect::default();
@@ -1774,12 +1804,7 @@ impl App {
 
     /// 触发后台列出当前仓库的开放 GitHub Issues（`gh issue list`）。
     pub(in crate::app) fn pair_list_github_issues(&mut self) {
-        let Some(repo_root) = self
-            .git
-            .root
-            .clone()
-            .or_else(|| self.editor.root().map(Path::to_path_buf))
-        else {
+        let Some(repo_root) = self.pair_live_repo_root() else {
             if let Some(tab) = self.pair.active_tab_mut() {
                 tab.form.issue_error = Some(t!("pair-no-folder").to_owned());
             }
@@ -1808,12 +1833,7 @@ impl App {
         if trimmed.is_empty() {
             return;
         }
-        let Some(repo_root) = self
-            .git
-            .root
-            .clone()
-            .or_else(|| self.editor.root().map(Path::to_path_buf))
-        else {
+        let Some(repo_root) = self.pair_live_repo_root() else {
             if let Some(tab) = self.pair.active_tab_mut() {
                 tab.form.issue_error = Some(t!("pair-no-folder").to_owned());
             }
@@ -1916,24 +1936,121 @@ impl App {
         })
     }
 
+    /// 返回当前活动工作区的实时仓库根目录（供「发起结对」阶段的分支探测、摘要与启动共用）。
+    #[must_use]
+    pub(crate) fn pair_live_repo_root(&self) -> Option<PathBuf> {
+        self.git
+            .root
+            .as_deref()
+            .or_else(|| self.editor.root())
+            .map(Path::to_path_buf)
+    }
+
+    /// 返回当前结对面板上下文对应的主仓库根目录。
+    ///
+    /// 仅对已启动或已交付的会话标签使用冻结的 `original_repo_root`；处于「发起结对」草稿阶段
+    /// （包括启动失败后重试）的标签始终跟随实时工作区根目录，与 `submit_pair_create` 保持一致。
+    #[must_use]
+    pub(crate) fn pair_current_repo_root(&self) -> Option<PathBuf> {
+        self.pair
+            .active_tab()
+            .filter(|t| t.stage() != PairTaskStage::Create)
+            .and_then(|t| t.original_repo_root.as_deref())
+            .map(Path::to_path_buf)
+            .or_else(|| self.pair_live_repo_root())
+    }
+
+    /// 汇总当前仓库的候选基线分支（合并 `self.git` 内存状态与 `PairRuntime` 后台 `git for-each-ref` 结果）。
+    #[must_use]
+    pub(crate) fn pair_base_branch_options(&self) -> DiscoveredBranches {
+        let Some(root) = self.pair_current_repo_root() else {
+            return DiscoveredBranches::default();
+        };
+        let git_state = if self.git.root.as_deref() == Some(root.as_path()) {
+            discover_from_git_state(
+                self.git.status.as_ref().and_then(|s| s.head.as_ref()),
+                &self.git.branches,
+            )
+        } else {
+            DiscoveredBranches::default()
+        };
+        let runtime = (self.pair.base_branches_repo.as_deref() == Some(root.as_path()))
+            .then_some(&self.pair.base_branches);
+        merge_branch_sources(&git_state, runtime)
+    }
+
+    /// 在工作区目录切换或关闭时，清理失效的基线分支缓存与草稿已选基线，防止跨仓库提交失效引用。
+    pub(in crate::app) fn pair_on_repo_changed(&mut self) {
+        let current_root = self.pair_current_repo_root();
+        let repo_switched = current_root.is_none()
+            || (self.pair.base_branches_repo.is_some()
+                && self.pair.base_branches_repo != current_root);
+        if repo_switched {
+            self.pair.base_branches_repo = None;
+            self.pair.base_branches = DiscoveredBranches::default();
+            self.pair.base_branches_loading = false;
+            if self.pair.modal == Some(PairModal::BaseBranchDropdown) {
+                self.pair.modal = None;
+                self.pair.dropdown_index = None;
+            }
+        }
+        for tab in &mut self.pair.tabs {
+            if tab.stage() != PairTaskStage::Create {
+                continue;
+            }
+            let stale = match (&tab.form.base_ref_repo, &current_root) {
+                (_, None) => true,
+                (Some(prev), Some(cur)) => prev != cur,
+                (None, Some(_)) => false,
+            };
+            if stale {
+                tab.form.base_ref = None;
+                tab.form.base_ref_repo = None;
+            }
+        }
+    }
+
+    /// 通过 `PairRuntime` 在后台非阻塞刷新当前仓库的本地与远程基线分支（即使 `config.git_enabled` 关闭）。
+    pub(in crate::app) fn pair_refresh_base_branches(&mut self) {
+        self.pair_on_repo_changed();
+        let Some(repo_root) = self.pair_current_repo_root() else {
+            return;
+        };
+        self.pair.base_branches_loading = true;
+        self.ensure_pair_runtime()
+            .send(PairCommand::ListBaseBranches { repo_root });
+    }
+
     /// 返回当前主仓库名称与基线分支/提交描述，供「发起结对」右栏「基于」行展示。
     #[must_use]
     pub(crate) fn pair_repo_summary(&self) -> Option<(String, String)> {
-        let root = self
-            .pair
-            .active_tab()
-            .and_then(|t| t.original_repo_root.as_deref())
-            .or(self.git.root.as_deref())
-            .or_else(|| self.editor.root())?;
-        let repo = winc_editor::display_name(root).into_owned();
-        let base = self
-            .git
-            .status
-            .as_ref()
-            .and_then(|s| s.head.as_ref())
-            .map(|h| match h {
-                winc_editor::git::Head::Branch(name) => name.clone(),
-                winc_editor::git::Head::Detached(sha) => sha.clone(),
+        let root = self.pair_current_repo_root()?;
+        let repo = winc_editor::display_name(&root).into_owned();
+        let chosen = self.pair.active_tab().and_then(|tab| {
+            if tab.stage() != PairTaskStage::Create {
+                return None;
+            }
+            let repo_ok = tab
+                .form
+                .base_ref_repo
+                .as_deref()
+                .is_none_or(|r| r == root.as_path());
+            repo_ok.then(|| tab.form.base_ref.clone()).flatten()
+        });
+        let base = chosen
+            .or_else(|| {
+                (self.git.root.as_deref() == Some(root.as_path()))
+                    .then(|| self.git.status.as_ref().and_then(|s| s.head.as_ref()))
+                    .flatten()
+                    .map(|h| match h {
+                        winc_editor::git::Head::Branch(name) => name.clone(),
+                        winc_editor::git::Head::Detached(sha) => sha.clone(),
+                    })
+            })
+            .or_else(|| {
+                (self.pair.base_branches_repo.as_deref() == Some(root.as_path()))
+                    .then(|| self.pair.base_branches.head.clone())
+                    .flatten()
             })
             .or_else(|| {
                 self.pair
@@ -2046,12 +2163,7 @@ impl App {
         let employee_a = self.pair.resolve_selected_employee(PairPeer::AgentA);
         let employee_b = self.pair.resolve_selected_employee(PairPeer::AgentB);
 
-        let Some(repo_root) = self
-            .git
-            .root
-            .clone()
-            .or_else(|| self.editor.root().map(Path::to_path_buf))
-        else {
+        let Some(repo_root) = self.pair_live_repo_root() else {
             if let Some(tab) = self.pair.active_tab_mut() {
                 tab.form.error = Some(t!("pair-no-folder").to_owned());
             }
@@ -2089,6 +2201,7 @@ impl App {
             self.request_redraw();
             return;
         }
+        let base_ref = Self::resolved_form_base_ref(&tab.form, &repo_root);
         let verify_raw = tab.form.verify_command.text().trim().to_owned();
         let verify_command = (!verify_raw.is_empty()).then_some(verify_raw);
         let task_id = tab.id;
@@ -2100,6 +2213,7 @@ impl App {
         self.ensure_pair_runtime().send(PairCommand::Start {
             task_id,
             repo_root,
+            base_ref,
             target_branch,
             requirement,
             employee_a: Box::new(employee_a),
@@ -2264,6 +2378,33 @@ impl App {
                     }
                 }
             }
+            PairUiMessage::BaseBranchesListed { repo_root, result } => {
+                if self.pair_current_repo_root().as_deref() != Some(repo_root.as_path()) {
+                    return;
+                }
+                self.pair.base_branches_loading = false;
+                if let Ok(discovered) = result {
+                    self.pair.base_branches_repo = Some(repo_root.clone());
+                    self.pair.base_branches = discovered;
+                    for tab in &mut self.pair.tabs {
+                        if tab.stage() != PairTaskStage::Create {
+                            continue;
+                        }
+                        if let Some(chosen) = tab.form.base_ref.as_deref()
+                            && !self.pair.base_branches.options.is_empty()
+                            && !self
+                                .pair
+                                .base_branches
+                                .options
+                                .iter()
+                                .any(|opt| opt.name == chosen)
+                        {
+                            tab.form.base_ref = None;
+                            tab.form.base_ref_repo = None;
+                        }
+                    }
+                }
+            }
             PairUiMessage::Started { task_id, snapshot } => {
                 let is_active_tab = self.pair.active_tab_id == task_id;
                 if let Some(tab) = self.pair.tab_by_id_mut(task_id) {
@@ -2353,6 +2494,7 @@ impl App {
                 if let Some(tab) = self.pair.tab_by_id_mut(task_id) {
                     tab.busy = None;
                     tab.snapshot = None;
+                    tab.original_repo_root = None;
                     tab.delivery_error = None;
                 }
                 if self.pair.active_tab_id == task_id {
@@ -2370,7 +2512,12 @@ impl App {
                 {
                     tab.busy = None;
                     match context {
-                        "start" => tab.form.error = Some(message),
+                        "start" => {
+                            tab.form.error = Some(message);
+                            if tab.snapshot.is_none() {
+                                tab.original_repo_root = None;
+                            }
+                        }
                         "deliver-branch-exists" => {
                             tab.delivery_error = Some(message);
                             if self.pair.active_tab_id == id && !self.settings.open {
@@ -2732,6 +2879,29 @@ impl App {
                 self.pair.dropdown_anchor = self.pair.agent_slot_rects[idx];
                 self.pair.modal = Some(PairModal::AgentSlotDropdown(peer));
             }
+            PairHit::OpenBaseBranchDropdown => {
+                if self.pair.modal == Some(PairModal::BaseBranchDropdown) {
+                    self.pair.modal = None;
+                    self.pair.dropdown_index = None;
+                } else {
+                    self.pair_refresh_base_branches();
+                    self.pair.modal_scroll = 0.0;
+                    self.pair.dropdown_index = None;
+                    self.pair.dropdown_anchor = self.pair.base_branch_rect;
+                    self.pair.modal = Some(PairModal::BaseBranchDropdown);
+                }
+            }
+            PairHit::SelectBaseBranch(chosen) => {
+                let repo_root = self.pair_current_repo_root();
+                if let Some(tab) = self.pair.active_tab_mut() {
+                    tab.form.base_ref = chosen;
+                    tab.form.base_ref_repo = tab.form.base_ref.as_ref().and(repo_root);
+                }
+                if self.pair.modal == Some(PairModal::BaseBranchDropdown) {
+                    self.pair.modal = None;
+                    self.pair.dropdown_index = None;
+                }
+            }
             PairHit::AssignEmployee { peer, id } => {
                 let task_id = self.pair.active_tab_id;
                 self.pair_assign_employee_to_task(task_id, peer, &id);
@@ -3020,50 +3190,8 @@ impl App {
         }
         // 1. 设置内部锚定下拉菜单打开时：Esc 只关闭菜单，↑/↓/Enter 键盘选择。
         if self.pair.settings_dropdown_open() {
-            let item_hits: Vec<PairHit> = self
-                .pair
-                .dropdown_hits
-                .iter()
-                .filter(|(_, h)| !matches!(h, PairHit::ModalScrim | PairHit::ModalSurface))
-                .map(|(_, h)| h.clone())
-                .collect();
-            match &event.logical_key {
-                Key::Named(NamedKey::Escape) => {
-                    self.pair.modal = None;
-                    self.pair.dropdown_index = None;
-                    self.request_redraw();
-                    return true;
-                }
-                Key::Named(NamedKey::ArrowDown) if !item_hits.is_empty() => {
-                    let next = self
-                        .pair
-                        .dropdown_index
-                        .map_or(0, |i| (i + 1) % item_hits.len());
-                    self.pair.dropdown_index = Some(next);
-                    self.request_redraw();
-                    return true;
-                }
-                Key::Named(NamedKey::ArrowUp) if !item_hits.is_empty() => {
-                    let next = self.pair.dropdown_index.map_or(item_hits.len() - 1, |i| {
-                        if i == 0 { item_hits.len() - 1 } else { i - 1 }
-                    });
-                    self.pair.dropdown_index = Some(next);
-                    self.request_redraw();
-                    return true;
-                }
-                Key::Named(NamedKey::Enter) => {
-                    if let Some(idx) = self.pair.dropdown_index
-                        && let Some(hit) = item_hits.get(idx).cloned()
-                    {
-                        self.execute_pair_hit(hit, 0.0, 0.0);
-                    } else {
-                        self.pair.modal = None;
-                    }
-                    self.pair.dropdown_index = None;
-                    return true;
-                }
-                _ => return true,
-            }
+            let _ = self.pair_handle_dropdown_key(&event.logical_key);
+            return true;
         }
 
         // 2. 详情子页内快捷键：Ctrl+S 保存，Esc 退回主列表，Focused 名称输入框转发文本编辑。
@@ -3125,6 +3253,12 @@ impl App {
         } else {
             self.pointer.modifiers.control_key()
         };
+
+        if modal.as_ref().is_some_and(PairModal::is_anchored_dropdown)
+            && self.pair_handle_dropdown_key(logical_key)
+        {
+            return true;
+        }
 
         match logical_key {
             Key::Named(NamedKey::Escape) => {
@@ -3282,6 +3416,95 @@ impl App {
         let snap = self.pair.active_snapshot()?;
         let path = self.editor.documents.get(index)?.path.as_deref()?;
         rel_path_within_worktree(path, &snap.dev_worktree)
+    }
+
+    /// 解析发起结对表单针对指定 `repo_root` 实际应提交的基线引用。
+    #[must_use]
+    pub(crate) fn resolved_form_base_ref(
+        form: &PairCreateForm,
+        repo_root: &Path,
+    ) -> Option<String> {
+        form.base_ref_repo
+            .as_deref()
+            .is_none_or(|r| r == repo_root)
+            .then(|| form.base_ref.clone())
+            .flatten()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// 处理锚定下拉菜单的 `Esc` / `↑` / `↓` / `Enter` 键盘导航，按完整条目列表对齐高亮下标并自动滚入视口。
+    fn pair_handle_dropdown_key(&mut self, logical_key: &Key) -> bool {
+        let item_hits: Vec<PairHit> = if !self.pair.dropdown_items.is_empty() {
+            self.pair
+                .dropdown_items
+                .iter()
+                .map(|(_, _, h)| h.clone())
+                .collect()
+        } else {
+            self.pair
+                .dropdown_hits
+                .iter()
+                .filter(|(_, h)| !matches!(h, PairHit::ModalScrim | PairHit::ModalSurface))
+                .map(|(_, h)| h.clone())
+                .collect()
+        };
+        match logical_key {
+            Key::Named(NamedKey::Escape) => {
+                self.pair.modal = None;
+                self.pair.dropdown_index = None;
+                self.request_redraw();
+                true
+            }
+            Key::Named(NamedKey::ArrowDown) if !item_hits.is_empty() => {
+                let next = self
+                    .pair
+                    .dropdown_index
+                    .map_or(0, |i| (i + 1) % item_hits.len());
+                self.pair.dropdown_index = Some(next);
+                self.pair_scroll_dropdown_item_into_view(next);
+                self.request_redraw();
+                true
+            }
+            Key::Named(NamedKey::ArrowUp) if !item_hits.is_empty() => {
+                let next = self.pair.dropdown_index.map_or(item_hits.len() - 1, |i| {
+                    if i == 0 { item_hits.len() - 1 } else { i - 1 }
+                });
+                self.pair.dropdown_index = Some(next);
+                self.pair_scroll_dropdown_item_into_view(next);
+                self.request_redraw();
+                true
+            }
+            Key::Named(NamedKey::Enter) => {
+                if let Some(idx) = self.pair.dropdown_index
+                    && let Some(hit) = item_hits.get(idx).cloned()
+                {
+                    self.execute_pair_hit(hit, 0.0, 0.0);
+                } else {
+                    self.pair.modal = None;
+                }
+                self.pair.dropdown_index = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// 当键盘高亮条目超出锚定下拉菜单当前可视区时，自动滚动 `modal_scroll` 将其滚入视口。
+    fn pair_scroll_dropdown_item_into_view(&mut self, idx: usize) {
+        let Some(&(item_top, item_bottom, _)) = self.pair.dropdown_items.get(idx) else {
+            return;
+        };
+        let view_h = self.pair.modal_viewport.h;
+        if view_h <= 0.0 {
+            return;
+        }
+        let max_scroll = (self.pair.modal_content_h - view_h).max(0.0);
+        if item_top < self.pair.modal_scroll {
+            self.pair.modal_scroll = item_top.clamp(0.0, max_scroll);
+        } else if item_bottom > self.pair.modal_scroll + view_h {
+            self.pair.modal_scroll = (item_bottom - view_h).clamp(0.0, max_scroll);
+        }
     }
 
     /// 返回当前活动任务两位伙伴的实时协同在场状态。
