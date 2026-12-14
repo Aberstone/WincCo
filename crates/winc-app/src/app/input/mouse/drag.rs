@@ -649,10 +649,7 @@ impl App {
                 self.overlays.picker.scroll = (scroll / PICKER_ROW).round() * PICKER_ROW;
             }
             Scrollbar::Picker => self.overlays.picker.scroll = scroll,
-            Scrollbar::PairTimeline => {
-                self.scroll_pair_timeline_to(scroll);
-                return;
-            }
+            Scrollbar::PairTimeline => return self.scroll_pair_timeline_to(scroll),
             _ => self.search_dialog.scroll = scroll,
         }
         self.request_redraw();

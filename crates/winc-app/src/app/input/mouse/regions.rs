@@ -167,7 +167,7 @@ impl App {
     ///
     /// 点在卡片外面（遮罩上）时关闭设置，不会同时点到下方的内容。正在编辑时，点到输入框
     /// 以外的地方先离开输入框（见 [`App::settings_leave_field`]），再处理这次点击。
-    pub(super) fn click_settings(&mut self, x: f32, y: f32) {
+    pub(in crate::app) fn click_settings(&mut self, x: f32, y: f32) {
         let layout = self.settings_layout();
         let part = self.settings_part_at(x, y);
 

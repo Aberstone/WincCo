@@ -133,20 +133,8 @@ impl App {
         self.end_pane_hold_of(button);
         let pressed_tab = self.pointer.pressed_tab.take();
         let (x, y) = self.pointer.mouse;
-        // 严格按绘制反序分发点击：设置浮层（及其内部锚定下拉菜单）始终高于底部面板与工作区。
-        if self.settings.open {
-            self.reset_blink();
-            self.request_redraw();
-            if self.pair_handle_settings_dropdown_click(x, y, button) {
-                return;
-            }
-            if button == MouseButton::Left {
-                self.click_settings(x, y);
-            }
+        if self.pair_on_settings_mouse_press(x, y, button) {
             return;
-        }
-        if self.layout.text.contains(x, y) && !self.in_pair_panel(x, y) {
-            self.pair_detach_follow();
         }
         // 就地重命名期间的按下先确认重命名；等待应答时语言提示卡片上的按下不起作用：快速修复的
         // 编辑会被拒绝。
@@ -459,41 +447,8 @@ impl App {
             return;
         }
 
-        // Agent 结对窗口级开关、右侧面板 6px 竖向分隔条拖动/双击复位、时间线快速滚动条与面板点击
-        // （低于设置、对话框、窗口边缘调整区与 CSD 窗口控制按钮，高于编辑区）。
-        let over_window_chrome = !self.pair.workspace_modal_open()
-            && (self.resize_edge_at(x, y).is_some() || self.window_control_at(x, y).is_some());
-        if !over_window_chrome {
-            if button == MouseButton::Left
-                && !self.pair.workspace_modal_open()
-                && self.pair_enabled()
-                && self.layout.pair_button.contains(x, y)
-            {
-                self.click_pair_panel_button();
-                return;
-            }
-            if button == MouseButton::Left
-                && self.pair_panel_shown()
-                && !self.pair.workspace_modal_open()
-                && self.layout.pair_divider.contains(x, y)
-            {
-                if self.click_count(x, y) == 2 {
-                    self.reset_pair_panel_width();
-                } else {
-                    let size = self.layout.pair_panel.w;
-                    self.pointer.drag = Drag::PairPanelDivider { start: x, size };
-                }
-                return;
-            }
-            if button == MouseButton::Left
-                && let Some(grab) = self.list_scrollbar_grab(Scrollbar::PairTimeline, x, y)
-            {
-                self.grab_scrollbar(Scrollbar::PairTimeline, grab);
-                return;
-            }
-            if self.pair_handle_workspace_click(x, y, button) {
-                return;
-            }
+        if self.pair_on_workspace_mouse_press(x, y, button) {
+            return;
         }
 
         // 全屏查看的图位于编辑区上层，落在其范围内的点击只由查看器处理。
@@ -591,8 +546,6 @@ impl App {
                 self.set_focus(focus);
                 self.click_field(x, y);
             }
-            Target::PairButton => self.click_pair_panel_button(),
-            Target::PairDivider => {}
             Target::Search => self.click_search(x, y),
             // 双击分隔条恢复默认宽度。
             Target::Splitter if self.click_count(x, y) == 2 => {
@@ -620,7 +573,7 @@ impl App {
             Target::Browser => self.open_in_browser(),
             Target::RunFile => self.run_active_file(),
             Target::PluginButton(bar, index) => self.press_plugin_button(bar, index),
-            Target::PairPill(peer) => self.pair_toggle_follow(peer),
+            Target::Pair(hit) => self.pair_click_target(hit),
             Target::MarkdownLink(link) => self.open_markdown_link(link),
             Target::MarkdownToc(target) => self.press_toc(target),
             Target::MarkdownText(_) => self.click_markdown(x, y),
@@ -995,7 +948,7 @@ impl App {
 
     /// 按下滚动条 `bar`，抓住滑块 `grab` 处开始拖；点在轨道上时滑块立即跳到鼠标处，
     /// 无需等待鼠标移动。
-    pub(super) fn grab_scrollbar(&mut self, bar: Scrollbar, grab: f32) {
+    pub(in crate::app) fn grab_scrollbar(&mut self, bar: Scrollbar, grab: f32) {
         self.settle_glides();
         self.pointer.drag = Drag::Scrollbar { bar, grab };
         let (x, y) = self.pointer.mouse;

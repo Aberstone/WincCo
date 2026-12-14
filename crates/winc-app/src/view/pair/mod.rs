@@ -343,9 +343,21 @@ pub(in crate::view) fn draw_pill_tag(
     rect.right()
 }
 
-/// 绘制当前打开中的工作区结对模态框或面板下拉菜单（仅当设置浮层未打开时调用）。
-pub(in crate::view) fn draw_workspace_modals(app: &mut App, frame: &mut Frame<'_>) {
+/// 若设置浮层未打开且存在工作区级结对模态框或面板下拉菜单，则完成绘制并返回 `true`。
+pub(in crate::view) fn draw_workspace_modals(app: &mut App, frame: &mut Frame<'_>) -> bool {
+    if app.settings.open || !app.pair.workspace_modal_open() {
+        return false;
+    }
     modal::draw_workspace(app, frame);
+    true
+}
+
+/// 若右侧 Agent 结对面板可见，按当前窗口圆角规范修整其卡片四角。
+pub(in crate::view) fn draw_panel_corners(app: &App, frame: &mut Frame<'_>) {
+    let rect = app.layout.pair.panel;
+    if rect.w > 0.0 && rect.h > 0.0 {
+        frame.round_surface_corners(rect, app.island_corners(rect), app.palette.frame_bg);
+    }
 }
 
 /// 绘制打开在「设置 › Agent 结对」卡片之上的锚定下拉菜单。

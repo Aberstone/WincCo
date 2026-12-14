@@ -223,22 +223,8 @@ impl App {
                 return;
             }
         }
-        let pair_dy = match delta {
-            MouseScrollDelta::LineDelta(_, lines) => -lines * 42.0,
-            MouseScrollDelta::PixelDelta(p) => {
-                let scale = (self.frame.renderer.as_ref()).map_or(1.0, |renderer| renderer.scale());
-                -(p.y as f32) / scale
-            }
-        };
-        if self.overlays.alert.is_none()
-            && self.popup().is_none()
-            && self.overlays.form_dialog.is_none()
-            && self.pair_handle_wheel(x, y, pair_dy)
-        {
+        if self.pair_on_mouse_wheel(x, y, delta) {
             return;
-        }
-        if !self.settings.open && self.layout.editor.contains(x, y) && !self.in_pair_panel(x, y) {
-            self.pair_detach_follow();
         }
         // 在文件中查找的对话框（或辅助栏的「搜索」）在鼠标下、上面没有盖着别的东西时才交给它：
         // 设置、对话框、提示框、菜单和命令面板都在它上面。

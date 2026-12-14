@@ -52,6 +52,11 @@ WincCo maintains a clean, layered downstream fork on top of upstream Winc releas
   3. Pass all verification commands (`cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test`, `cargo test -p xtask`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`).
   4. Update `origin/co-main` via `git push --force-with-lease origin co-main` (performed ONLY at upstream release upgrade milestones) and sync multi-platform release builds.
 
+### Thin Host Hook Rules
+
+- Upstream `winc-*` host files may only contain 1–3 line delegation hooks into `app/pair/*` (e.g. `app/pair/hooks.rs`), `view/pair/*`, or `view/settings/pair.rs` — never multi-line inline feature bodies.
+- Host structs and enums (`Layout`, `Hover`, `Target`, etc.) must aggregate Pair state behind a single wrapper field or variant (`Layout::pair`, `Hover::Pair(PairHover)`, `Target::Pair(PairHover)`) placed at the tail of the declaration to minimize upstream rebase conflicts.
+
 ## Required Verification Commands
 
 Run all of the following cleanly before committing or opening a PR:

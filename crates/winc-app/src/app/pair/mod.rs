@@ -13,6 +13,7 @@
 pub(crate) mod adapter;
 pub(crate) mod branches;
 pub(crate) mod follow;
+mod hooks;
 #[cfg(test)]
 mod layout_tests;
 pub(crate) mod multiline;
@@ -43,6 +44,7 @@ use winit::keyboard::{Key, NamedKey};
 pub(crate) use adapter::AgentPreset;
 pub(crate) use branches::{DiscoveredBranches, discover_from_git_state, merge_branch_sources};
 pub(crate) use follow::FollowController;
+pub use hooks::PairHover;
 pub(crate) use multiline::PairMultilineField;
 pub(crate) use panel::{PAIR_PANEL_HEADER, PairTaskStage, PairTaskTab};
 pub(crate) use roster::{
@@ -2683,7 +2685,7 @@ impl App {
                 CursorIcon::Default
             });
         }
-        if self.pair_panel_shown() && self.layout.pair_divider.contains(x, y) {
+        if self.pair_panel_shown() && self.layout.pair.divider.contains(x, y) {
             return Some(CursorIcon::ColResize);
         }
         if self.in_pair_panel(x, y) {

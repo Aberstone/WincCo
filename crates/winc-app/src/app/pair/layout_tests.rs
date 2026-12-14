@@ -7,7 +7,7 @@ use wincco_pair::{DualTrackState, PairPeer, PairSessionState, PeerPresence};
 use winit::event::MouseButton;
 use winit::window::CursorIcon;
 
-use super::{AgentPreset, PairSnapshot, PairUiMessage};
+use super::{AgentPreset, PairHover, PairSnapshot, PairUiMessage};
 use crate::app::input::mouse::Target;
 use crate::app::{App, Hover};
 use crate::layout::Layout;
@@ -89,7 +89,8 @@ fn top_bar_pair_pills_layout_aligns_with_run_file_and_tabs_open_or_closed_panel(
 
         let pills = app
             .layout
-            .pair_pills
+            .pair
+            .pills
             .expect("活跃结对会话应在前台窗格排布伙伴胶囊");
         let [pill_a, pill_b] = pills.pills;
         assert_eq!(pill_a.peer, PairPeer::AgentA);
@@ -149,20 +150,20 @@ fn top_bar_pair_pills_only_place_on_focused_front_pane_and_degrade_when_narrow()
     app.panes.front = Some(focused_pane);
     app.editor.panes.focused = second_pane;
     app.place_pair_pills();
-    assert_eq!(app.layout.pair_pills, None);
+    assert_eq!(app.layout.pair.pills, None);
     assert_eq!(app.layout.tabs.w, tabs_w_before);
 
     // 2. `drawing_background = true` 期间同样不得排布胶囊。
     app.editor.panes.focused = focused_pane;
     app.panes.drawing_background = true;
     app.place_pair_pills();
-    assert_eq!(app.layout.pair_pills, None);
+    assert_eq!(app.layout.pair.pills, None);
     assert_eq!(app.layout.tabs.w, tabs_w_before);
     app.panes.drawing_background = false;
 
     // 3. 回到前台聚焦窗格后正常排布。
     app.place_pair_pills();
-    assert!(app.layout.pair_pills.is_some());
+    assert!(app.layout.pair.pills.is_some());
     assert!(app.layout.tabs.w < tabs_w_before);
 
     // 4. 极窄窗格下优雅降级为 `None`，确保剩余 `tabs.w` 不低于 `2 * BUTTON + 2 * TAB_GAP`（64px）与 `BUTTON * 3.0`。
@@ -175,14 +176,14 @@ fn top_bar_pair_pills_only_place_on_focused_front_pane_and_degrade_when_narrow()
     let too_narrow_w = total_w + TAB_GAP + min_overflow_w - 1.0;
     app.layout.tabs.w = too_narrow_w;
     app.place_pair_pills();
-    assert_eq!(app.layout.pair_pills, None);
+    assert_eq!(app.layout.pair.pills, None);
     assert_eq!(app.layout.tabs.w, too_narrow_w);
 
     // 达到 `total_w + TAB_GAP + BUTTON * 3.0` 后正常放置，且剩余 `tabs.w >= 2 * BUTTON + 2 * TAB_GAP`。
     let sufficient_w = total_w + TAB_GAP + BUTTON * 3.0;
     app.layout.tabs.w = sufficient_w;
     app.place_pair_pills();
-    assert!(app.layout.pair_pills.is_some());
+    assert!(app.layout.pair.pills.is_some());
     assert!(app.layout.tabs.w >= min_overflow_w);
 }
 
@@ -220,7 +221,8 @@ fn top_bar_pair_pills_anchor_and_click_on_focused_lower_column_split_pane() {
     app.place_pair_pills();
     let pills = app
         .layout
-        .pair_pills
+        .pair
+        .pills
         .expect("上下分栏的下方聚焦窗格应在其自身标签栏放置伙伴胶囊");
     let [pill_a, pill_b] = pills.pills;
     let expected_y =
@@ -253,14 +255,17 @@ fn top_bar_pair_pills_anchor_and_click_on_focused_lower_column_split_pane() {
     let click_y = pill_a.rect.y + 8.0;
     assert!(matches!(
         app.target_at(click_x, click_y),
-        Target::PairPill(PairPeer::AgentA)
+        Target::Pair(PairHover::Pill(PairPeer::AgentA))
     ));
     assert_eq!(
         app.hover_at(click_x, click_y),
-        Hover::PairPill(PairPeer::AgentA)
+        Hover::Pair(PairHover::Pill(PairPeer::AgentA))
     );
     app.on_mouse_move(click_x, click_y);
-    assert_eq!(app.pointer.hover, Hover::PairPill(PairPeer::AgentA));
+    assert_eq!(
+        app.pointer.hover,
+        Hover::Pair(PairHover::Pill(PairPeer::AgentA))
+    );
     assert_eq!(app.pointer.cursor_icon, CursorIcon::Pointer);
 
     app.on_mouse_down(MouseButton::Left);
@@ -274,7 +279,7 @@ fn top_bar_pair_pills_anchor_and_click_on_focused_lower_column_split_pane() {
     let click_by = pill_b.rect.y + 8.0;
     assert!(matches!(
         app.target_at(click_bx, click_by),
-        Target::PairPill(PairPeer::AgentB)
+        Target::Pair(PairHover::Pill(PairPeer::AgentB))
     ));
     app.on_mouse_move(click_bx, click_by);
     app.on_mouse_down(MouseButton::Left);
@@ -308,7 +313,7 @@ fn split_preview_and_merge_panes_preserve_full_pair_pills_clip() {
         full_editor.h,
     );
 
-    let pills = app.layout.pair_pills.expect("胶囊布局应已计算");
+    let pills = app.layout.pair.pills.expect("胶囊布局应已计算");
     let [pill_a, pill_b] = pills.pills;
     assert_eq!(
         pills.clip,
@@ -341,18 +346,21 @@ fn clicking_background_pane_tab_controls_after_relayout_does_not_hijack_to_pair_
     // 1. 上一帧焦点在窄窗格（或另一侧窗格），已绘制帧的 `top_bar_pills` 为空（或仅含旧窗格位置）。
     app.pair.top_bar_pills.clear();
 
-    // 2. 用户点击后台窗格右端 `⌄`/`+` 时，`on_mouse_down` 先切焦点并运行 `relayout` 更新 `layout.pair_pills`。
+    // 2. 用户点击后台窗格右端 `⌄`/`+` 时，`on_mouse_down` 先切焦点并运行 `relayout` 更新 `layout.pair.pills`。
     prepare_app_layout(&mut app, 1440.0, 900.0);
     app.place_pair_pills();
-    let new_pills = app.layout.pair_pills.expect("新聚焦窗格已排布 pair_pills");
+    let new_pills = app.layout.pair.pills.expect("新聚焦窗格已排布 pair_pills");
     let click_x = new_pills.pills[1].rect.x + 8.0;
     let click_y = new_pills.pills[1].rect.y + 8.0;
 
     // 3. 点击必须按上一帧实际绘制的 `top_bar_pills` 经由 `target_at` / `on_mouse_down` 判定，
-    //    不得被刚移动过来的 `layout.pair_pills` 劫持为 `Target::PairPill`。
+    //    不得被刚移动过来的 `layout.pair.pills` 劫持为 `Target::PairPill`。
     assert!(
-        !matches!(app.target_at(click_x, click_y), Target::PairPill(_)),
-        "后台窗格 `⌄`/`+` 的点击不得被 relayout 后新排布的 layout.pair_pills 劫持为 PairPill"
+        !matches!(
+            app.target_at(click_x, click_y),
+            Target::Pair(PairHover::Pill(_))
+        ),
+        "后台窗格 `⌄`/`+` 的点击不得被 relayout 后新排布的 layout.pair.pills 劫持为 PairPill"
     );
     app.on_mouse_move(click_x, click_y);
     app.on_mouse_down(MouseButton::Left);
@@ -393,7 +401,8 @@ fn overlays_covering_lower_pane_pair_pills_block_follow_click_and_hover() {
     app.place_pair_pills();
     let pills = app
         .layout
-        .pair_pills
+        .pair
+        .pills
         .expect("下方聚焦窗格应排布 pair_pills");
     let [pill_a, pill_b] = pills.pills;
     app.pair.top_bar_pills = pills
@@ -414,18 +423,27 @@ fn overlays_covering_lower_pane_pair_pills_block_follow_click_and_hover() {
     assert!(!app.layout.picker.contains(bx, by));
 
     assert!(matches!(app.target_at(ax, ay), Target::Picker));
-    assert_ne!(app.hover_at(ax, ay), Hover::PairPill(PairPeer::AgentA));
+    assert_ne!(
+        app.hover_at(ax, ay),
+        Hover::Pair(PairHover::Pill(PairPeer::AgentA))
+    );
     app.on_mouse_move(ax, ay);
-    assert_ne!(app.pointer.hover, Hover::PairPill(PairPeer::AgentA));
+    assert_ne!(
+        app.pointer.hover,
+        Hover::Pair(PairHover::Pill(PairPeer::AgentA))
+    );
     assert_ne!(app.pointer.cursor_icon, CursorIcon::Pointer);
     app.on_mouse_down(MouseButton::Left);
     assert_eq!(app.pair.follow.following(), None);
 
     assert!(matches!(
         app.target_at(bx, by),
-        Target::PairPill(PairPeer::AgentB)
+        Target::Pair(PairHover::Pill(PairPeer::AgentB))
     ));
-    assert_eq!(app.hover_at(bx, by), Hover::PairPill(PairPeer::AgentB));
+    assert_eq!(
+        app.hover_at(bx, by),
+        Hover::Pair(PairHover::Pill(PairPeer::AgentB))
+    );
     app.on_mouse_move(bx, by);
     assert_eq!(app.pointer.cursor_icon, CursorIcon::Pointer);
     app.on_mouse_down(MouseButton::Left);
@@ -451,9 +469,15 @@ fn overlays_covering_lower_pane_pair_pills_block_follow_click_and_hover() {
         app.target_at(ax, ay),
         Target::GitPanel(_) | Target::Log(_) | Target::LogText
     ));
-    assert_ne!(app.hover_at(ax, ay), Hover::PairPill(PairPeer::AgentA));
+    assert_ne!(
+        app.hover_at(ax, ay),
+        Hover::Pair(PairHover::Pill(PairPeer::AgentA))
+    );
     app.on_mouse_move(ax, ay);
-    assert_ne!(app.pointer.hover, Hover::PairPill(PairPeer::AgentA));
+    assert_ne!(
+        app.pointer.hover,
+        Hover::Pair(PairHover::Pill(PairPeer::AgentA))
+    );
     assert_ne!(app.pointer.cursor_icon, CursorIcon::Pointer);
     app.on_mouse_down(MouseButton::Left);
     assert_eq!(app.pair.follow.following(), None);
@@ -463,10 +487,13 @@ fn overlays_covering_lower_pane_pair_pills_block_follow_click_and_hover() {
     app.git.panel.full = false;
     assert!(matches!(
         app.target_at(ax, ay),
-        Target::PairPill(PairPeer::AgentA)
+        Target::Pair(PairHover::Pill(PairPeer::AgentA))
     ));
     app.on_mouse_move(ax, ay);
-    assert_eq!(app.pointer.hover, Hover::PairPill(PairPeer::AgentA));
+    assert_eq!(
+        app.pointer.hover,
+        Hover::Pair(PairHover::Pill(PairPeer::AgentA))
+    );
     assert_eq!(app.pointer.cursor_icon, CursorIcon::Pointer);
     app.on_mouse_down(MouseButton::Left);
     assert_eq!(app.pair.follow.following(), Some(PairPeer::AgentA));

@@ -7,6 +7,43 @@ use wincco_pair::PairPeer;
 
 use crate::theme::TAB_GAP;
 
+/// Agent 结对界面在窗口排版中的共享几何槽位，集中收纳于 [`crate::layout::Layout::pair`]。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PairLayout {
+    /// 窗口右上角固定位置的 Agent 结对面板开关按钮（有右端窗口控制组时位于 `controls` 左侧
+    /// 12px，否则贴右端内缩 6px）；模块禁用时为空矩形。
+    pub button: Rect,
+    /// 结对会话活跃且处于前台聚焦窗格时，标签栏右端的两位伙伴在场胶囊排布；由
+    /// `App::place_pair_pills` 计算。
+    pub pills: Option<TopBarPeerPills>,
+    /// 编辑区右侧停靠的 Agent 结对面板；不显示时尺寸为 0。由 `App::place_pair_panel` 计算。
+    pub panel: Rect,
+    /// 编辑区和 Agent 结对面板之间的 6px 竖向分隔条：左右拖动调整面板宽度，双击复位。
+    pub divider: Rect,
+}
+
+/// 当窗口右上角 `pair_button` 与面板标题栏 `header` 纵向重叠且落入其右边界内时，将标题栏
+/// 可用右边界 `end` 进一步收窄到 `pair_button.x - TAB_GAP`。
+#[must_use]
+pub fn clamp_pair_button_right(header: Rect, pair_button: Rect, end: f32) -> f32 {
+    let overlaps =
+        pair_button.w > 0.0 && pair_button.y < header.bottom() && pair_button.bottom() > header.y;
+    if overlaps && pair_button.x < header.right() {
+        end.min(pair_button.x - TAB_GAP)
+    } else {
+        end
+    }
+}
+
+/// 在设置搜索中匹配「Agent 结对」页条目。
+#[must_use]
+pub fn search_pair_settings(whole: bool, query: &str) -> Vec<crate::layout::Setting> {
+    (whole || crate::layout::Setting::PairSettings.matches(query))
+        .then_some(crate::layout::Setting::PairSettings)
+        .into_iter()
+        .collect()
+}
+
 /// 顶栏伙伴在场胶囊的高度（逻辑像素）。
 pub const PAIR_PILL_H: f32 = 22.0;
 /// 顶栏两个伙伴胶囊之间的横向间距（逻辑像素）。

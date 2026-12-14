@@ -565,19 +565,6 @@ impl App {
         self.request_redraw();
     }
 
-    /// 返回底部终端面板当前是否处于可见状态（右侧终端不占用纵向高度预算）。
-    #[must_use]
-    fn bottom_terminal_visible(&self) -> bool {
-        use crate::app::terminal::Dock;
-        for dock in [Dock::Primary, Dock::Other] {
-            let (shown, on_right) = self.dock_shown(dock);
-            if shown > 0.0 && !on_right && self.terminal.fullscreen_dock().is_none() {
-                return true;
-            }
-        }
-        false
-    }
-
     /// 排版时放置面板：占窗口底部的整个宽度（侧栏和编辑区下方），侧栏和编辑区随之变矮；最大化
     /// 时铺满顶栏以下的部分，盖在侧栏和编辑区上面。编辑区放不下最矮的面板时不显示。显示、隐藏的
     /// 过渡中面板整个从状态栏后面滑上来、滑下去，侧栏和编辑区随露出的高度伸缩。
@@ -591,8 +578,6 @@ impl App {
         };
         let full = self.git.panel.full;
         let height = self.git.panel.height.unwrap_or(DEFAULT_HEIGHT);
-        let term_bottom = self.bottom_terminal_visible();
-        let term_height = self.terminal.height;
         let l = &mut self.layout;
         l.git_panel = Rect::default();
         l.git_divider = Rect::default();
@@ -611,30 +596,7 @@ impl App {
         if room < MIN_HEIGHT {
             return;
         }
-        // 当底部终端同时打开时，与 Git 面板按超出最小高度的比例公平分配余量，确保编辑区保留 >= 120。
-        let mut h = height.clamp(MIN_HEIGHT, room);
-        if term_bottom {
-            let term_min = crate::app::terminal::MIN_HEIGHT + ISLAND_GAP;
-            let term_want = {
-                let th = if term_height > 0.0 {
-                    term_height
-                } else {
-                    crate::app::terminal::DEFAULT_HEIGHT
-                };
-                th.max(crate::app::terminal::MIN_HEIGHT) + ISLAND_GAP
-            };
-            let budget = (l.editor.h - EDITOR_MIN).max(0.0);
-            let total_min = (MIN_HEIGHT + ISLAND_GAP) + term_min;
-            let total_want = (h + ISLAND_GAP) + term_want;
-            if total_want > budget && budget >= total_min {
-                let extra = budget - total_min;
-                let extra_want = (total_want - total_min).max(1.0);
-                let git_extra = (h - MIN_HEIGHT).max(0.0);
-                h = (MIN_HEIGHT + extra * (git_extra / extra_want))
-                    .round()
-                    .clamp(MIN_HEIGHT, room);
-            }
-        }
+        let h = height.clamp(MIN_HEIGHT, room);
         let cut = ((h + ISLAND_GAP) * share).round();
         for rect in [
             &mut l.editor,
