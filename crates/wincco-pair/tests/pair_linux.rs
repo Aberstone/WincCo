@@ -1031,6 +1031,39 @@ fn live_gitignore_removal_reconciles_edited_file_without_flush_or_reedit() {
         fs::read_to_string(sandbox.agent_a_dir().join("packages/generated.txt")).unwrap(),
         expected
     );
+
+    // 4. 模拟编辑器显式保存路径（NotifyDevSaved 在 watcher 轮询前先行调用 `sync_file_from(Dev, ...)`）：
+    // 先重新忽略并在 A 上再次修改，再由 Dev 显式同步清空 `.gitignore`，随后仅调用 `poll_watcher()` 即应完成对账。
+    fs::write(
+        sandbox.dev_worktree().join("packages/.gitignore"),
+        "generated.txt\n",
+    )
+    .unwrap();
+    let _ = engine
+        .sync_file_from(ReplicaSite::Dev, Path::new("packages/.gitignore"))
+        .unwrap();
+    fs::write(
+        sandbox.agent_a_dir().join("packages/generated.txt"),
+        "header\nshared-body\nfrom-a\nfrom-a-after-editor-save\n",
+    )
+    .unwrap();
+    fs::write(sandbox.dev_worktree().join("packages/.gitignore"), "").unwrap();
+    let _ = engine
+        .sync_file_from(ReplicaSite::Dev, Path::new("packages/.gitignore"))
+        .unwrap();
+
+    let expected_after_save = "header\nshared-body\nfrom-a\nfrom-a-after-editor-save\n";
+    let _ = engine.poll_watcher().unwrap();
+    assert_eq!(
+        fs::read_to_string(sandbox.dev_worktree().join("packages/generated.txt")).unwrap(),
+        expected_after_save,
+        "即使编辑器先通过 sync_file_from 同步了 .gitignore，下一次 poll_watcher 仍须对账受影响子树"
+    );
+    assert_eq!(
+        fs::read_to_string(sandbox.agent_b_dir().join("packages/generated.txt")).unwrap(),
+        expected_after_save,
+        "Agent B 也必须在显式保存 .gitignore 后的下次 poll_watcher 中收到最新内容且无重复原文"
+    );
     sandbox.cleanup().unwrap();
 }
 

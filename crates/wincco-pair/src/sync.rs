@@ -19,7 +19,6 @@ use std::sync::mpsc::{self, Receiver};
 
 use ignore::WalkBuilder;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use winc_core::hash::Fnv;
 
 use crate::crdt::{CrdtDoc, OpId, ReplicaSite, diff_to_ops, line_char_spans};
 use crate::error::PairError;
@@ -28,13 +27,11 @@ use crate::sandbox::{
 };
 use crate::sync_guard::{
     DirIgnoreState, IgnoreCache, ReplicaEntry, classify_replica_entry,
-    has_symlink_component_within, is_gitignore_path, is_walk_not_found,
-    read_file_optional_with_retry, read_file_with_retry, remove_file_with_retry,
-    resolve_contained_dir, visible_ids_after_local_ops, write_file_with_retry,
+    has_symlink_component_within, hash_bytes, is_binary_bytes, is_gitignore_path,
+    is_walk_not_found, normalize_line_endings, read_file_optional_with_retry, read_file_with_retry,
+    remove_file_with_retry, resolve_contained_dir, visible_ids_after_local_ops,
+    write_file_with_retry,
 };
-
-/// 二进制文件嗅探时最多检查的前缀字节数（8 KiB）。
-const BINARY_PROBE_BYTES: usize = 8192;
 
 /// 跟踪文件的磁盘换行风格。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,6 +222,8 @@ pub struct SyncEngine {
     files: BTreeMap<PathBuf, TrackedFile>,
     /// 因 `.gitignore` 变更暂时退出活跃同步的已跟踪文件基线，重新纳入同步时复用以避免重复合并原文。
     suspended_files: BTreeMap<PathBuf, TrackedFile>,
+    /// 经共享同步路径应用的 `.gitignore` 变更对应待对账子树根目录（供下次轮询立即扫描新纳入文件）。
+    pending_gitignore_scopes: BTreeSet<PathBuf>,
     expected_deletions: HashMap<(ReplicaSite, PathBuf), bool>,
     metrics: SyncMetrics,
     watcher: Option<LiveWatcher>,
@@ -250,6 +249,7 @@ impl SyncEngine {
             ignore_root_co_soul,
             files: BTreeMap::new(),
             suspended_files: BTreeMap::new(),
+            pending_gitignore_scopes: BTreeSet::new(),
             expected_deletions: HashMap::new(),
             metrics: SyncMetrics::default(),
             watcher: None,
@@ -396,7 +396,7 @@ impl SyncEngine {
         }
 
         // 本轮批处理开始时清空一次 `.gitignore` 缓存，随后批内所有事件与扫描复用同一编译结果。
-        if rescan_all || !raw_paths.is_empty() {
+        if rescan_all || !raw_paths.is_empty() || !self.pending_gitignore_scopes.is_empty() {
             self.refresh_ignore_rules();
         }
 
@@ -481,6 +481,16 @@ impl SyncEngine {
         }
 
         let mut seen = BTreeSet::new();
+        while let Some(scope_dir) = self.pending_gitignore_scopes.pop_first() {
+            self.enqueue_gitignore_scope_reconcile(
+                &scope_dir,
+                &mut worklist,
+                &mut seen,
+                &mut retry_signals,
+                &mut errors,
+            );
+        }
+
         let mut outcomes = Vec::new();
         while let Some((site, rel)) = worklist.pop_front() {
             if !seen.insert((site, rel.clone())) {
@@ -488,14 +498,9 @@ impl SyncEngine {
             }
             match self.sync_file_from(site, &rel) {
                 Ok(outcome) => {
-                    if is_gitignore_path(&rel)
-                        && matches!(
-                            outcome,
-                            SyncOutcome::Synced { .. } | SyncOutcome::Deleted { .. }
-                        )
-                    {
-                        self.enqueue_gitignore_subtree_reconcile(
-                            &rel,
+                    while let Some(scope_dir) = self.pending_gitignore_scopes.pop_first() {
+                        self.enqueue_gitignore_scope_reconcile(
+                            &scope_dir,
                             &mut worklist,
                             &mut seen,
                             &mut retry_signals,
@@ -533,18 +538,16 @@ impl SyncEngine {
         Ok(batch.outcomes)
     }
 
-    /// 当 `.gitignore` 规则在实时会话中发生变更或删除后，立即扫描受影响子树并把新纳入且存在差异的文件
-    /// 加入当前批处理队列，同时挂起新转为忽略的已跟踪文件。
-    fn enqueue_gitignore_subtree_reconcile(
+    /// 当 `.gitignore` 规则变更或删除后，扫描受影响子树 `scope_dir` 并把新纳入且存在差异的文件加入批处理队列。
+    fn enqueue_gitignore_scope_reconcile(
         &mut self,
-        gitignore_rel: &Path,
+        scope_dir: &Path,
         worklist: &mut VecDeque<(ReplicaSite, PathBuf)>,
         seen: &mut BTreeSet<(ReplicaSite, PathBuf)>,
         retry_signals: &mut Vec<WatchSignal>,
         errors: &mut Vec<PairError>,
     ) {
         self.suspend_ignored_tracked_files();
-        let scope_dir = gitignore_rel.parent().unwrap_or_else(|| Path::new(""));
         let mut candidates = BTreeSet::new();
 
         for site in ReplicaSite::all() {
@@ -828,7 +831,7 @@ impl SyncEngine {
             raw_hash,
         )?;
         if is_gitignore_path(&rel) {
-            self.refresh_ignore_rules();
+            self.on_gitignore_changed(&rel);
         }
 
         Ok(SyncOutcome::Synced {
@@ -887,6 +890,7 @@ impl SyncEngine {
             let _ = self.sync_file_from(trigger, rel)?;
         }
         self.suspend_ignored_tracked_files();
+        self.pending_gitignore_scopes.clear();
 
         // 严格校验所有非忽略文件在三目录中的类型一致性、存在性与字节哈希完全相等。
         let mut final_paths: BTreeSet<PathBuf> = self.files.keys().cloned().collect();
@@ -1087,6 +1091,14 @@ impl SyncEngine {
             fs::symlink_metadata(self.abs_path(site, rel))
                 .is_ok_and(|meta| meta.file_type().is_dir())
         })
+    }
+
+    /// 记录经共享同步路径应用的 `.gitignore` 变更：刷新规则缓存、挂起新忽略文件并登记待对账子树。
+    fn on_gitignore_changed(&mut self, rel: &Path) {
+        self.refresh_ignore_rules();
+        self.suspend_ignored_tracked_files();
+        let scope_dir = rel.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+        self.pending_gitignore_scopes.insert(scope_dir);
     }
 
     /// 清空分层 `.gitignore` 规则缓存，使后续检查即时读取最新规则。
@@ -1290,7 +1302,7 @@ impl SyncEngine {
             raw_hash,
         )?;
         if is_gitignore_path(rel) {
-            self.refresh_ignore_rules();
+            self.on_gitignore_changed(rel);
         }
         Ok(SyncOutcome::Synced {
             written_sites,
@@ -1320,7 +1332,7 @@ impl SyncEngine {
         self.files.remove(rel);
         self.suspended_files.remove(rel);
         if is_gitignore_path(rel) {
-            self.refresh_ignore_rules();
+            self.on_gitignore_changed(rel);
         }
         Ok(SyncOutcome::Deleted { deleted_sites })
     }
@@ -1432,42 +1444,6 @@ pub(crate) fn normalize_rel_path(path: &Path) -> Result<PathBuf, PairError> {
         }
     }
     Ok(out)
-}
-
-/// 计算字节切片的 64 位 FNV-1a 确定性哈希。
-fn hash_bytes(bytes: &[u8]) -> u64 {
-    let mut hasher = Fnv::new();
-    hasher.write(bytes);
-    hasher.finish()
-}
-
-/// 将 `\r\n`（以及孤立 `\r`）规范化为 `\n`。
-fn normalize_line_endings(text: &str) -> String {
-    if !text.contains('\r') {
-        return text.to_owned();
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\r' {
-            if chars.peek() == Some(&'\n') {
-                let _ = chars.next();
-            }
-            out.push('\n');
-        } else {
-            out.push(ch);
-        }
-    }
-    out
-}
-
-/// 通过前缀 NUL 字节和 UTF-8 合法性判断是否为二进制文件。
-fn is_binary_bytes(bytes: &[u8]) -> bool {
-    let probe_len = bytes.len().min(BINARY_PROBE_BYTES);
-    if bytes[..probe_len].contains(&0) {
-        return true;
-    }
-    std::str::from_utf8(bytes).is_err()
 }
 
 /// 读取文件磁盘快照并分类（不存在 / 二进制 / UTF-8 文本）。

@@ -16,10 +16,13 @@ use std::thread;
 use std::time::Duration;
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use winc_core::hash::Fnv;
 
 use crate::crdt::{CrdtOp, OpId, ReplicaSite};
 use crate::error::PairError;
 
+/// 二进制文件嗅探时最多检查的前缀字节数（8 KiB）。
+const BINARY_PROBE_BYTES: usize = 8192;
 /// Windows 文件共享锁冲突错误码（`ERROR_SHARING_VIOLATION`）。
 const WIN_ERROR_SHARING_VIOLATION: i32 = 32;
 /// Windows 文件区域锁冲突错误码（`ERROR_LOCK_VIOLATION`）。
@@ -276,6 +279,42 @@ pub(crate) fn is_walk_not_found(err: &ignore::Error) -> bool {
 /// 判断相对路径的叶文件名是否为 `.gitignore`。
 pub(crate) fn is_gitignore_path(rel: &Path) -> bool {
     rel.file_name() == Some(std::ffi::OsStr::new(".gitignore"))
+}
+
+/// 计算字节切片的 64 位 FNV-1a 确定性哈希。
+pub(crate) fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut hasher = Fnv::new();
+    hasher.write(bytes);
+    hasher.finish()
+}
+
+/// 将 `\r\n`（以及孤立 `\r`）规范化为 `\n`。
+pub(crate) fn normalize_line_endings(text: &str) -> String {
+    if !text.contains('\r') {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                let _ = chars.next();
+            }
+            out.push('\n');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// 通过前缀 NUL 字节和 UTF-8 合法性判断是否为二进制文件。
+pub(crate) fn is_binary_bytes(bytes: &[u8]) -> bool {
+    let probe_len = bytes.len().min(BINARY_PROBE_BYTES);
+    if bytes[..probe_len].contains(&0) {
+        return true;
+    }
+    std::str::from_utf8(bytes).is_err()
 }
 
 /// 判断 I/O 错误是否属于 Windows 文件共享锁导致的瞬时可重试错误。
