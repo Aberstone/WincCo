@@ -227,10 +227,96 @@ fn top_bar_pair_pills_anchor_and_click_on_focused_lower_column_split_pane() {
     );
     assert!((pill_b.rect.right() - lower_tabs.right()).abs() < 0.01);
     assert!((app.layout.tabs.right() - (pill_a.rect.x - TAB_GAP)).abs() < 0.01);
+    assert_eq!(
+        pills.clip,
+        Rect::new(lower_editor.x, lower_tabs.y, lower_editor.w, lower_tabs.h)
+    );
+    assert_eq!(pill_a.rect.intersect(pills.clip), pill_a.rect);
+    assert_eq!(pill_b.rect.intersect(pills.clip), pill_b.rect);
 
-    // 点击下方聚焦窗格中的胶囊能够正常切换跟随目标。
+    // 模拟当前帧绘制登记 `top_bar_pills` 后，点击下方聚焦窗格中的胶囊能够正常切换跟随目标。
+    app.pair.top_bar_pills = pills
+        .pills
+        .into_iter()
+        .map(|pill| (pill.rect.intersect(pills.clip), pill.peer))
+        .collect();
     let click_x = pill_a.rect.x + 8.0;
     let click_y = pill_a.rect.y + 8.0;
     assert!(app.pair_handle_workspace_click(click_x, click_y, winit::event::MouseButton::Left));
     assert_eq!(app.pair.follow.following(), Some(PairPeer::AgentA));
+}
+
+#[test]
+fn split_preview_and_merge_panes_preserve_full_pair_pills_clip() {
+    let mut app = App::for_test(
+        winc_editor::Editor::default(),
+        winc_config::Config::default(),
+    );
+    let tab_id = app.pair_new_tab();
+    app.pair_apply_ui_message(PairUiMessage::Started {
+        task_id: tab_id,
+        snapshot: Box::new(active_cjk_snapshot()),
+    });
+
+    prepare_app_layout(&mut app, 1440.0, 900.0);
+    let full_editor = app.layout.editor;
+    let tabs_y = app.layout.tabs.y;
+    let tabs_h = app.layout.tabs.h;
+
+    app.place_editor_parts();
+
+    // 模拟后续 `place_split()` 将 `layout.editor` 收窄为左半栏，或 `place_merge_panes()` 收窄为中间栏。
+    app.layout.editor = Rect::new(
+        full_editor.x,
+        full_editor.y,
+        (full_editor.w / 2.0).round(),
+        full_editor.h,
+    );
+
+    let pills = app.layout.pair_pills.expect("胶囊布局应已计算");
+    let [pill_a, pill_b] = pills.pills;
+    assert_eq!(
+        pills.clip,
+        Rect::new(full_editor.x, tabs_y, full_editor.w, tabs_h)
+    );
+    // 即使 `layout.editor` 已被分栏预览收窄到左半区，`pills.clip` 仍完整覆盖右侧两枚胶囊，不会裁成不可见。
+    assert!(pill_a.rect.x > app.layout.editor.right());
+    assert_eq!(pill_a.rect.intersect(pills.clip), pill_a.rect);
+    assert_eq!(pill_b.rect.intersect(pills.clip), pill_b.rect);
+}
+
+#[test]
+fn clicking_background_pane_tab_controls_after_relayout_does_not_hijack_to_pair_follow() {
+    let mut app = App::for_test(
+        winc_editor::Editor::default(),
+        winc_config::Config::default(),
+    );
+    let tab_id = app.pair_new_tab();
+    app.pair_apply_ui_message(PairUiMessage::Started {
+        task_id: tab_id,
+        snapshot: Box::new(active_cjk_snapshot()),
+    });
+
+    app.run_action(crate::keymap::Action::NewFile);
+    let _right_pane = app
+        .editor
+        .split(winc_editor::panes::Axis::Row)
+        .expect("split row pane");
+
+    // 1. 上一帧焦点在窄窗格（或另一侧窗格），已绘制帧的 `top_bar_pills` 为空（或仅含旧窗格位置）。
+    app.pair.top_bar_pills.clear();
+
+    // 2. 用户点击后台窗格右端 `⌄`/`+` 时，`on_mouse_down` 先切焦点并运行 `relayout` 更新 `layout.pair_pills`。
+    prepare_app_layout(&mut app, 1440.0, 900.0);
+    app.place_pair_pills();
+    let new_pills = app.layout.pair_pills.expect("新聚焦窗格已排布 pair_pills");
+    let click_x = new_pills.pills[1].rect.x + 8.0;
+    let click_y = new_pills.pills[1].rect.y + 8.0;
+
+    // 3. 点击必须按上一帧实际绘制的 `top_bar_pills` 判定，不得被刚移动过来的 `layout.pair_pills` 劫持。
+    assert!(
+        !app.pair_handle_workspace_click(click_x, click_y, winit::event::MouseButton::Left),
+        "后台窗格 `⌄`/`+` 的点击不得被 relayout 后新排布的 layout.pair_pills 劫持"
+    );
+    assert_eq!(app.pair.follow.following(), None);
 }

@@ -55,6 +55,8 @@ pub struct TopBarPeerPills {
     pub pills: [TopBarPill; 2],
     /// 整组胶囊的最左端横坐标（供顶栏标签区在其左侧截断）。
     pub left: f32,
+    /// 聚焦窗格完整标签栏行的裁剪矩形（在 `place_split` / `place_merge_panes` 切分 `editor` 之前捕获）。
+    pub clip: Rect,
 }
 
 /// 在聚焦窗格标签栏 `tab_bar` 右端 `right_edge` 左侧放置两位伙伴的紧凑胶囊 `[● A · Codex]` `[● B · Agy]`。
@@ -83,6 +85,7 @@ pub fn layout_top_bar_peer_pills(
             },
         ],
         left: x_a - TAB_GAP,
+        clip: tab_bar,
     }
 }
 

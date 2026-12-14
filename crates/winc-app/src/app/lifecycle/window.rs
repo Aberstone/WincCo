@@ -592,9 +592,11 @@ impl App {
         }
 
         let right_edge = l.tabs.right();
-        l.pair_pills = Some(crate::layout::pair::layout_top_bar_peer_pills(
-            l.tabs, right_edge, w_a, w_b,
-        ));
+        let mut pills =
+            crate::layout::pair::layout_top_bar_peer_pills(l.tabs, right_edge, w_a, w_b);
+        // 在 `place_split` / `place_merge_panes` 收窄 `l.editor` 之前，捕获聚焦窗格完整的标签行裁剪区。
+        pills.clip = Rect::new(l.editor.x, l.tabs.y, l.editor.w, l.tabs.h);
+        l.pair_pills = Some(pills);
         l.tabs.w = (l.tabs.w - total_w - TAB_GAP).max(0.0);
     }
 
