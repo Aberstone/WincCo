@@ -19,6 +19,7 @@ pub mod error;
 pub mod sandbox;
 mod sandbox_ops;
 pub mod sync;
+mod sync_guard;
 
 pub use coordinator::{
     DualTrackState, JumpLocation, PairAgent, PairAgentEvent, PairPeer, PairSession,
@@ -33,4 +34,6 @@ pub use sandbox::{
     ChangedFile, ChangedFileKind, CommandCheckResult, DEFAULT_VERIFY_TIMEOUT, DeliveredBranch,
     DeliveryPreview, PairSandbox, RETIRED_MARKER_FILE,
 };
-pub use sync::{FileLineEnding, SiteEditSpan, SyncEngine, SyncMetrics, SyncOutcome};
+pub use sync::{
+    FileLineEnding, SiteEditSpan, SyncEngine, SyncMetrics, SyncOutcome, WatcherPollBatch,
+};

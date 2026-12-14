@@ -3105,7 +3105,15 @@ impl App {
 
     /// 处理工作区级结对浮层与底部 `PairPanel` 的键盘事件（仅在 `Settings` 关闭时调用）。
     pub(in crate::app) fn pair_handle_key(&mut self, event: &KeyEvent) -> bool {
-        if event.state != ElementState::Pressed || self.settings.open {
+        if event.state != ElementState::Pressed {
+            return false;
+        }
+        self.pair_handle_logical_key(&event.logical_key)
+    }
+
+    /// 按逻辑键处理工作区级结对浮层与 `PairPanel` 的按键（供事件入口与单元测试共用）。
+    pub(in crate::app) fn pair_handle_logical_key(&mut self, logical_key: &Key) -> bool {
+        if self.settings.open {
             return false;
         }
         let modal = self.pair.modal.clone();
@@ -3118,7 +3126,7 @@ impl App {
             self.pointer.modifiers.control_key()
         };
 
-        match &event.logical_key {
+        match logical_key {
             Key::Named(NamedKey::Escape) => {
                 if modal.is_some() {
                     self.pair.modal = None;

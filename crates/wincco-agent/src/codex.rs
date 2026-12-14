@@ -2,9 +2,9 @@
 //!
 //! 参照 `OrchestratorInc/agent-orchestrator` 的 `codexappserver` 生产设计实现：
 //! - 二进制解析顺序：`program_override`（不存在直接报错，绝不静默回退）→ `PATH`（Windows 优先
-//!   `codex.exe` / `codex.cmd`，Unix / macOS 查找 `codex`）→ 平台常见安装路径（Windows 的
-//!   `%LOCALAPPDATA%\pnpm\bin\codex.cmd`、`%APPDATA%\npm\codex.cmd`；macOS / Unix 的 Homebrew、
-//!   `/usr/local/bin`、`$HOME/.local/bin`、pnpm、Volta、npm-global、Bun 与 NVM 节点目录）。
+//!   `codex.exe` / `codex.cmd`，Unix / Linux / macOS 查找 `codex`）→ 平台常见安装路径（Windows 的
+//!   `%LOCALAPPDATA%\pnpm\bin\codex.cmd`、`%APPDATA%\npm\codex.cmd`；Linux / macOS 的 XDG pnpm、
+//!   `$HOME/.local/bin`、Volta、fnm、NVM、npm-global、Bun、Cargo、Homebrew/Linuxbrew 与系统目录）。
 //! - 版本校验：`codex --version` 至少为 `0.146.0`。
 //! - 传输协议：启动 `<codex> app-server --stdio`，采用无 `"jsonrpc"` 字段的 `NDJSON` 帧。
 //! - 工作区隔离：始终以 `sandbox = "workspace-write"`、`approvalPolicy = "never"` 启动线程，
@@ -26,6 +26,8 @@ use crate::transport::{
     is_executable_file, resolve_confined_path, run_command_capture_streams,
     validate_program_override,
 };
+#[cfg(not(windows))]
+use crate::transport::{push_fnm_bin_dirs, sorted_semver_subdirs};
 use crate::types::{
     AgentError, AgentEvent, AgentKind, PlanEntry, PlanEntryStatus, ReadinessReport, SessionConfig,
     SteerMode, ToolLocation, ToolStatus,
@@ -68,7 +70,7 @@ impl AgentDriver for CodexDriver {
     }
 }
 
-/// 默认 `codex` 可执行路径缓存键，覆盖 Windows 与 Unix / macOS 的搜索环境变量。
+/// 默认 `codex` 可执行路径缓存键，覆盖 Windows 与 Linux / macOS 的搜索环境变量。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CodexBinaryKey {
     path: String,
@@ -79,9 +81,15 @@ struct CodexBinaryKey {
     #[cfg(not(windows))]
     home: String,
     #[cfg(not(windows))]
+    xdg_data_home: String,
+    #[cfg(not(windows))]
     pnpm_home: String,
     #[cfg(not(windows))]
     volta_home: String,
+    #[cfg(not(windows))]
+    fnm_dir: String,
+    #[cfg(not(windows))]
+    cargo_home: String,
     #[cfg(not(windows))]
     nvm_bin: String,
     #[cfg(not(windows))]
@@ -99,9 +107,15 @@ impl CodexBinaryKey {
             #[cfg(not(windows))]
             home: effective_env(env, "HOME").unwrap_or_default(),
             #[cfg(not(windows))]
+            xdg_data_home: effective_env(env, "XDG_DATA_HOME").unwrap_or_default(),
+            #[cfg(not(windows))]
             pnpm_home: effective_env(env, "PNPM_HOME").unwrap_or_default(),
             #[cfg(not(windows))]
             volta_home: effective_env(env, "VOLTA_HOME").unwrap_or_default(),
+            #[cfg(not(windows))]
+            fnm_dir: effective_env(env, "FNM_DIR").unwrap_or_default(),
+            #[cfg(not(windows))]
+            cargo_home: effective_env(env, "CARGO_HOME").unwrap_or_default(),
             #[cfg(not(windows))]
             nvm_bin: effective_env(env, "NVM_BIN").unwrap_or_default(),
             #[cfg(not(windows))]
@@ -193,60 +207,73 @@ pub fn resolve_codex_binary(
     ))
 }
 
-/// 在 Unix / macOS 的标准包管理器与版本管理器安装路径中回退查找 `codex` 可执行文件。
+/// 在 Linux / macOS 的标准包管理器、XDG 目录与版本管理器路径中回退查找 `codex` 可执行文件。
 #[cfg(not(windows))]
 fn find_unix_codex_fallback(env: &[(String, String)]) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
+    let non_empty = |key: &str| {
+        effective_env(env, key)
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+    };
 
-    if let Some(pnpm_home) = effective_env(env, "PNPM_HOME").filter(|s| !s.trim().is_empty()) {
-        let base = PathBuf::from(pnpm_home);
-        candidates.push(base.join("codex"));
-        candidates.push(base.join("bin").join("codex"));
+    if let Some(pnpm_home) = non_empty("PNPM_HOME") {
+        candidates.push(pnpm_home.join("codex"));
+        candidates.push(pnpm_home.join("bin/codex"));
     }
-    if let Some(volta_home) = effective_env(env, "VOLTA_HOME").filter(|s| !s.trim().is_empty()) {
-        candidates.push(PathBuf::from(volta_home).join("bin").join("codex"));
+    if let Some(volta_home) = non_empty("VOLTA_HOME") {
+        candidates.push(volta_home.join("bin/codex"));
     }
-    if let Some(nvm_bin) = effective_env(env, "NVM_BIN").filter(|s| !s.trim().is_empty()) {
-        candidates.push(PathBuf::from(nvm_bin).join("codex"));
+    if let Some(nvm_bin) = non_empty("NVM_BIN") {
+        candidates.push(nvm_bin.join("codex"));
+    }
+    if let Some(xdg_data_home) = non_empty("XDG_DATA_HOME") {
+        candidates.push(xdg_data_home.join("pnpm/bin/codex"));
+        candidates.push(xdg_data_home.join("pnpm/codex"));
+        let mut fnm_bins = Vec::new();
+        push_fnm_bin_dirs(&xdg_data_home.join("fnm"), &mut fnm_bins);
+        candidates.extend(fnm_bins.into_iter().map(|d| d.join("codex")));
+    }
+    if let Some(fnm_dir) = non_empty("FNM_DIR") {
+        let mut fnm_bins = Vec::new();
+        push_fnm_bin_dirs(&fnm_dir, &mut fnm_bins);
+        candidates.extend(fnm_bins.into_iter().map(|d| d.join("codex")));
+    }
+    if let Some(cargo_home) = non_empty("CARGO_HOME") {
+        candidates.push(cargo_home.join("bin/codex"));
     }
 
-    let home = effective_env(env, "HOME")
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from);
+    let home = non_empty("HOME");
     if let Some(ref home_dir) = home {
         candidates.push(home_dir.join(".local/bin/codex"));
+        candidates.push(home_dir.join(".local/share/pnpm/bin/codex"));
+        candidates.push(home_dir.join(".local/share/pnpm/codex"));
         candidates.push(home_dir.join("Library/pnpm/codex"));
         candidates.push(home_dir.join("Library/pnpm/bin/codex"));
         candidates.push(home_dir.join(".volta/bin/codex"));
         candidates.push(home_dir.join(".npm-global/bin/codex"));
         candidates.push(home_dir.join(".bun/bin/codex"));
+        candidates.push(home_dir.join(".cargo/bin/codex"));
+
+        let mut fnm_bins = Vec::new();
+        push_fnm_bin_dirs(&home_dir.join(".local/share/fnm"), &mut fnm_bins);
+        push_fnm_bin_dirs(&home_dir.join(".fnm"), &mut fnm_bins);
+        candidates.extend(fnm_bins.into_iter().map(|d| d.join("codex")));
     }
 
-    let nvm_root = effective_env(env, "NVM_DIR")
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .or_else(|| home.as_ref().map(|h| h.join(".nvm")));
+    let nvm_root = non_empty("NVM_DIR").or_else(|| home.as_ref().map(|h| h.join(".nvm")));
     if let Some(nvm_dir) = nvm_root {
-        let versions_dir = nvm_dir.join("versions/node");
-        if let Ok(entries) = std::fs::read_dir(versions_dir) {
-            let mut version_dirs: Vec<(Option<SemVer>, String, PathBuf)> = entries
-                .flatten()
-                .map(|entry| {
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    let ver = SemVer::parse_from_output(&name);
-                    (ver, name, entry.path().join("bin/codex"))
-                })
-                .collect();
-            // 优先检查较高版本的 Node 安装目录。
-            version_dirs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-            for (_, _, path) in version_dirs {
-                candidates.push(path);
-            }
-        }
+        candidates.extend(sorted_semver_subdirs(
+            &nvm_dir.join("versions/node"),
+            Path::new("bin/codex"),
+        ));
     }
 
     candidates.push(PathBuf::from("/opt/homebrew/bin/codex"));
+    candidates.push(PathBuf::from("/home/linuxbrew/.linuxbrew/bin/codex"));
     candidates.push(PathBuf::from("/usr/local/bin/codex"));
+    candidates.push(PathBuf::from("/usr/bin/codex"));
+    candidates.push(PathBuf::from("/snap/bin/codex"));
 
     candidates.into_iter().find(|p| is_executable_file(p))
 }
@@ -350,7 +377,7 @@ pub(crate) fn start_codex_session(config: SessionConfig) -> Result<AgentSession,
     let mut args = vec!["app-server".to_owned(), "--stdio".to_owned()];
     args.extend(config.extra_args.iter().cloned());
 
-    let mut process = ManagedProcess::spawn(&binary, &args, &config.cwd, &config.env)?;
+    let mut process = ManagedProcess::spawn_agent(&binary, &args, &config.cwd, &config.env)?;
     let stdin = process
         .take_stdin()
         .ok_or_else(|| AgentError::Protocol("无法获取 codex app-server 标准输入管道".into()))?;

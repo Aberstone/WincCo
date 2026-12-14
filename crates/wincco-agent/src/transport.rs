@@ -9,6 +9,8 @@
 use std::collections::BTreeMap;
 #[cfg(windows)]
 use std::ffi::OsStr;
+#[cfg(not(windows))]
+use std::ffi::OsString;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -59,7 +61,7 @@ impl From<ExitStatus> for ProcessExit {
 }
 
 impl ManagedProcess {
-    /// 以无控制台窗口、独立进程组和管道化 `stdin`/`stdout`/`stderr` 启动命令。
+    /// 以无控制台窗口、独立进程组和管道化 `stdin`/`stdout`/`stderr` 启动普通子进程（原样保留调用方环境）。
     ///
     /// 支持 Windows 下的 `.exe`、`.cmd` 与 `.bat` 目标。
     ///
@@ -72,14 +74,33 @@ impl ManagedProcess {
         cwd: &Path,
         env_overrides: &[(String, String)],
     ) -> io::Result<Self> {
-        let mut command = build_command(program, args, Some(cwd), env_overrides);
+        let command = build_command(program, args, Some(cwd), env_overrides);
+        Self::spawn_configured(command)
+    }
+
+    /// 启动智能体 CLI / 包装脚本子进程（在 Unix 上按需向 `PATH` 尾部补全脚本所在目录与 `node` 目录）。
+    ///
+    /// # Errors
+    ///
+    /// 当进程无法创建或管道分配失败时返回底层 [`io::Error`]。
+    pub(crate) fn spawn_agent(
+        program: &Path,
+        args: &[String],
+        cwd: &Path,
+        env_overrides: &[(String, String)],
+    ) -> io::Result<Self> {
+        let command = build_agent_command(program, args, Some(cwd), env_overrides);
+        Self::spawn_configured(command)
+    }
+
+    fn spawn_configured(mut command: Command) -> io::Result<Self> {
         configure_background_process(&mut command);
 
-        let child = command
+        command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
+            .stderr(Stdio::piped());
+        let child = spawn_command_retry_busy(&mut command)?;
 
         #[cfg(windows)]
         let job = job_for(&child);
@@ -213,7 +234,27 @@ impl Drop for ManagedProcess {
     }
 }
 
-/// 构造待执行的 [`Command`]，并在保留宿主环境的前提下合并环境变量覆盖项。
+/// 启动子进程；在 Linux 多线程并发 `fork`/`exec` 窗口中若短暂命中 `ETXTBSY`（`ExecutableFileBusy`），
+/// 执行短时指数退避重试，避免因兄弟线程尚未完成 `execve` 释放 `O_CLOEXEC` 写句柄而偶发启动失败。
+fn spawn_command_retry_busy(command: &mut Command) -> io::Result<Child> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut delay_ms = 5u64;
+        for attempt in 0..6 {
+            match command.spawn() {
+                Ok(child) => return Ok(child),
+                Err(err) if err.raw_os_error() == Some(libc::ETXTBSY) && attempt < 5 => {
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                    delay_ms *= 2;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    command.spawn()
+}
+
+/// 构造待执行的 [`Command`]，并在保留宿主环境的前提下原样合并环境变量覆盖项（不修改 `PATH`）。
 ///
 /// Windows 下对 `.cmd` / `.bat` 包装脚本使用 `Command::new(program)`，由 Rust 标准库按
 /// 安全转义规则经由 `cmd.exe` 启动，同时保证 `stdin`/`stdout`/`stderr` 管道直连。
@@ -236,6 +277,193 @@ pub(crate) fn build_command(
     cmd
 }
 
+/// 构造用于智能体 CLI 启动与版本/登录探测的 [`Command`]。
+///
+/// Unix 下若通过回退路径解析到不在当前 `PATH` 中的包装脚本（如 Linux 桌面启动器最小 `PATH` 下
+/// 的 pnpm/npm `codex` 脚本），在完整保留原始 `PATH` 字节（含非 UTF-8 项与空当前目录项）的前提下，
+/// 仅向 `PATH` 末尾追加脚本所在目录及可发现的 `node` 目录。
+pub(crate) fn build_agent_command(
+    program: &Path,
+    args: &[String],
+    cwd: Option<&Path>,
+    env_overrides: &[(String, String)],
+) -> Command {
+    let mut cmd = build_command(program, args, cwd, env_overrides);
+    #[cfg(not(windows))]
+    if let Some(augmented_path) = augmented_unix_path(program, env_overrides) {
+        cmd.env("PATH", augmented_path);
+    }
+    cmd
+}
+
+/// 在 Unix 版本管理器目录中扫描子目录并按语义化版本号降序（同版本按目录名降序）拼接后缀路径。
+#[cfg(not(windows))]
+pub(crate) fn sorted_semver_subdirs(versions_dir: &Path, tail: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(versions_dir) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<(Option<SemVer>, String, PathBuf)> = entries
+        .flatten()
+        .map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let ver = SemVer::parse_from_output(&name);
+            (ver, name, entry.path().join(tail))
+        })
+        .collect();
+    dirs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    dirs.into_iter().map(|(_, _, path)| path).collect()
+}
+
+/// 读取合并后的原始操作系统环境变量值（覆盖列表优先于当前进程环境，保留非 UTF-8 字节）。
+#[cfg(not(windows))]
+fn effective_env_os(env_overrides: &[(String, String)], key: &str) -> Option<OsString> {
+    for (k, v) in env_overrides.iter().rev() {
+        if k == key {
+            return Some(OsString::from(v));
+        }
+    }
+    std::env::var_os(key)
+}
+
+/// 为 Unix 智能体包装脚本（如 pnpm/npm shim）按需补全 `PATH` 尾部目录。
+///
+/// 以原始 [`OsString`] 读取并保留调用方 `PATH`（不丢弃非 UTF-8 目录或空当前目录项），仅向末尾追加
+/// 尚未包含的 `program` 所在目录；若当前 `PATH` 中缺少可执行的 `node`，再补充解析到的规范父目录或
+/// 常见用户态/系统态 `node` 目录，避免 `.desktop` / AppImage 最小环境下 `exec node` 失败。
+#[cfg(not(windows))]
+fn augmented_unix_path(program: &Path, env_overrides: &[(String, String)]) -> Option<OsString> {
+    let current_path = effective_env_os(env_overrides, "PATH");
+    augmented_unix_path_from(current_path.as_deref(), program, env_overrides)
+}
+
+/// Unix `PATH` 未设置时 POSIX / glibc 默认的系统命令搜索路径。
+#[cfg(not(windows))]
+const DEFAULT_UNIX_SYSTEM_PATH: &str = "/usr/bin:/bin";
+
+/// 校验单个候选目录能否作为独立条目合法编码进 `PATH`（例如拒绝含 `:` 的 Unix 目录名）。
+#[cfg(not(windows))]
+fn is_valid_path_entry(dir: &Path) -> bool {
+    !dir.as_os_str().is_empty() && std::env::join_paths([dir]).is_ok()
+}
+
+/// 以显式传入的 `current_path`（[`OsStr`](std::ffi::OsStr)）计算尾部追加后的 Unix `PATH`。
+///
+/// - `Some("")` 保留原始单条空当前目录项（追加为 `:<extra>`）；
+/// - `None`（未设置 `PATH`）以系统默认路径 `/usr/bin:/bin` 作为前缀再追加，防止隐藏系统解释器；
+/// - 每个待追加目录先经 `std::env::join_paths` 校验，跳过无法编码的目录（如含 `:` 的路径）。
+#[cfg(not(windows))]
+fn augmented_unix_path_from(
+    current_path: Option<&std::ffi::OsStr>,
+    program: &Path,
+    env_overrides: &[(String, String)],
+) -> Option<OsString> {
+    let base: &std::ffi::OsStr =
+        current_path.unwrap_or_else(|| std::ffi::OsStr::new(DEFAULT_UNIX_SYSTEM_PATH));
+    let existing_dirs: Vec<PathBuf> = std::env::split_paths(base).collect();
+    let mut extras: Vec<PathBuf> = Vec::new();
+
+    if let Some(parent) = program.parent()
+        && parent.is_absolute()
+        && is_valid_path_entry(parent)
+        && !existing_dirs.iter().any(|d| d == parent)
+    {
+        extras.push(parent.to_path_buf());
+    }
+
+    let has_node = existing_dirs
+        .iter()
+        .chain(&extras)
+        .any(|d| !d.as_os_str().is_empty() && is_executable_file(&d.join("node")));
+    if !has_node {
+        let canon_parent = winc_config::files::canonicalize(program)
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .filter(|dir| {
+                dir.is_absolute()
+                    && is_valid_path_entry(dir)
+                    && is_executable_file(&dir.join("node"))
+            });
+        let node_dir = canon_parent.or_else(|| find_unix_node_bin_dir(env_overrides));
+        if let Some(dir) = node_dir
+            && is_valid_path_entry(&dir)
+            && !existing_dirs.iter().any(|d| d == &dir)
+            && !extras.iter().any(|d| d == &dir)
+        {
+            extras.push(dir);
+        }
+    }
+
+    if extras.is_empty() {
+        return None;
+    }
+
+    let mut out = base.to_os_string();
+    for dir in extras {
+        out.push(":");
+        out.push(dir.as_os_str());
+    }
+    Some(out)
+}
+
+/// 在常见 Unix Node 运行时目录中查找首个包含可执行 `node` 的目录。
+#[cfg(not(windows))]
+fn find_unix_node_bin_dir(env_overrides: &[(String, String)]) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let non_empty = |key: &str| {
+        effective_env(env_overrides, key)
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+    };
+
+    if let Some(nvm_bin) = non_empty("NVM_BIN") {
+        candidates.push(nvm_bin);
+    }
+    if let Some(volta_home) = non_empty("VOLTA_HOME") {
+        candidates.push(volta_home.join("bin"));
+    }
+    if let Some(fnm_dir) = non_empty("FNM_DIR") {
+        push_fnm_bin_dirs(&fnm_dir, &mut candidates);
+    }
+    if let Some(xdg_data_home) = non_empty("XDG_DATA_HOME") {
+        push_fnm_bin_dirs(&xdg_data_home.join("fnm"), &mut candidates);
+    }
+
+    let home = non_empty("HOME");
+    if let Some(ref home_dir) = home {
+        candidates.push(home_dir.join(".local/bin"));
+        candidates.push(home_dir.join(".volta/bin"));
+        candidates.push(home_dir.join(".bun/bin"));
+        push_fnm_bin_dirs(&home_dir.join(".local/share/fnm"), &mut candidates);
+        push_fnm_bin_dirs(&home_dir.join(".fnm"), &mut candidates);
+    }
+
+    let nvm_root = non_empty("NVM_DIR").or_else(|| home.as_ref().map(|h| h.join(".nvm")));
+    if let Some(nvm_dir) = nvm_root {
+        candidates.extend(sorted_semver_subdirs(
+            &nvm_dir.join("versions/node"),
+            Path::new("bin"),
+        ));
+    }
+
+    candidates.push(PathBuf::from("/opt/homebrew/bin"));
+    candidates.push(PathBuf::from("/home/linuxbrew/.linuxbrew/bin"));
+    candidates.push(PathBuf::from("/usr/local/bin"));
+
+    candidates
+        .into_iter()
+        .find(|dir| is_executable_file(&dir.join("node")))
+}
+
+/// 收集指定 `fnm` 根目录下的默认别名及按版本号降序排列的 `bin` 目录。
+#[cfg(not(windows))]
+pub(crate) fn push_fnm_bin_dirs(fnm_root: &Path, out: &mut Vec<PathBuf>) {
+    out.push(fnm_root.join("aliases/default/bin"));
+    out.extend(sorted_semver_subdirs(
+        &fnm_root.join("node-versions"),
+        Path::new("installation/bin"),
+    ));
+}
+
 /// 为短命探测命令（如 `--version`、`agy models`）执行带超时的输出采集。
 ///
 /// 返回 `(exit_status, combined_utf8_output)`。
@@ -250,13 +478,12 @@ pub(crate) fn run_command_with_timeout(
     env_overrides: &[(String, String)],
     timeout: Duration,
 ) -> Result<(ExitStatus, String), AgentError> {
-    let mut cmd = build_command(program, args, cwd, env_overrides);
+    let mut cmd = build_agent_command(program, args, cwd, env_overrides);
     configure_background_process(&mut cmd);
-    let mut child = cmd
-        .stdin(Stdio::null())
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+    let mut child = spawn_command_retry_busy(&mut cmd)?;
 
     #[cfg(windows)]
     let job = job_for(&child);
@@ -336,13 +563,12 @@ pub(crate) fn run_command_capture_streams(
     env_overrides: &[(String, String)],
     timeout: Duration,
 ) -> Result<(ExitStatus, String, String), AgentError> {
-    let mut cmd = build_command(program, args, cwd, env_overrides);
+    let mut cmd = build_agent_command(program, args, cwd, env_overrides);
     configure_background_process(&mut cmd);
-    let mut child = cmd
-        .stdin(Stdio::null())
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+    let mut child = spawn_command_retry_busy(&mut cmd)?;
 
     #[cfg(windows)]
     let job = job_for(&child);
@@ -1123,5 +1349,117 @@ mod unix_pgid_tests {
         let started = Instant::now();
         proc.kill_and_wait(Duration::from_secs(2));
         assert!(started.elapsed() < Duration::from_millis(250));
+    }
+
+    #[test]
+    fn augmented_unix_path_preserves_non_utf8_and_empty_components() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("wincco-agent-path-osstr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shim_dir = dir.join("shim-bin");
+        std::fs::create_dir_all(&shim_dir).expect("create shim dir");
+        let node_bin = shim_dir.join("node");
+        std::fs::write(&node_bin, "#!/bin/sh\nexit 0\n").expect("write node");
+        std::fs::set_permissions(&node_bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod node");
+
+        let shim = shim_dir.join("codex");
+        let raw_path = OsStr::from_bytes(b":/bad/\xff/bin::/usr/bin:");
+        let augmented =
+            augmented_unix_path_from(Some(raw_path), &shim, &[]).expect("should append shim_dir");
+        let expected_prefix = b":/bad/\xff/bin::/usr/bin::";
+        let actual_bytes = augmented.as_bytes();
+        assert!(
+            actual_bytes.starts_with(expected_prefix),
+            "原始非 UTF-8 字节与空当前目录项必须原样保留，实际为 {:?}",
+            actual_bytes
+        );
+        assert_eq!(
+            &actual_bytes[expected_prefix.len()..],
+            shim_dir.as_os_str().as_bytes()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn managed_process_spawn_preserves_explicit_minimal_path_without_augmentation() {
+        let cwd = std::env::temp_dir();
+        let custom_path = "/tmp/wincco-toolchain-only".to_owned();
+        let mut proc = ManagedProcess::spawn(
+            Path::new("/bin/sh"),
+            &["-c".to_owned(), "printf '%s' \"$PATH\"".to_owned()],
+            &cwd,
+            &[("PATH".to_owned(), custom_path.clone())],
+        )
+        .expect("spawn general terminal command");
+        let mut stdout = proc.take_stdout().expect("stdout");
+        let mut out = String::new();
+        stdout.read_to_string(&mut out).expect("read stdout");
+        let exit = proc.wait().expect("wait child");
+        assert!(exit.success);
+        assert_eq!(
+            out, custom_path,
+            "普通终端命令（ACP terminal/create）不得被自动追加 `/bin` 等目录"
+        );
+    }
+
+    #[test]
+    fn augmented_unix_path_distinguishes_empty_vs_unset_and_skips_colon_dirs() {
+        use std::ffi::OsStr;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("wincco-agent-path-edge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shim_dir = dir.join("shim-bin");
+        let colon_dir = dir.join("tools:v2/bin");
+        std::fs::create_dir_all(&shim_dir).expect("create shim dir");
+        std::fs::create_dir_all(&colon_dir).expect("create colon dir");
+        for bin_dir in [&shim_dir, &colon_dir] {
+            let node_bin = bin_dir.join("node");
+            std::fs::write(&node_bin, "#!/bin/sh\nexit 0\n").expect("write node");
+            std::fs::set_permissions(&node_bin, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod node");
+        }
+
+        let shim = shim_dir.join("codex");
+
+        // 1. `PATH=""`（已设置为空串）必须保留前导空当前目录项（`:<shim_dir>`）。
+        let from_empty = augmented_unix_path_from(Some(OsStr::new("")), &shim, &[])
+            .expect("empty PATH appends shim_dir");
+        let empty_parts: Vec<PathBuf> = std::env::split_paths(&from_empty).collect();
+        assert_eq!(empty_parts, vec![PathBuf::new(), shim_dir.clone()]);
+
+        // 2. 未设置 `PATH`（`None`）必须保留默认系统路径 `/usr/bin:/bin` 前缀，再追加 `shim_dir`。
+        let from_unset =
+            augmented_unix_path_from(None, &shim, &[]).expect("unset PATH appends shim_dir");
+        let unset_parts: Vec<PathBuf> = std::env::split_paths(&from_unset).collect();
+        assert_eq!(unset_parts[0], PathBuf::from("/usr/bin"));
+        assert_eq!(unset_parts[1], PathBuf::from("/bin"));
+        assert!(unset_parts.contains(&shim_dir));
+
+        // 3. 含 `:` 的合法 Unix 目录名无法作为单条 PATH 项表示，必须跳过而非被拆分成相对路径。
+        let colon_shim = colon_dir.join("codex");
+        let isolated_env = vec![
+            ("HOME".into(), dir.to_string_lossy().into_owned()),
+            ("NVM_BIN".into(), String::new()),
+            ("VOLTA_HOME".into(), String::new()),
+            ("FNM_DIR".into(), String::new()),
+            ("XDG_DATA_HOME".into(), String::new()),
+            ("NVM_DIR".into(), String::new()),
+        ];
+        let base_with_node = shim_dir.as_os_str();
+        assert_eq!(
+            augmented_unix_path_from(Some(base_with_node), &colon_shim, &isolated_env),
+            None,
+            "无法用 join_paths 编码的含冒号目录不得被拼入 PATH"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -11,6 +11,25 @@ use crate::theme::{TAB_GAP, TOP_BAR};
 pub const PAIR_PILL_H: f32 = 22.0;
 /// 顶栏两个伙伴胶囊之间的横向间距（逻辑像素）。
 pub const PAIR_PILL_GAP: f32 = 6.0;
+/// 右侧停靠 `PairPanel` 顶栏内容相对窗口级按钮的水平安全间距（逻辑像素）。
+pub const PAIR_HEADER_RIGHT_GAP: f32 = 8.0;
+
+/// 计算右侧停靠 `PairPanel` 顶栏标签与 `+` 按钮可用的最右横坐标（逻辑像素）。
+///
+/// 当窗口级 `pair_button` 或右端系统窗口控制按钮 `controls` 与 `header` 纵向重叠且落入其右边界内时，
+/// 在最左侧重叠按钮的左边缘再向左留出 [`PAIR_HEADER_RIGHT_GAP`]；在 Linux 左侧 CSD（GNOME）、
+/// 原生 SSD（KDE/X11）或全屏模式下 `controls` 为空时自动释放全部额外空间。
+#[must_use]
+pub fn pair_panel_header_right_limit(header: Rect, pair_button: Rect, controls: Rect) -> f32 {
+    let overlaps = |r: Rect| r.w > 0.0 && r.y < header.bottom() && r.bottom() > header.y;
+    let mut limit = header.right() - PAIR_HEADER_RIGHT_GAP;
+    for reserved in [pair_button, controls] {
+        if overlaps(reserved) && reserved.x < header.right() {
+            limit = limit.min(reserved.x - PAIR_HEADER_RIGHT_GAP);
+        }
+    }
+    limit
+}
 /// 编辑器远端光标悬浮名牌胶囊的高度（逻辑像素）。
 pub const PEER_FLAG_H: f32 = 16.0;
 /// 编辑器远端光标悬浮名牌胶囊左右内边距（逻辑像素）。

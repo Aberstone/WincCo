@@ -1259,3 +1259,215 @@ fn pair_shell_env_vars_forwards_configured_path_without_spawning_login_shell() {
     assert!(vars.contains(&("PATH".to_owned(), "/opt/homebrew/bin:/usr/bin".to_owned())));
     assert!(vars.contains(&("HOME".to_owned(), "/Users/tester".to_owned())));
 }
+
+#[test]
+fn linux_csd_ssd_and_fullscreen_title_bar_and_pair_panel_header_avoid_overlap() {
+    use crate::app::{WindowControl, WindowControls};
+    use crate::layout::pair::{PAIR_HEADER_RIGHT_GAP, pair_panel_header_right_limit};
+    use crate::theme::{BUTTON, ISLAND_MARGIN, TOP_BAR};
+    use winit::event::MouseButton;
+
+    let mut app = App::for_test(
+        winc_editor::Editor::default(),
+        winc_config::Config::default(),
+    );
+    let _tab_id = app.pair_new_tab();
+    app.pair.panel_open = true;
+    app.pair.panel_motion = None;
+    app.pair.panel_width = Some(PAIR_PANEL_MIN_WIDTH);
+
+    // 1. Linux 默认右端 CSD（Minimize / Maximize / Close 在右上角）。
+    app.config.ui_native_title_bar = None;
+    app.window.controls = true;
+    app.window.fullscreen = false;
+    app.window.buttons = WindowControls::default();
+    layout_for_test(&mut app, 1280.0, 800.0);
+
+    assert!(app.layout.controls.w > 0.0);
+    assert_eq!(app.layout.controls_left.w, 0.0);
+    assert!(
+        (app.layout.pair_button.right() + 12.0 - app.layout.controls.x).abs() < 0.5,
+        "右端 CSD 时 pair_button 应位于窗口控制按钮左侧 12px"
+    );
+    let header_right_csd = Rect::new(
+        app.layout.pair_panel.x,
+        app.layout.pair_panel.y,
+        app.layout.pair_panel.w,
+        TOP_BAR,
+    );
+    let limit_right_csd = pair_panel_header_right_limit(
+        header_right_csd,
+        app.layout.pair_button,
+        app.layout.controls,
+    );
+    assert!(
+        limit_right_csd <= app.layout.pair_button.x - PAIR_HEADER_RIGHT_GAP + 0.5,
+        "右端 CSD 时 PairPanel 顶栏右界必须严格让出 pair_button 与 controls"
+    );
+
+    // 模拟即便存在落入右端窗口按钮区域的旧命中矩形，点击窗口关闭按钮时也绝不被 PairPanel 拦截。
+    let close_rect = app
+        .window_control_rects()
+        .find(|(_, c)| *c == WindowControl::Close)
+        .expect("close control rect")
+        .0;
+    app.pair.panel_hits = vec![(close_rect, PairHit::NewTab)];
+    let tabs_before = app.pair.tabs.len();
+    app.pointer.mouse = (
+        close_rect.x + close_rect.w / 2.0,
+        close_rect.y + close_rect.h / 2.0,
+    );
+    app.on_mouse_down(MouseButton::Left);
+    assert_eq!(app.pointer.control_pressed, Some(WindowControl::Close));
+    assert_eq!(
+        app.pair.tabs.len(),
+        tabs_before,
+        "点击 CSD 窗口关闭按钮绝不能被 PairPanel 拦截为新建标签"
+    );
+    app.pointer.control_pressed = None;
+
+    // 2. GNOME 左端 CSD（窗口按钮全在左侧，右端为空）。
+    app.window.buttons = WindowControls {
+        left: vec![
+            WindowControl::Close,
+            WindowControl::Maximize,
+            WindowControl::Minimize,
+        ],
+        right: Vec::new(),
+    };
+    layout_for_test(&mut app, 1280.0, 800.0);
+    assert!(app.layout.controls_left.w > 0.0);
+    assert_eq!(app.layout.controls.w, 0.0);
+    let expected_flush_right = app.layout.window.right() - ISLAND_MARGIN - 6.0 - BUTTON;
+    assert!((app.layout.pair_button.x - expected_flush_right).abs() < 0.5);
+    let limit_left_csd = pair_panel_header_right_limit(
+        Rect::new(
+            app.layout.pair_panel.x,
+            app.layout.pair_panel.y,
+            app.layout.pair_panel.w,
+            TOP_BAR,
+        ),
+        app.layout.pair_button,
+        app.layout.controls,
+    );
+    assert!(
+        limit_left_csd > limit_right_csd + 80.0,
+        "左侧 CSD 时 PairPanel 顶栏应释放原右端窗口按钮占据的宽度"
+    );
+
+    // 3. KDE / X11 原生 SSD（ui.titleBarStyle = native）。
+    app.config.ui_native_title_bar = Some(true);
+    app.sync_title_bar();
+    app.window.buttons = WindowControls::default();
+    layout_for_test(&mut app, 1280.0, 800.0);
+    assert!(!app.window.controls);
+    assert_eq!(app.layout.controls.w, 0.0);
+    assert_eq!(app.layout.controls_left.w, 0.0);
+    assert!((app.layout.pair_button.x - expected_flush_right).abs() < 0.5);
+
+    // 4. Linux 全屏（隐藏 CSD 按钮，但保留右上角 pair_button）。
+    app.config.ui_native_title_bar = None;
+    app.sync_title_bar();
+    app.window.fullscreen = true;
+    layout_for_test(&mut app, 1280.0, 800.0);
+    assert_eq!(app.layout.controls.w, 0.0);
+    assert_eq!(app.layout.controls_left.w, 0.0);
+    assert!((app.layout.pair_button.x - expected_flush_right).abs() < 0.5);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_pair_modifiers_clipboard_and_case_sensitive_worktree_protection() {
+    use crate::keymap::{Action, Mods, Os, Preset};
+    use winit::keyboard::{Key, ModifiersState, NamedKey};
+
+    // 1. Linux 预设键位全部绑定 Ctrl 而非 Super/Meta。
+    let pair_actions = [
+        Action::ShowPair,
+        Action::CreatePair,
+        Action::PairSendSelection,
+        Action::PairFinish,
+        Action::PairFollowA,
+        Action::PairFollowB,
+    ];
+    for preset in Preset::ALL {
+        let linux_table = preset.bindings(Os::Linux);
+        for action in pair_actions {
+            let binding = linux_table
+                .iter()
+                .find(|b| b.action == action)
+                .unwrap_or_else(|| panic!("{preset:?} on Linux missing binding for {action:?}"));
+            assert!(
+                binding.first.mods.has(Mods::CTRL) && !binding.first.mods.has(Mods::META),
+                "{preset:?} on Linux should bind Ctrl (not Meta) for {action:?}, got {:?}",
+                binding.first.mods
+            );
+        }
+    }
+
+    // 2. Linux 下 Super+Enter 不得误触发 Ctrl+Enter 提交，而应按普通换行插入；Ctrl+Enter 触发提交校验。
+    let mut app = App::for_test(
+        winc_editor::Editor::default(),
+        winc_config::Config::default(),
+    );
+    let _tab_id = app.pair_new_tab();
+    app.pair.panel_open = true;
+    app.pair.active_field = PairFieldId::Requirement;
+    app.set_focus(crate::app::Focus::Pair);
+    app.pair
+        .active_tab_mut()
+        .unwrap()
+        .form
+        .requirement
+        .insert_text("line1");
+
+    app.pointer.modifiers = ModifiersState::SUPER;
+    assert!(app.pair_handle_logical_key(&Key::Named(NamedKey::Enter)));
+    assert_eq!(
+        app.pair.active_tab().unwrap().form.requirement.text(),
+        "line1\n",
+        "Linux 下 Super+Enter 不得触发提交，应正常换行"
+    );
+    assert!(app.pair.active_tab().unwrap().form.error.is_none());
+
+    app.pointer.modifiers = ModifiersState::CONTROL;
+    assert!(app.pair_handle_logical_key(&Key::Named(NamedKey::Enter)));
+    // 无打开项目根目录时，submit_pair_create 写入 pair-no-folder 错误，证明 Ctrl+Enter 确实触发了提交。
+    assert!(app.pair.active_tab().unwrap().form.error.is_some());
+    app.pointer.modifiers = ModifiersState::empty();
+
+    // 3. Pair 输入框通过 Winc 共享剪贴板（含 Linux Wayland/X11 路径）完成复制、剪切与粘贴。
+    let field = app.pair.active_tab_mut().unwrap();
+    field.form.requirement.set_text("hello linux wayland");
+    field.form.requirement.select_all();
+    app.copy_field(false);
+    assert_eq!(app.clipboard.copied.as_deref(), Some("hello linux wayland"));
+    app.copy_field(true);
+    assert_eq!(app.pair.active_tab().unwrap().form.requirement.text(), "");
+    app.clipboard.copied = Some("pasted from wayland".to_owned());
+    app.paste();
+    assert_eq!(
+        app.pair.active_tab().unwrap().form.requirement.text(),
+        "pasted from wayland"
+    );
+
+    // 4. Linux 大小写敏感工作树保护：不同大小写路径不误判为同一 dev-worktree。
+    let base = std::env::temp_dir().join(format!("winc-pair-linux-case-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let real_dev = base.join("session/dev-worktree");
+    std::fs::create_dir_all(real_dev.join("src")).unwrap();
+    std::fs::write(real_dev.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+    let mut doc = winc_editor::Document::empty(winc_editor::DocumentId(91));
+    doc.path = Some(base.join("session/Dev-Worktree/src/lib.rs"));
+    app.editor.documents.push(doc);
+    assert!(
+        !app.pair_should_keep_dev_worktree(&real_dev),
+        "Linux 上大小写不同的路径不得误判为打开的 dev-worktree"
+    );
+
+    app.editor.documents.last_mut().unwrap().path = Some(real_dev.join("src/lib.rs"));
+    assert!(app.pair_should_keep_dev_worktree(&real_dev));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
