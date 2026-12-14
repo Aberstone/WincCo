@@ -1,0 +1,277 @@
+//! Linux 结对沙盒与 `inotify` 同步集成测试：深层新建目录竞态同步、整目录移入、
+//! 严格大小写敏感文件并存收敛以及大小写敏感退役沙盒清扫保护。
+
+#![cfg(target_os = "linux")]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use wincco_pair::{PairSandbox, ReplicaSite, SyncEngine, SyncOutcome};
+
+static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "wincco-pair-linux-{prefix}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("创建临时测试目录失败");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn run_git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(args)
+        .output()
+        .expect("执行 git 失败");
+    assert!(
+        out.status.success(),
+        "git {:?} 失败：{}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn init_temp_repo(dir: &Path, files: &[(&str, &[u8])]) {
+    fs::create_dir_all(dir).unwrap();
+    run_git(dir, &["init", "-b", "main"]);
+    run_git(dir, &["config", "user.name", "WincCo Test"]);
+    run_git(dir, &["config", "user.email", "test@wincco.local"]);
+    for (rel, bytes) in files {
+        let path = dir.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, bytes).unwrap();
+    }
+    run_git(dir, &["add", "-A"]);
+    run_git(dir, &["commit", "-m", "chore: initial commit"]);
+}
+
+/// 在不调用 `flush_and_check_converged` 的前提下，仅靠 `inotify` 实时监视器轮询等待目标文件全部同步到位。
+fn wait_until_synced(engine: &mut SyncEngine, check: impl Fn() -> bool, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        let _ = engine.poll_watcher().unwrap();
+        if check() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    let _ = engine.poll_watcher().unwrap();
+    check()
+}
+
+#[test]
+fn inotify_syncs_rapid_nested_create_dir_all_and_moved_directory_trees_without_full_flush() {
+    let tmp = TempDirGuard::new("inotify-nested-race");
+    let repo = tmp.path().join("repo");
+    let storage = tmp.path().join("storage");
+    init_temp_repo(&repo, &[("src/lib.rs", b"pub fn root() {}\n")]);
+
+    let sandbox =
+        PairSandbox::create(&repo, None, "feature/linux-inotify", Some(&storage)).unwrap();
+    let mut engine = SyncEngine::new(&sandbox).unwrap();
+    engine.start_watcher().unwrap();
+
+    // 1. 连续快速创建多层嵌套目录并立即写文件，覆盖 Linux `inotify` 动态挂载子目录 watch 的竞态窗口。
+    for idx in 0..5 {
+        let deep_dir = sandbox.agent_a_dir().join(format!("nested_{idx}/a/b/c/d"));
+        fs::create_dir_all(&deep_dir).unwrap();
+        fs::write(
+            deep_dir.join("mod.rs"),
+            format!("pub const IDX: usize = {idx};\n"),
+        )
+        .unwrap();
+    }
+
+    // 2. 在沙盒外部预先构造完整目录树并一次性 rename 移入 `agent-b/`（`inotify` 仅对顶层目录发事件）。
+    let staged = tmp.path().join("staged-tree");
+    fs::create_dir_all(staged.join("inner/leaf")).unwrap();
+    fs::write(
+        staged.join("inner/leaf/moved.rs"),
+        "pub fn moved() -> bool { true }\n",
+    )
+    .unwrap();
+    fs::rename(&staged, sandbox.agent_b_dir().join("moved_pkg")).unwrap();
+
+    let synced = wait_until_synced(
+        &mut engine,
+        || {
+            let nested_ok = (0..5).all(|idx| {
+                let rel = format!("nested_{idx}/a/b/c/d/mod.rs");
+                let expected = format!("pub const IDX: usize = {idx};\n");
+                fs::read_to_string(sandbox.dev_worktree().join(&rel))
+                    .ok()
+                    .as_deref()
+                    == Some(expected.as_str())
+                    && fs::read_to_string(sandbox.agent_b_dir().join(&rel))
+                        .ok()
+                        .as_deref()
+                        == Some(expected.as_str())
+            });
+            let moved_ok =
+                fs::read_to_string(sandbox.dev_worktree().join("moved_pkg/inner/leaf/moved.rs"))
+                    .ok()
+                    .as_deref()
+                    == Some("pub fn moved() -> bool { true }\n")
+                    && fs::read_to_string(
+                        sandbox.agent_a_dir().join("moved_pkg/inner/leaf/moved.rs"),
+                    )
+                    .ok()
+                    .as_deref()
+                        == Some("pub fn moved() -> bool { true }\n");
+            nested_ok && moved_ok
+        },
+        Duration::from_secs(6),
+    );
+    engine.stop_watcher();
+
+    assert!(
+        synced,
+        "Linux inotify 应在无需手动全量 flush 的情况下同步全部快速新建深层目录与移入目录树中的文件"
+    );
+    sandbox.cleanup().unwrap();
+}
+
+#[test]
+fn case_sensitive_sibling_files_coexist_and_sync_independently_via_crdt() {
+    let tmp = TempDirGuard::new("case-sensitive-crdt");
+    let repo = tmp.path().join("repo");
+    let storage = tmp.path().join("storage");
+    init_temp_repo(
+        &repo,
+        &[
+            (
+                "src/Foo.rs",
+                b"pub fn upper() -> &'static str { \"Foo\" }\n",
+            ),
+            (
+                "src/foo.rs",
+                b"pub fn lower() -> &'static str { \"foo\" }\n",
+            ),
+        ],
+    );
+
+    let sandbox =
+        PairSandbox::create(&repo, None, "feature/case-sensitive", Some(&storage)).unwrap();
+    let mut engine = SyncEngine::new(&sandbox).unwrap();
+
+    // 两个智能体分别并发编辑 `src/Foo.rs` 与 `src/foo.rs`，在 Linux 大小写敏感文件系统上必须完全独立。
+    fs::write(
+        sandbox.agent_a_dir().join("src/Foo.rs"),
+        "pub fn upper() -> &'static str { \"Foo-A\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        sandbox.agent_b_dir().join("src/foo.rs"),
+        "pub fn lower() -> &'static str { \"foo-B\" }\n",
+    )
+    .unwrap();
+
+    let out_upper = engine
+        .sync_file_from(ReplicaSite::AgentA, Path::new("src/Foo.rs"))
+        .unwrap();
+    let out_lower = engine
+        .sync_file_from(ReplicaSite::AgentB, Path::new("src/foo.rs"))
+        .unwrap();
+    assert!(matches!(out_upper, SyncOutcome::Synced { .. }));
+    assert!(matches!(out_lower, SyncOutcome::Synced { .. }));
+    assert!(engine.flush_and_check_converged().unwrap());
+
+    for root in [
+        sandbox.dev_worktree(),
+        sandbox.agent_a_dir(),
+        sandbox.agent_b_dir(),
+    ] {
+        assert_eq!(
+            fs::read_to_string(root.join("src/Foo.rs")).unwrap(),
+            "pub fn upper() -> &'static str { \"Foo-A\" }\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("src/foo.rs")).unwrap(),
+            "pub fn lower() -> &'static str { \"foo-B\" }\n"
+        );
+    }
+
+    // 交付检查应独立追踪两个文件而无路径碰撞。
+    let preview = sandbox.verify(None).unwrap();
+    let changed: Vec<PathBuf> = preview
+        .changed_files
+        .iter()
+        .map(|f| f.path.clone())
+        .collect();
+    assert!(changed.contains(&PathBuf::from("src/Foo.rs")));
+    assert!(changed.contains(&PathBuf::from("src/foo.rs")));
+    sandbox.cleanup().unwrap();
+}
+
+#[test]
+fn sweep_retired_treats_different_case_worktree_paths_as_distinct_on_linux() {
+    let tmp = TempDirGuard::new("case-sensitive-sweep");
+    let repo = tmp.path().join("repo");
+    let storage = tmp.path().join("storage");
+    init_temp_repo(&repo, &[("src/lib.rs", b"pub fn ok() {}\n")]);
+
+    let sandbox = PairSandbox::create(&repo, None, "feature/case-sweep", Some(&storage)).unwrap();
+    let dev_dir = sandbox.dev_worktree().to_path_buf();
+    let session_dir = sandbox.storage_dir().to_path_buf();
+    sandbox.retire_and_cleanup_best_effort(true);
+    assert!(dev_dir.is_dir());
+
+    // 1. 仅改变路径大小写（`Dev-Worktree` 而非 `dev-worktree`）在 Linux 上属于不同目录，不得误判为受保护。
+    let different_case_path = session_dir.join("Dev-Worktree/src/lib.rs");
+    assert_eq!(
+        PairSandbox::sweep_retired_sandboxes(&repo, Some(&storage), &[different_case_path]),
+        1,
+        "Linux 上大小写不同的路径不应阻止清扫退役沙盒"
+    );
+    assert!(!dev_dir.exists());
+
+    // 2. 精确大小写匹配时必须保持保护。
+    let sandbox2 =
+        PairSandbox::create(&repo, None, "feature/case-sweep-exact", Some(&storage)).unwrap();
+    let dev_dir2 = sandbox2.dev_worktree().to_path_buf();
+    sandbox2.retire_and_cleanup_best_effort(true);
+    assert!(dev_dir2.is_dir());
+
+    let exact_case_path = dev_dir2.join("src/lib.rs");
+    assert_eq!(
+        PairSandbox::sweep_retired_sandboxes(&repo, Some(&storage), &[exact_case_path]),
+        0,
+        "精确大小写路径必须保护退役的 dev-worktree"
+    );
+    assert!(dev_dir2.is_dir());
+
+    assert_eq!(
+        PairSandbox::sweep_retired_sandboxes(&repo, Some(&storage), &[]),
+        1
+    );
+    assert!(!dev_dir2.exists());
+}

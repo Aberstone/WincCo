@@ -186,10 +186,19 @@ enum DiskSnapshot {
     },
 }
 
+/// 监视器后台回调传递到轮询线程的增量信号。
+#[derive(Debug)]
+enum WatchSignal {
+    /// 单个副本内发生变更的相对路径（可能是文件或目录）。
+    Path { site: ReplicaSite, rel: PathBuf },
+    /// 底层监视器报告队列溢出或需要全量重扫（例如 Linux `inotify` `IN_Q_OVERFLOW`）。
+    RescanAll,
+}
+
 /// 基于 `notify` 的三目录实时文件监视器句柄。
 struct LiveWatcher {
     _watcher: RecommendedWatcher,
-    rx: Receiver<(ReplicaSite, PathBuf)>,
+    rx: Receiver<WatchSignal>,
 }
 
 /// 三向无回声 CRDT 文件同步引擎。
@@ -269,6 +278,9 @@ impl SyncEngine {
             let Ok(event) = res else {
                 return;
             };
+            if event.need_rescan() {
+                let _ = tx.send(WatchSignal::RescanAll);
+            }
             if !matches!(
                 event.kind,
                 EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
@@ -289,7 +301,7 @@ impl SyncEngine {
                         && !has_excluded_component(&rel)
                         && !(ignore_root_co_soul && is_root_co_soul(&rel))
                     {
-                        let _ = tx.send((site, rel));
+                        let _ = tx.send(WatchSignal::Path { site, rel });
                         break;
                     }
                 }
@@ -323,16 +335,79 @@ impl SyncEngine {
 
     /// 排空当前已到达的实时监视器事件并立即执行三向同步，返回每个已处理路径的结果。
     ///
+    /// - 若事件命中目录（如 Linux `inotify` 在 `create_dir_all` 后立即写文件或整体移入目录时仅上报
+    ///   外层目录创建事件），会递归扫描该子树并将所有非忽略文件加入本轮同步队列，避免漏报；
+    /// - 若目录已被删除或移走，同时展开其下曾受跟踪的文件路径以传播删除；
+    /// - 若监视器触发 `need_rescan()`，自动回退全量重扫三副本目录。
+    ///
     /// # Errors
     ///
     /// 当读取或写回同步文件发生不可恢复的 I/O 错误时返回 [`PairError`]。
     pub fn poll_watcher(&mut self) -> Result<Vec<(PathBuf, SyncOutcome)>, PairError> {
-        let mut pending_events = Vec::new();
+        let mut rescan_all = false;
+        let mut raw_paths = Vec::new();
         if let Some(w) = &self.watcher {
-            while let Ok(item) = w.rx.try_recv() {
-                pending_events.push(item);
+            while let Ok(signal) = w.rx.try_recv() {
+                match signal {
+                    WatchSignal::Path { site, rel } => raw_paths.push((site, rel)),
+                    WatchSignal::RescanAll => rescan_all = true,
+                }
             }
         }
+
+        let mut pending_events = Vec::new();
+        if rescan_all {
+            let mut candidates: BTreeSet<PathBuf> = self.files.keys().cloned().collect();
+            for site in ReplicaSite::all() {
+                for rel in self.discover_replica_files(site)? {
+                    candidates.insert(rel);
+                }
+            }
+            for rel in candidates {
+                let trigger = self.pick_dirty_site(&rel).unwrap_or(ReplicaSite::Dev);
+                pending_events.push((trigger, rel));
+            }
+        }
+
+        for (site, rel) in raw_paths {
+            let Ok(norm_rel) = normalize_rel_path(&rel) else {
+                continue;
+            };
+            if self.is_ignored_rel_path(&norm_rel) {
+                continue;
+            }
+            let abs = self.abs_path(site, &norm_rel);
+            if abs.is_dir() {
+                for child_rel in self.discover_files_in_dir(site, &abs)? {
+                    pending_events.push((site, child_rel));
+                }
+                let missing_tracked: Vec<PathBuf> = self
+                    .files
+                    .keys()
+                    .filter(|tracked| {
+                        tracked.starts_with(&norm_rel) && !self.abs_path(site, tracked).exists()
+                    })
+                    .cloned()
+                    .collect();
+                for child_rel in missing_tracked {
+                    pending_events.push((site, child_rel));
+                }
+            } else if !abs.exists() {
+                pending_events.push((site, norm_rel.clone()));
+                let removed_children: Vec<PathBuf> = self
+                    .files
+                    .keys()
+                    .filter(|tracked| tracked.starts_with(&norm_rel) && *tracked != &norm_rel)
+                    .cloned()
+                    .collect();
+                for child_rel in removed_children {
+                    pending_events.push((site, child_rel));
+                }
+            } else {
+                pending_events.push((site, norm_rel));
+            }
+        }
+
         let mut seen = BTreeSet::new();
         let mut outcomes = Vec::new();
         for (site, rel) in pending_events {
@@ -617,12 +692,22 @@ impl SyncEngine {
 
     /// 列出指定副本目录中所有非排除、非忽略的常规文件相对路径。
     fn discover_replica_files(&self, site: ReplicaSite) -> Result<Vec<PathBuf>, PairError> {
+        let root = self.roots[site_index(site)].clone();
+        self.discover_files_in_dir(site, &root)
+    }
+
+    /// 列出指定副本的某个目录子树 `dir` 中所有非排除、非忽略的常规文件（相对副本根路径）。
+    fn discover_files_in_dir(
+        &self,
+        site: ReplicaSite,
+        dir: &Path,
+    ) -> Result<Vec<PathBuf>, PairError> {
         let root = &self.roots[site_index(site)];
-        if !root.exists() {
+        if !dir.exists() {
             return Ok(Vec::new());
         }
-        let root_owned = root.clone();
-        let walker = WalkBuilder::new(root)
+        let dir_owned = dir.to_path_buf();
+        let walker = WalkBuilder::new(dir)
             .hidden(false)
             .git_ignore(true)
             .git_exclude(true)
@@ -630,7 +715,7 @@ impl SyncEngine {
             .parents(false)
             .require_git(false)
             .filter_entry(move |entry| {
-                if entry.path() == root_owned {
+                if entry.path() == dir_owned {
                     return true;
                 }
                 !is_excluded_component(entry.file_name())
