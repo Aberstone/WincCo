@@ -815,10 +815,7 @@ pub fn search_sections(query: &str, listed: &Listed, modules: Modules) -> Vec<Se
         } else if page == SettingsPage::Plugins {
             listed.search_plugins(whole, named)
         } else if page == SettingsPage::Pair {
-            (whole || Setting::PairSettings.matches(query))
-                .then_some(Setting::PairSettings)
-                .into_iter()
-                .collect()
+            crate::layout::pair::search_pair_settings(whole, query)
         } else {
             let items = page.sections(listed).into_iter().flat_map(|section| {
                 let whole = whole || section.title.is_some_and(named);

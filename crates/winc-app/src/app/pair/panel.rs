@@ -474,8 +474,8 @@ impl App {
         let shown = self.pair_enabled() && share > 0.0 && !self.pair.tabs.is_empty();
         let saved_width = self.pair.panel_width;
         let l = &mut self.layout;
-        l.pair_panel = Rect::default();
-        l.pair_divider = Rect::default();
+        l.pair.panel = Rect::default();
+        l.pair.divider = Rect::default();
         if !shown {
             return;
         }
@@ -501,9 +501,9 @@ impl App {
         l.text.w = (l.text.w - cut).max(0.0);
         l.search.x -= cut;
 
-        l.pair_panel = Rect::new(col.right() - cut + ISLAND_GAP, col.y, w, col.h);
+        l.pair.panel = Rect::new(col.right() - cut + ISLAND_GAP, col.y, w, col.h);
         if share >= 1.0 {
-            l.pair_divider = Rect::new(col.right() - cut, col.y, ISLAND_GAP, col.h);
+            l.pair.divider = Rect::new(col.right() - cut, col.y, ISLAND_GAP, col.h);
         }
     }
 
@@ -561,7 +561,7 @@ impl App {
 
     /// 拖动 `pair_divider` 调整右侧面板宽度至 `wanted`（逻辑像素），限制在 `310..=limit`。
     pub(in crate::app) fn drag_pair_panel(&mut self, wanted: f32) {
-        let col_w = self.layout.top_bar.w + self.layout.pair_panel.w + ISLAND_GAP;
+        let col_w = self.layout.top_bar.w + self.layout.pair.panel.w + ISLAND_GAP;
         let limit = pair_panel_width_limit(col_w.max(PAIR_REQUIRED_COLUMN_WIDTH));
         let w = wanted.clamp(PAIR_PANEL_MIN_WIDTH, limit).round();
         self.pair.panel_width = Some(w);
@@ -722,6 +722,6 @@ impl App {
     /// 判断点 `(x, y)` 是否落在右侧 Agent 结对面板矩形内。
     #[must_use]
     pub(in crate::app) fn in_pair_panel(&self, x: f32, y: f32) -> bool {
-        self.pair_panel_shown() && self.layout.pair_panel.contains(x, y)
+        self.pair_panel_shown() && self.layout.pair.panel.contains(x, y)
     }
 }

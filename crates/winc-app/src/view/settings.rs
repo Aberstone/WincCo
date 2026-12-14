@@ -269,23 +269,11 @@ fn draw_nav_row(
 ///
 /// 标题下方不画分隔线：内容滚到标题下面时直接被裁去。
 fn draw_header(app: &mut App, frame: &mut Frame<'_>, layout: &SettingsLayout) {
-    let p = &*app.palette;
-    let header = layout.header;
-    if layout.page == SettingsPage::Pair && !layout.searching {
-        let content_header = Rect::new(
-            header.x + SETTINGS_PAD,
-            header.y,
-            (layout.close.x - (header.x + SETTINGS_PAD) - 12.0).max(40.0),
-            header.h,
-        );
-        pair::draw_header(app, frame, content_header);
-        let p = &*app.palette;
-        let close = layout.close;
-        let hovered = app.settings.hover == Some(SettingsPart::Close);
-        draw_button(frame, p, close, layout.card, hovered, false);
-        icons::close(frame, center(close), 7.0, p.text_muted, close);
+    if pair::draw_settings_header(app, frame, layout) {
         return;
     }
+    let p = &*app.palette;
+    let header = layout.header;
     let x = ui_text(
         frame,
         app,
@@ -624,17 +612,7 @@ fn draw_row(
             None
         }
         SettingControl::Button if row.setting == Setting::PairSettings => {
-            let label = t!("pair-btn-manage-employees");
-            draw_action_button(
-                app,
-                frame,
-                row.control,
-                label,
-                ButtonRole::Normal,
-                true,
-                hovered,
-            );
-            None
+            pair::draw_settings_button(app, frame, row.control, hovered)
         }
         SettingControl::Button
             if matches!(

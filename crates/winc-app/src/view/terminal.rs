@@ -705,15 +705,13 @@ fn draw_header(app: &mut App, frame: &mut Frame<'_>, card: Rect) {
     } else {
         tab_start
     };
-    let pair_btn = app.layout.pair_button;
     let controls = app.layout.controls;
-    let end = if pair_btn.w > 0.0 && overlaps_header(pair_btn) && pair_btn.x < header.right() {
-        pair_btn.x - TAB_GAP
-    } else if controls.w > 0.0 && overlaps_header(controls) && controls.x < header.right() {
+    let end = if controls.w > 0.0 && overlaps_header(controls) && controls.x < header.right() {
         controls.x - TAB_GAP
     } else {
         header.right()
     };
+    let end = crate::layout::pair::clamp_pair_button_right(header, app.layout.pair.button, end);
     // 按钮的尺寸和间距与编辑区标签栏相同；标签放不下时「+」紧贴右边的按钮。
     let button_y = card.y + (header.h - BUTTON) / 2.0;
     // 分栏时面板的按钮（运行配置、最大化、换位置、收起）只放在挨着面板右上角的那一栏，

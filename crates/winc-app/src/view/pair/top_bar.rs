@@ -4,12 +4,60 @@
 //! 伙伴色描边和微亮底色突出显示。
 
 use cpui_render::{Color, Frame, Rect};
+use winc_i18n::t;
 use wincco_pair::{PairPeer, PeerActivityKind};
 
 use super::peer_colors;
-use crate::app::App;
+use crate::app::{App, Hover, pair::PairHover};
+use crate::icons;
+use crate::keymap::Action;
+use crate::layout::with_key;
 use crate::theme::{Palette, RADIUS_TAB};
-use crate::view::ui_text_small;
+use crate::view::{center, draw_button, ui_text_small};
+
+/// 绘制窗口右上角固定的 Agent 结对开关按钮（`icons::pair` / `Users`）：
+/// 展开时使用 `p.text`，收起时使用 `p.text_muted`，收起且任意标签存在活跃/同步/验证任务时
+/// 在右上角绘制 `4×4` `R2` `p.accent` 状态圆点。按窗口坐标绘制，收放动画期间原位不动。
+pub(in crate::view) fn draw_pair_button(app: &App, frame: &mut Frame<'_>) {
+    let button = app.layout.pair.button;
+    if button.w <= 0.0 || !app.pair_enabled() {
+        return;
+    }
+    let p = &*app.palette;
+    let window = app.layout.window;
+    let hovered = app.pointer.hover == Hover::Pair(PairHover::Button);
+    draw_button(frame, p, button, window, hovered, false);
+    let open = app.pair_panel_shown();
+    let color = if open || hovered {
+        p.text
+    } else {
+        p.text_muted
+    };
+    icons::pair(frame, center(button), color, window);
+    if !open && app.pair.has_active_or_busy_session() {
+        let dot = Rect::new(button.right() - 6.0, button.y + 2.0, 4.0, 4.0);
+        frame.rect_clipped(dot, 2.0, p.accent, window);
+    }
+}
+
+/// 返回结对悬停部位对应的提示气泡区域与文案。
+pub(in crate::view) fn pair_tooltip(app: &App, hit: PairHover) -> Option<(Rect, String)> {
+    match hit {
+        PairHover::Button => {
+            let rect = app.layout.pair.button;
+            if rect.w <= 0.0 {
+                return None;
+            }
+            let label = if app.pair_panel_shown() {
+                t!("pair-panel-hide")
+            } else {
+                t!("pair-panel-show")
+            };
+            Some((rect, with_key(label, Some(Action::ShowPair))))
+        }
+        PairHover::Divider | PairHover::Pill(_) => None,
+    }
+}
 
 /// 计算「正在跟随」状态下顶栏伙伴胶囊内底色的不透明合成色：在 `p.editor_bg` 上按主题明暗叠加
 /// 伙伴色，确保内底与 1px 伙伴色外框、左侧实心伙伴圆点及清晰文本之间保持明确对比度。
@@ -21,12 +69,12 @@ pub(in crate::view) fn following_pill_fill(p: &Palette, peer_bg: Color) -> Color
     )
 }
 
-/// 直接按 `app.layout.pair_pills` 绘制当前聚焦窗格标签栏右侧的协作在场胶囊并登记点击区域。
+/// 直接按 `app.layout.pair.pills` 绘制当前聚焦窗格标签栏右侧的协作在场胶囊并登记点击区域。
 pub(in crate::view) fn draw_pair_top_bar_pills(app: &mut App, frame: &mut Frame<'_>) {
     if !app.pair_active() || app.panes.drawing_background {
         return;
     }
-    let Some(pills) = app.layout.pair_pills else {
+    let Some(pills) = app.layout.pair.pills else {
         return;
     };
 
@@ -39,7 +87,7 @@ pub(in crate::view) fn draw_pair_top_bar_pills(app: &mut App, frame: &mut Frame<
         let (peer_bg, _) = peer_colors(app, pill.peer);
         let p = &*app.palette;
         let is_following = following == Some(pill.peer);
-        let hovered = app.pointer.hover == crate::app::Hover::PairPill(pill.peer);
+        let hovered = app.pointer.hover == Hover::Pair(PairHover::Pill(pill.peer));
         let active_dot = presences.as_ref().is_some_and(|ps| {
             let idx = usize::from(pill.peer == PairPeer::AgentB);
             ps[idx].activity_kind != PeerActivityKind::Idle

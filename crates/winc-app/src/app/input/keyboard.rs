@@ -178,11 +178,8 @@ impl App {
             return;
         }
         // 新建工作树对话框也是模态窗口。
-        if self.pair_handle_key(event) {
+        if self.pair_on_key_input(event, modifier) {
             return;
-        }
-        if !modifier && self.focus == Focus::Editor {
-            self.pair_detach_follow();
         }
         if self.overlays.form_dialog.is_some() {
             if self.picker_chooses_form_base() {

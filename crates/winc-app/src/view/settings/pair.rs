@@ -15,6 +15,7 @@ use super::super::pair::{
     draw_inline_setting_input, draw_inset_separator, draw_pair_button, record_hit,
 };
 use super::super::*;
+use super::{SettingsLayout, SettingsPage, SettingsPart};
 use crate::app::pair::{
     AgentPreset, PairFieldId, PairHit, PairState, SettingsAgentView, format_quota_reset_display,
 };
@@ -26,6 +27,51 @@ const ROW_H: f32 = 40.0;
 const AGENT_ROW_H: f32 = 54.0;
 /// 组小标题行高度。
 const GROUP_TITLE_H: f32 = 24.0;
+
+/// 若当前处于「设置 › Agent 结对」且未搜索，绘制专属标题栏与右上角关闭按钮并返回 `true`。
+pub(super) fn draw_settings_header(
+    app: &mut App,
+    frame: &mut Frame<'_>,
+    layout: &SettingsLayout,
+) -> bool {
+    if layout.page != SettingsPage::Pair || layout.searching {
+        return false;
+    }
+    let header = layout.header;
+    let content_header = Rect::new(
+        header.x + SETTINGS_PAD,
+        header.y,
+        (layout.close.x - (header.x + SETTINGS_PAD) - 12.0).max(40.0),
+        header.h,
+    );
+    draw_header(app, frame, content_header);
+    let p = &*app.palette;
+    let close = layout.close;
+    let hovered = app.settings.hover == Some(SettingsPart::Close);
+    draw_button(frame, p, close, layout.card, hovered, false);
+    icons::close(frame, center(close), 7.0, p.text_muted, close);
+    true
+}
+
+/// 绘制搜索结果中指向「Agent 结对」管理页的操作按钮。
+pub(super) fn draw_settings_button(
+    app: &App,
+    frame: &mut Frame<'_>,
+    control: Rect,
+    hovered: bool,
+) -> Option<Rect> {
+    let label = t!("pair-btn-manage-employees");
+    super::draw_action_button(
+        app,
+        frame,
+        control,
+        label,
+        super::ButtonRole::Normal,
+        true,
+        hovered,
+    );
+    None
+}
 
 /// 绘制「设置 › Agent 结对」顶部标题栏：主列表显示页名，详情子页显示可点击面包屑与右侧「移除」原位确认。
 pub(super) fn draw_header(app: &mut App, frame: &mut Frame<'_>, header: Rect) {

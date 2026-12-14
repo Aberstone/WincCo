@@ -44,7 +44,7 @@ pub(crate) fn steering_card_height(wrapped_lines: usize, has_selection: bool) ->
 
 /// 绘制右侧停靠的 Agent 结对面板与其左缘 6px 竖向分隔条悬停/拖动指示线。
 pub(in crate::view) fn draw_pair_panel(app: &mut App, frame: &mut Frame<'_>) {
-    if !app.pair_enabled() || app.layout.pair_panel.w <= 0.0 || app.layout.pair_panel.h <= 0.0 {
+    if !app.pair_enabled() || app.layout.pair.panel.w <= 0.0 || app.layout.pair.panel.h <= 0.0 {
         return;
     }
     if app.pair.tabs.is_empty() {
@@ -52,10 +52,11 @@ pub(in crate::view) fn draw_pair_panel(app: &mut App, frame: &mut Frame<'_>) {
     }
 
     // 1. 绘制 6px 竖向分隔条悬停或拖动时的 2px 强调色竖线（上下各缩 5px）。
-    let div = app.layout.pair_divider;
+    let div = app.layout.pair.divider;
     if div.w > 0.0
         && div.h > 12.0
-        && (app.pointer.hover == Hover::PairDivider || app.pair_divider_dragging())
+        && (app.pointer.hover == Hover::Pair(crate::app::pair::PairHover::Divider)
+            || app.pair_divider_dragging())
     {
         let line = Rect::new(
             div.x + ((div.w - 2.0) / 2.0).round(),
@@ -66,7 +67,7 @@ pub(in crate::view) fn draw_pair_panel(app: &mut App, frame: &mut Frame<'_>) {
         frame.rect_clipped(line, 1.0, app.palette.accent, div);
     }
 
-    let card = app.layout.pair_panel;
+    let card = app.layout.pair.panel;
     frame.surface(card, app.palette.editor_bg);
 
     let header = Rect::new(card.x, card.y, card.w, PAIR_PANEL_HEADER);
@@ -115,7 +116,7 @@ fn draw_header_tabs(app: &mut App, frame: &mut Frame<'_>, header: Rect, record: 
     // 兼顾 Linux 右侧 CSD、左侧 CSD（GNOME）、原生 SSD（KDE/X11）与全屏模式。
     let right_limit = crate::layout::pair::pair_panel_header_right_limit(
         header,
-        app.layout.pair_button,
+        app.layout.pair.button,
         app.layout.controls,
     );
     let header_clip = Rect::new(

@@ -99,8 +99,6 @@ impl App {
         let l = &self.layout;
         let mut client = vec![
             l.sidebar_button,
-            l.pair_button,
-            l.pair_divider,
             l.terminal_divider,
             l.other_terminal_divider,
             l.split_divider,
@@ -113,12 +111,7 @@ impl App {
             client.extend(self.window_control_areas().map(|(r, _)| r));
         }
         client.extend(self.tab_bar_controls());
-        if self.pair_active() {
-            client.extend(self.pair.top_bar_pills.iter().map(|(r, _)| *r));
-        }
-        if self.pair_panel_shown() {
-            client.extend(self.pair.panel_hits.iter().map(|(r, _)| *r));
-        }
+        self.pair_extend_caption_controls(&mut client);
         client.extend(self.background_tab_controls());
         client.extend(self.pane_divider_grips());
         client.extend(self.sidebar_tabs().iter().map(|(r, _)| *r));
@@ -170,9 +163,7 @@ impl App {
         if l.terminal_return.w > 0.0 {
             controls.push(l.terminal_return);
         }
-        if let Some(pills) = l.pair_pills {
-            controls.extend(pills.pills.iter().map(|pill| pill.rect));
-        }
+        self.pair_extend_tab_bar_controls(&mut controls);
         controls
     }
 
@@ -238,7 +229,7 @@ impl App {
                 | Target::MarkdownHandle(_)
                 | Target::Minimap
                 | Target::Splitter
-                | Target::PairDivider
+                | Target::Pair(crate::app::pair::PairHover::Divider)
                 | Target::TerminalDivider(_)
                 | Target::GitPanel(crate::app::git::panel::PanelHit::Divider)
                 | Target::OutlineDivider
@@ -314,15 +305,13 @@ impl App {
             Target::TreeTool(tool) => Hover::TreeTool(tool),
             Target::ProjectName => Hover::ProjectName,
             Target::SidebarButton => Hover::SidebarButton,
-            Target::PairButton => Hover::PairButton,
-            Target::PairDivider => Hover::PairDivider,
             Target::NewTab => Hover::NewTab,
             Target::TabList => Hover::TabList,
             Target::Preview(mode) => Hover::Preview(mode),
             Target::Browser => Hover::Browser,
             Target::RunFile => Hover::RunFile,
             Target::PluginButton(bar, index) => Hover::PluginButton(bar, index),
-            Target::PairPill(peer) => Hover::PairPill(peer),
+            Target::Pair(hit) => Hover::Pair(hit),
             Target::MarkdownLink(link) => Hover::MarkdownLink(link),
             Target::Suggest(row) => Hover::Suggest(row),
             Target::SelectionTool(tool) => Hover::SelectionTool(tool),
@@ -450,16 +439,8 @@ impl App {
         if let Some(control) = self.window_control_at(x, y) {
             return Target::WindowControl(control);
         }
-        if self.pair_enabled() && l.pair_button.contains(x, y) {
-            return Target::PairButton;
-        }
-        if self.pair_panel_shown() && !self.pair.workspace_modal_open() {
-            if l.pair_divider.contains(x, y) {
-                return Target::PairDivider;
-            }
-            if let Some(bar) = self.list_scrollbar_at(Scrollbar::PairTimeline, x, y) {
-                return bar;
-            }
+        if let Some(target) = self.pair_chrome_target_at(x, y) {
+            return target;
         }
         // 最大化的 Git 面板盖住了编辑区：编辑区里的补全、选区工具、改动卡片和冲突按钮在面板下面，
         // 不响应；提示条、快速打开面板和查找对话框仍在面板上面。
@@ -657,16 +638,8 @@ impl App {
         if l.run_file.contains(x, y) && self.may_run_active_file() {
             return Target::RunFile;
         }
-        if self.pair_active()
-            && !under_panel
-            && !self.pair.workspace_modal_open()
-            && let Some(&(_, peer)) = self
-                .pair
-                .top_bar_pills
-                .iter()
-                .find(|(rect, _)| rect.contains(x, y))
-        {
-            return Target::PairPill(peer);
+        if let Some(target) = self.pair_pill_target_at(x, y, under_panel) {
+            return target;
         }
         if l.terminal_return.contains(x, y) && self.editor.active().is_some_and(|doc| doc.terminal)
         {
@@ -746,18 +719,7 @@ impl App {
             return Target::TerminalListEdge(group);
         }
         if y < TOP_BAR_END {
-            // 结对顶栏伙伴胶囊（含尚未绘制的新排布位置）与结对面板顶栏标签/按钮归客户区控件，
-            // 不得触发标题栏拖动。
-            if self
-                .layout
-                .pair_pills
-                .is_some_and(|pills| pills.pills.iter().any(|pill| pill.rect.contains(x, y)))
-            {
-                return Target::Blocked;
-            }
-            if self.pair_panel_shown()
-                && crate::app::pair::PairState::hit_index_in(&self.pair.panel_hits, x, y).is_some()
-            {
+            if self.pair_blocks_top_bar_drag(x, y) {
                 return Target::Blocked;
             }
             // 前台以外窗格的标签栏控件：按下时先切换到该窗格（见 `on_mouse_down`）。
@@ -1246,10 +1208,6 @@ pub(in crate::app) enum Target {
     TreeTool(crate::layout::TreeTool),
     ProjectName,
     SidebarButton,
-    /// 窗口右上角固定的 Agent 结对开关按钮。
-    PairButton,
-    /// 右侧 Agent 结对面板左边缘的 6px 竖向分隔条。
-    PairDivider,
     NewTab,
     /// 标签栏无法容纳全部标签时显示在最右端的「⌄」。
     TabList,
@@ -1260,8 +1218,6 @@ pub(in crate::app) enum Target {
     /// 标签栏右端「运行当前文件」。
     RunFile,
     PluginButton(winc_config::plugin::ButtonLocation, usize),
-    /// 聚焦窗格标签栏右侧的结对伙伴在场胶囊。
-    PairPill(wincco_pair::PairPeer),
     /// Markdown 预览中的链接，参数为其在本帧 `links` 中的下标。
     MarkdownLink(usize),
     /// 链接地址补全列表的一行，参数为行号。
@@ -1364,6 +1320,8 @@ pub(in crate::app) enum Target {
     CombinedBody,
     /// 终端中命令块的色带与吸顶的命令行。
     TerminalBlock(crate::app::terminal::BlockHit),
+    /// Agent 结对界面的窗口开关按钮、分隔条与顶栏伙伴胶囊。
+    Pair(crate::app::pair::PairHover),
     None,
 }
 

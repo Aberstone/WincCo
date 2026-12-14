@@ -512,22 +512,22 @@ fn right_docked_panel_placement_top_right_toggle_drag_reset_and_git_coexistence(
     // 1. 窗口右上角固定 `layout.pair_button` 位于 `(W - 140, 12, 28, 28)`，且列入 `caption_controls`。
     layout_for_test(&mut app, 1600.0, 900.0);
     assert_eq!(app.layout.controls, Rect::new(1500.0, 12.0, 88.0, 28.0));
-    assert_eq!(app.layout.pair_button, Rect::new(1460.0, 12.0, 28.0, 28.0));
-    assert!(app.caption_controls().contains(&app.layout.pair_button));
+    assert_eq!(app.layout.pair.button, Rect::new(1460.0, 12.0, 28.0, 28.0));
+    assert!(app.caption_controls().contains(&app.layout.pair.button));
 
     // 2. 展开右侧停靠面板：位于 `(1202, 6, 392, 868)`，`pair_button` 坐标原位不动！
     app.click_pair_panel_button();
     app.pair.panel_motion = None;
     layout_for_test(&mut app, 1600.0, 900.0);
-    assert_eq!(app.layout.pair_button, Rect::new(1460.0, 12.0, 28.0, 28.0));
-    assert_eq!(app.layout.pair_panel.y, 6.0);
-    assert!((app.layout.pair_panel.w - PAIR_PANEL_DEFAULT_WIDTH).abs() < 0.5);
-    assert_eq!(app.layout.pair_panel.h, 868.0);
-    assert_eq!(app.layout.pair_divider.w, 6.0);
+    assert_eq!(app.layout.pair.button, Rect::new(1460.0, 12.0, 28.0, 28.0));
+    assert_eq!(app.layout.pair.panel.y, 6.0);
+    assert!((app.layout.pair.panel.w - PAIR_PANEL_DEFAULT_WIDTH).abs() < 0.5);
+    assert_eq!(app.layout.pair.panel.h, 868.0);
+    assert_eq!(app.layout.pair.divider.w, 6.0);
     assert_eq!(
         app.pair_cursor_icon(
-            app.layout.pair_divider.x + 3.0,
-            app.layout.pair_divider.y + 100.0
+            app.layout.pair.divider.x + 3.0,
+            app.layout.pair.divider.y + 100.0
         ),
         Some(CursorIcon::ColResize)
     );
@@ -535,13 +535,13 @@ fn right_docked_panel_placement_top_right_toggle_drag_reset_and_git_coexistence(
     // 3. 拖动调宽（向左拖 42px -> 434px）并受 `limit` 限制；双击复位回默认 392px。
     app.drag_pair_panel(434.0);
     layout_for_test(&mut app, 1600.0, 900.0);
-    assert_eq!(app.layout.pair_panel.w, 434.0);
-    assert_eq!(app.layout.pair_button, Rect::new(1460.0, 12.0, 28.0, 28.0));
+    assert_eq!(app.layout.pair.panel.w, 434.0);
+    assert_eq!(app.layout.pair.button, Rect::new(1460.0, 12.0, 28.0, 28.0));
 
     app.reset_pair_panel_width();
     assert_eq!(app.pair.panel_width, None);
     layout_for_test(&mut app, 1600.0, 900.0);
-    assert_eq!(app.layout.pair_panel.w, PAIR_PANEL_DEFAULT_WIDTH);
+    assert_eq!(app.layout.pair.panel.w, PAIR_PANEL_DEFAULT_WIDTH);
 
     // 4. 与底部 Git 面板共存：Git 横跨底边先缩短整列高度，右侧 PairPanel 位于其上方间隔 6px，
     //    编辑区保留 >= 120 高与 >= 360 宽。
@@ -554,8 +554,8 @@ fn right_docked_panel_placement_top_right_toggle_drag_reset_and_git_coexistence(
     app.git.panel.motion = None;
     layout_for_test(&mut app, 1600.0, 900.0);
     assert!(app.layout.git_panel.h >= 200.0);
-    assert!(app.layout.pair_panel.w >= PAIR_PANEL_MIN_WIDTH);
-    assert!((app.layout.git_panel.y - app.layout.pair_panel.bottom() - 6.0).abs() < 1.0);
+    assert!(app.layout.pair.panel.w >= PAIR_PANEL_MIN_WIDTH);
+    assert!((app.layout.git_panel.y - app.layout.pair.panel.bottom() - 6.0).abs() < 1.0);
     assert!(app.layout.editor.h >= crate::app::terminal::EDITOR_MIN);
     assert!(app.layout.editor.w >= crate::app::terminal::EDITOR_MIN_WIDTH);
 }
@@ -844,7 +844,7 @@ fn settings_z_order_beats_open_right_pair_panel_on_click_and_wheel() {
     app.pair.panel_motion = None;
     layout_for_test(&mut app, 1600.0, 900.0);
 
-    let panel_rect = app.layout.pair_panel;
+    let panel_rect = app.layout.pair.panel;
     let fake_btn = Rect::new(panel_rect.x + 20.0, panel_rect.y + 80.0, 120.0, 32.0);
     app.pair.push_panel_hit(fake_btn, PairHit::NewTab);
     let initial_tabs = app.pair.tabs.len();
@@ -1084,14 +1084,14 @@ fn macos_title_bar_pair_button_fullscreen_and_drag_exclusion() {
 
     // 1. 窗口模式下 `pair_button` 贴右端内缩 `ISLAND_MARGIN + 6 = 12px` -> x = 1560。
     assert_eq!(app.layout.controls, Rect::default());
-    assert_eq!(app.layout.pair_button, Rect::new(1560.0, 12.0, 28.0, 28.0));
+    assert_eq!(app.layout.pair.button, Rect::new(1560.0, 12.0, 28.0, 28.0));
     assert!(!app.over_title_bar(1574.0, 26.0));
-    assert!(app.caption_controls().contains(&app.layout.pair_button));
+    assert!(app.caption_controls().contains(&app.layout.pair.button));
 
     // 2. 全屏模式下 `pair_button` 依然保留在右上角可点击（与左侧 `sidebar_button` 一致）。
     app.window.fullscreen = true;
     layout_for_test(&mut app, 1600.0, 900.0);
-    assert_eq!(app.layout.pair_button, Rect::new(1560.0, 12.0, 28.0, 28.0));
+    assert_eq!(app.layout.pair.button, Rect::new(1560.0, 12.0, 28.0, 28.0));
     assert!(!app.over_title_bar(1574.0, 26.0));
 
     // 3. 活跃会话的顶栏伙伴胶囊不得触发标题栏拖动；展开右侧面板时其顶栏标签排除拖动、空白处保留拖动。
@@ -1107,13 +1107,13 @@ fn macos_title_bar_pair_button_fullscreen_and_drag_exclusion() {
 
     let pill_rect = Rect::new(1050.0, 15.0, 88.0, 22.0);
     app.pair.top_bar_pills = vec![(pill_rect, PairPeer::AgentA)];
-    let header_tab_rect = Rect::new(app.layout.pair_panel.x + 8.0, 13.0, 110.0, 26.0);
+    let header_tab_rect = Rect::new(app.layout.pair.panel.x + 8.0, 13.0, 110.0, 26.0);
     app.pair.panel_hits = vec![(header_tab_rect, PairHit::Tab(tab_id))];
 
     assert!(!app.over_title_bar(1090.0, 26.0));
     assert!(!app.over_title_bar(header_tab_rect.x + 20.0, 26.0));
     // 右侧结对面板顶栏空白处（标签与 `pair_button` 之间）允许触发窗口拖动。
-    let empty_header_x = app.layout.pair_button.x - 24.0;
+    let empty_header_x = app.layout.pair.button.x - 24.0;
     assert!(app.over_title_bar(empty_header_x, 26.0));
     assert!(!app.pair_handle_workspace_click(
         empty_header_x,
@@ -1293,22 +1293,22 @@ fn linux_csd_ssd_and_fullscreen_title_bar_and_pair_panel_header_avoid_overlap() 
     assert!(app.layout.controls.w > 0.0);
     assert_eq!(app.layout.controls_left.w, 0.0);
     assert!(
-        (app.layout.pair_button.right() + 12.0 - app.layout.controls.x).abs() < 0.5,
+        (app.layout.pair.button.right() + 12.0 - app.layout.controls.x).abs() < 0.5,
         "右端 CSD 时 pair_button 应位于窗口控制按钮左侧 12px"
     );
     let header_right_csd = Rect::new(
-        app.layout.pair_panel.x,
-        app.layout.pair_panel.y,
-        app.layout.pair_panel.w,
+        app.layout.pair.panel.x,
+        app.layout.pair.panel.y,
+        app.layout.pair.panel.w,
         TOP_BAR,
     );
     let limit_right_csd = pair_panel_header_right_limit(
         header_right_csd,
-        app.layout.pair_button,
+        app.layout.pair.button,
         app.layout.controls,
     );
     assert!(
-        limit_right_csd <= app.layout.pair_button.x - PAIR_HEADER_RIGHT_GAP + 0.5,
+        limit_right_csd <= app.layout.pair.button.x - PAIR_HEADER_RIGHT_GAP + 0.5,
         "右端 CSD 时 PairPanel 顶栏右界必须严格让出 pair_button 与 controls"
     );
 
@@ -1346,15 +1346,15 @@ fn linux_csd_ssd_and_fullscreen_title_bar_and_pair_panel_header_avoid_overlap() 
     assert!(app.layout.controls_left.w > 0.0);
     assert_eq!(app.layout.controls.w, 0.0);
     let expected_flush_right = app.layout.window.right() - ISLAND_MARGIN - 6.0 - BUTTON;
-    assert!((app.layout.pair_button.x - expected_flush_right).abs() < 0.5);
+    assert!((app.layout.pair.button.x - expected_flush_right).abs() < 0.5);
     let limit_left_csd = pair_panel_header_right_limit(
         Rect::new(
-            app.layout.pair_panel.x,
-            app.layout.pair_panel.y,
-            app.layout.pair_panel.w,
+            app.layout.pair.panel.x,
+            app.layout.pair.panel.y,
+            app.layout.pair.panel.w,
             TOP_BAR,
         ),
-        app.layout.pair_button,
+        app.layout.pair.button,
         app.layout.controls,
     );
     assert!(
@@ -1370,7 +1370,7 @@ fn linux_csd_ssd_and_fullscreen_title_bar_and_pair_panel_header_avoid_overlap() 
     assert!(!app.window.controls);
     assert_eq!(app.layout.controls.w, 0.0);
     assert_eq!(app.layout.controls_left.w, 0.0);
-    assert!((app.layout.pair_button.x - expected_flush_right).abs() < 0.5);
+    assert!((app.layout.pair.button.x - expected_flush_right).abs() < 0.5);
 
     // 4. Linux 全屏（隐藏 CSD 按钮，但保留右上角 pair_button）。
     app.config.ui_native_title_bar = None;
@@ -1379,7 +1379,7 @@ fn linux_csd_ssd_and_fullscreen_title_bar_and_pair_panel_header_avoid_overlap() 
     layout_for_test(&mut app, 1280.0, 800.0);
     assert_eq!(app.layout.controls.w, 0.0);
     assert_eq!(app.layout.controls_left.w, 0.0);
-    assert!((app.layout.pair_button.x - expected_flush_right).abs() < 0.5);
+    assert!((app.layout.pair.button.x - expected_flush_right).abs() < 0.5);
 }
 
 #[cfg(target_os = "linux")]

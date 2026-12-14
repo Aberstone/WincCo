@@ -57,7 +57,7 @@ use workspace::sidebar::{
     draw_sidebar, draw_sidebar_button, draw_tree_overflow, draw_tree_overflow_closing,
     tree_overflow,
 };
-use workspace::top_bar::{draw_pair_button, draw_top_bar, draw_window_controls};
+use workspace::top_bar::{draw_top_bar, draw_window_controls};
 
 /// 新的结果还没有到达时，上一次的结果（搜索对话框的各处匹配、重新读取的日志）的不透明度。
 const STALE_ALPHA: f32 = 0.45;
@@ -215,8 +215,8 @@ pub fn draw(app: &mut App, frame: &mut Frame<'_>) {
     }
     terminal::draw_terminal(app, frame);
     // 最大化的 Git 面板盖在侧栏和编辑区上面：两者的圆角先修整好，面板再画在上面。
-    let bottom_full = app.git.panel.full && app.git_panel_shown();
-    if bottom_full {
+    let git_full = app.git.panel.full && app.git_panel_shown();
+    if git_full {
         round_editor_corners(app, frame);
         if layout.sidebar.right() > 0.0 {
             round_island(app, frame, layout.sidebar);
@@ -224,12 +224,12 @@ pub fn draw(app: &mut App, frame: &mut Frame<'_>) {
     }
     git::panel::draw_git_panel(app, frame);
     pair::panel::draw_pair_panel(app, frame);
-    // 侧栏开关、窗口级结对开关和窗口按钮画在所有岛之上（固定窗口坐标，收放动画期间原位不动）。
+    // 侧栏开关和窗口按钮画在终端之上：面板在右边、最大化且侧栏收起时伸到它们下面。
     draw_sidebar_button(app, frame);
-    draw_pair_button(app, frame);
+    pair::top_bar::draw_pair_button(app, frame);
     draw_window_controls(app, frame);
     draw_status(app, frame);
-    draw_island_corners(app, frame, !covered && !bottom_full, !bottom_full);
+    draw_island_corners(app, frame, !covered && !git_full, !git_full);
     draw_file_drop(app, frame);
     draw_tree_overflow_closing(app, frame);
     draw_tree_overflow(app, frame);
@@ -292,14 +292,13 @@ pub fn draw(app: &mut App, frame: &mut Frame<'_>) {
         return;
     }
 
-    // 工作区级结对模态框与面板下拉菜单仅在设置浮层未打开时绘制。
-    if !app.settings.open && app.pair.workspace_modal_open() {
-        pair::draw_workspace_modals(app, frame);
+    if pair::draw_workspace_modals(app, frame) {
         draw_modal(app, frame);
         return;
     }
 
-    // 设置浮层遮住整个窗口（侧栏、编辑区、面板、状态栏）；设置内打开的锚定下拉菜单绘制在设置卡片之上。
+    // 设置浮层遮住整个窗口（侧栏、编辑区、状态栏）；绘制后直接返回，不再绘制主界面的悬停提示。
+    // 关闭后淡出期间仍继续绘制（`SettingsState::motion`）。
     if app.settings.open {
         settings::draw(app, frame);
         pair::draw_settings_dropdowns(app, frame);
@@ -393,9 +392,7 @@ fn draw_island_corners(app: &App, frame: &mut Frame<'_>, editor: bool, sidebar: 
             round_island(app, frame, card);
         }
     }
-    if l.pair_panel.w > 0.0 && l.pair_panel.h > 0.0 {
-        round_island(app, frame, l.pair_panel);
-    }
+    pair::draw_panel_corners(app, frame);
     if l.git_panel.h > 0.0 {
         round_island(app, frame, l.git_panel);
     }
