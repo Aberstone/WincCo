@@ -2420,7 +2420,7 @@ impl App {
             && let Some((id, scroll_line, scroll_x)) = saved_scroll
             && let Some(doc) = self.editor.document_mut(id)
         {
-            doc.scroll_line = scroll_line;
+            crate::app::scroll::set_scroll_line(doc, scroll_line);
             doc.scroll_x = scroll_x;
         }
     }
@@ -3308,6 +3308,24 @@ impl App {
     #[must_use]
     pub(crate) fn pair_presences(&self) -> Option<&[PeerPresence; 2]> {
         self.pair.active_snapshot().map(|s| &s.presences)
+    }
+
+    /// 计算顶栏伙伴胶囊在当前字体下所需的总宽度（含间距与右侧标签间隔），供顶栏布局预留空间。
+    #[must_use]
+    pub(in crate::app) fn pair_top_bar_pills_reserved_width(&self) -> f32 {
+        if !self.pair_active() {
+            return 0.0;
+        }
+        let approx_char = self.fonts.ui_small * 0.62;
+        let w_a = (self.pair.peer_pill_label(PairPeer::AgentA).chars().count() as f32
+            * approx_char
+            + 26.0)
+            .ceil();
+        let w_b = (self.pair.peer_pill_label(PairPeer::AgentB).chars().count() as f32
+            * approx_char
+            + 26.0)
+            .ceil();
+        w_a + crate::layout::pair::PAIR_PILL_GAP + w_b + crate::theme::TAB_GAP + 4.0
     }
 }
 

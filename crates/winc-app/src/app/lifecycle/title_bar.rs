@@ -149,7 +149,7 @@ impl App {
             l.tabs.w = (end - l.tabs.x).max(0.0);
         }
         // 结对会话活跃时，在顶栏右端为两位伙伴在场胶囊留出空间。
-        let pair_w = crate::view::pair::top_bar::top_bar_pills_reserved_width(self);
+        let pair_w = self.pair_top_bar_pills_reserved_width();
         if pair_w > 0.0 {
             let l = &mut self.layout;
             l.tabs.w = (l.tabs.w - pair_w).max(0.0);
