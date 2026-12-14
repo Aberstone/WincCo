@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::Duration;
@@ -147,6 +148,19 @@ pub(crate) struct PairSnapshot {
     pub(crate) preview: Option<DeliveryPreview>,
 }
 
+/// 后台活跃会话向界面线程推送的增量状态更新（仅携带新增时间线条目，绝不整表克隆历史）。
+#[derive(Debug, Clone)]
+pub(crate) struct PairSessionDelta {
+    /// 当前会话生命周期状态。
+    pub(crate) state: PairSessionState,
+    /// 最新双轨实时状态（思考主导 + 实际编辑）。
+    pub(crate) dual_track: DualTrackState,
+    /// 最新两位伙伴在 `dev-worktree/` 坐标系中的实时协同在场状态。
+    pub(crate) presences: [PeerPresence; 2],
+    /// 自上次同步位置之后新追加的时间线条目（严格按 `seq` 单调递增）。
+    pub(crate) new_entries: Vec<TimelineEntry>,
+}
+
 /// 后台线程发回界面线程的通知消息。
 pub(crate) enum PairUiMessage {
     /// 本机 Codex 与/或 Antigravity 实时订阅/配额/模型遥测结果已就绪。
@@ -176,10 +190,10 @@ pub(crate) enum PairUiMessage {
         task_id: u64,
         snapshot: Box<PairSnapshot>,
     },
-    /// 指定任务的状态、时间线、双轨或在场状态更新，附带新同步写入 `dev-worktree/` 的绝对路径列表。
+    /// 指定任务的状态、双轨、在场状态与新增时间线条目增量更新，附带新同步写入 `dev-worktree/` 的绝对路径列表。
     Updated {
         task_id: u64,
-        snapshot: Box<PairSnapshot>,
+        delta: Box<PairSessionDelta>,
         dev_paths_changed: Vec<PathBuf>,
     },
     /// 指定任务的收尾验证完成，交付预览已就绪。
@@ -234,14 +248,48 @@ impl PairRuntimeHandle {
         let _ = self.tx.send(cmd);
     }
 
-    /// 非阻塞排空所有来自后台线程的消息。
+    /// 非阻塞排空所有来自后台线程的消息，并合并同一任务连续到达的增量更新。
     pub(crate) fn drain(&self) -> Vec<PairUiMessage> {
         let mut out = Vec::new();
         while let Ok(msg) = self.rx.try_recv() {
             out.push(msg);
         }
-        out
+        coalesce_ui_messages(out)
     }
+}
+
+/// 合并同一任务连续到达的 [`PairUiMessage::Updated`] 增量消息：
+/// 保留最新状态、双轨与在场信息，按序拼接新增时间线条目并去重同步文件路径。
+pub(crate) fn coalesce_ui_messages(messages: Vec<PairUiMessage>) -> Vec<PairUiMessage> {
+    let mut out: Vec<PairUiMessage> = Vec::with_capacity(messages.len());
+    for msg in messages {
+        match (out.last_mut(), msg) {
+            (
+                Some(PairUiMessage::Updated {
+                    task_id: prev_id,
+                    delta: prev_delta,
+                    dev_paths_changed: prev_paths,
+                }),
+                PairUiMessage::Updated {
+                    task_id,
+                    delta,
+                    dev_paths_changed,
+                },
+            ) if *prev_id == task_id => {
+                prev_delta.state = delta.state;
+                prev_delta.dual_track = delta.dual_track;
+                prev_delta.presences = delta.presences;
+                prev_delta.new_entries.extend(delta.new_entries);
+                for path in dev_paths_changed {
+                    if !prev_paths.contains(&path) {
+                        prev_paths.push(path);
+                    }
+                }
+            }
+            (_, other) => out.push(other),
+        }
+    }
+    out
 }
 
 impl Drop for PairRuntimeHandle {
@@ -260,6 +308,7 @@ struct RunningPair {
     last_timeline_len: usize,
     last_presences: [PeerPresence; 2],
     last_dual_track: DualTrackState,
+    last_state: PairSessionState,
 }
 
 impl RunningPair {
@@ -283,21 +332,43 @@ impl RunningPair {
         }
     }
 
-    /// 记录当前状态摘要，返回是否有可见变化需要通知界面线程。
-    fn take_changed(&mut self) -> bool {
+    /// 在发送完整 [`PairSnapshot`] 后同步本地追踪水位，避免后续增量重复发送已有时间线条目。
+    fn sync_tracking(&mut self) {
+        let [pa, pb] = self.session.all_peer_presences();
+        self.last_timeline_len = self.session.timeline().len();
+        self.last_presences = [pa.clone(), pb.clone()];
+        self.last_dual_track = self.session.dual_track().clone();
+        self.last_state = self.session.state();
+    }
+
+    /// 计算自上次发送以来的增量状态与新增时间线条目；若无可见变化且 `force == false` 则返回 `None`。
+    fn take_delta(&mut self, force: bool) -> Option<PairSessionDelta> {
         let [pa, pb] = self.session.all_peer_presences();
         let presences = [pa.clone(), pb.clone()];
         let dual_track = self.session.dual_track().clone();
-        let timeline_len = self.session.timeline().len();
-        let changed = timeline_len != self.last_timeline_len
+        let state = self.session.state();
+        let timeline = self.session.timeline();
+        let timeline_len = timeline.len();
+        let changed = force
+            || timeline_len != self.last_timeline_len
             || presences != self.last_presences
-            || dual_track != self.last_dual_track;
-        if changed {
-            self.last_timeline_len = timeline_len;
-            self.last_presences = presences;
-            self.last_dual_track = dual_track;
+            || dual_track != self.last_dual_track
+            || state != self.last_state;
+        if !changed {
+            return None;
         }
-        changed
+        let start = self.last_timeline_len.min(timeline_len);
+        let new_entries = timeline[start..].to_vec();
+        self.last_timeline_len = timeline_len;
+        self.last_presences = presences.clone();
+        self.last_dual_track = dual_track.clone();
+        self.last_state = state;
+        Some(PairSessionDelta {
+            state,
+            dual_track,
+            presences,
+            new_entries,
+        })
     }
 }
 
@@ -320,17 +391,18 @@ fn run_worker(
 ) {
     let mut running: HashMap<u64, RunningPair> = HashMap::new();
     let mut known_repo_roots: Vec<PathBuf> = Vec::new();
+    let wake_pending = Arc::new(AtomicBool::new(false));
     let mut remember_repo = |root: &Path| {
         if !known_repo_roots.iter().any(|p| p == root) {
             known_repo_roots.push(root.to_path_buf());
         }
     };
 
-    loop {
+    'worker: loop {
         let has_active = running
             .values()
             .any(|active| active.session.state() == PairSessionState::Active);
-        let cmd = if has_active {
+        let first_cmd = if has_active {
             match cmd_rx.recv_timeout(ACTIVE_POLL_INTERVAL) {
                 Ok(cmd) => Some(cmd),
                 Err(RecvTimeoutError::Timeout) => None,
@@ -343,7 +415,10 @@ fn run_worker(
             }
         };
 
-        if let Some(cmd) = cmd {
+        // 合并处理通道内所有已就绪指令（特别是高频流式事件触发的连续 `WakePoll`），
+        // 再统一执行一次活跃会话轮询，避免每个 chunk 重复轮询与重复推送 UI 消息。
+        let mut next_cmd = first_cmd;
+        while let Some(cmd) = next_cmd {
             match cmd {
                 PairCommand::Shutdown => {
                     for (_, active) in running.drain() {
@@ -359,7 +434,7 @@ fn run_worker(
                             &env,
                         );
                     }
-                    break;
+                    break 'worker;
                 }
                 PairCommand::RefreshTelemetry {
                     proxy: fresh_proxy,
@@ -500,11 +575,11 @@ fn run_worker(
                         verify_command,
                         &env,
                         &wake_tx,
-                        &proxy,
+                        &wake_pending,
                     ) {
                         Ok(mut active) => {
                             let snap = active.snapshot();
-                            active.take_changed();
+                            active.sync_tracking();
                             running.insert(task_id, active);
                             emit_ui(
                                 &ui_tx,
@@ -541,16 +616,17 @@ fn run_worker(
                     if let Some(active) = running.get_mut(&task_id) {
                         match active.session.send_user_prompt(&instruction, target) {
                             Ok(()) => {
-                                active.take_changed();
-                                emit_ui(
-                                    &ui_tx,
-                                    &proxy,
-                                    PairUiMessage::Updated {
-                                        task_id,
-                                        snapshot: Box::new(active.snapshot()),
-                                        dev_paths_changed: Vec::new(),
-                                    },
-                                );
+                                if let Some(delta) = active.take_delta(true) {
+                                    emit_ui(
+                                        &ui_tx,
+                                        &proxy,
+                                        PairUiMessage::Updated {
+                                            task_id,
+                                            delta: Box::new(delta),
+                                            dev_paths_changed: Vec::new(),
+                                        },
+                                    );
+                                }
                             }
                             Err(err) => emit_ui(
                                 &ui_tx,
@@ -577,16 +653,17 @@ fn run_worker(
                             target,
                         ) {
                             Ok(()) => {
-                                active.take_changed();
-                                emit_ui(
-                                    &ui_tx,
-                                    &proxy,
-                                    PairUiMessage::Updated {
-                                        task_id,
-                                        snapshot: Box::new(active.snapshot()),
-                                        dev_paths_changed: Vec::new(),
-                                    },
-                                );
+                                if let Some(delta) = active.take_delta(true) {
+                                    emit_ui(
+                                        &ui_tx,
+                                        &proxy,
+                                        PairUiMessage::Updated {
+                                            task_id,
+                                            delta: Box::new(delta),
+                                            dev_paths_changed: Vec::new(),
+                                        },
+                                    );
+                                }
                             }
                             Err(err) => emit_ui(
                                 &ui_tx,
@@ -608,7 +685,7 @@ fn run_worker(
                     if let Some(active) = running.get_mut(&task_id) {
                         match active.session.request_finish(test_command.as_deref()) {
                             Ok(preview) => {
-                                active.take_changed();
+                                active.sync_tracking();
                                 let snap = active.snapshot();
                                 emit_ui(
                                     &ui_tx,
@@ -621,7 +698,17 @@ fn run_worker(
                                 );
                             }
                             Err(err) => {
-                                active.take_changed();
+                                if let Some(delta) = active.take_delta(false) {
+                                    emit_ui(
+                                        &ui_tx,
+                                        &proxy,
+                                        PairUiMessage::Updated {
+                                            task_id,
+                                            delta: Box::new(delta),
+                                            dev_paths_changed: Vec::new(),
+                                        },
+                                    );
+                                }
                                 emit_ui(
                                     &ui_tx,
                                     &proxy,
@@ -642,7 +729,7 @@ fn run_worker(
                     if let Some(active) = running.get_mut(&task_id) {
                         match active.session.resume_development(extra_prompt.as_deref()) {
                             Ok(()) => {
-                                active.take_changed();
+                                active.sync_tracking();
                                 emit_ui(
                                     &ui_tx,
                                     &proxy,
@@ -742,7 +829,11 @@ fn run_worker(
                     );
                 }
             }
+            next_cmd = cmd_rx.try_recv().ok();
         }
+
+        // 在轮询前先清除合并标志，保证轮询期间新到达的流式事件能再次触发下一次唤醒。
+        wake_pending.swap(false, Ordering::AcqRel);
 
         let active_ids: Vec<u64> = running
             .iter()
@@ -804,7 +895,7 @@ fn start_pair_session(
     verify_command: Option<String>,
     env: &[(String, String)],
     wake_tx: &Sender<PairCommand>,
-    proxy: &Option<WindowProxy>,
+    wake_pending: &Arc<AtomicBool>,
 ) -> Result<RunningPair, wincco_pair::PairError> {
     let sandbox = PairSandbox::create_with_env(repo_root, base_ref, target_branch, None, env)?;
     let repo_has_root_co_soul = sandbox.dev_worktree().join(CO_SOUL_FILE_NAME).exists();
@@ -830,18 +921,19 @@ fn start_pair_session(
         });
     }
 
-    let make_wake = |wake_tx: Sender<PairCommand>, proxy: Option<WindowProxy>| {
+    let make_wake = |wake_tx: Sender<PairCommand>, wake_pending: Arc<AtomicBool>| {
         Arc::new(move || {
-            let _ = wake_tx.send(PairCommand::WakePoll);
-            if let Some(ref proxy) = proxy {
-                let _ = proxy.send_event(UserEvent::Pair);
+            if !wake_pending.swap(true, Ordering::AcqRel) {
+                let _ = wake_tx.send(PairCommand::WakePoll);
             }
         })
     };
 
-    let make_file_cb = |wake_tx: Sender<PairCommand>| {
+    let make_file_cb = |wake_tx: Sender<PairCommand>, wake_pending: Arc<AtomicBool>| {
         Arc::new(move |_path: &Path| {
-            let _ = wake_tx.send(PairCommand::WakePoll);
+            if !wake_pending.swap(true, Ordering::AcqRel) {
+                let _ = wake_tx.send(PairCommand::WakePoll);
+            }
         })
     };
 
@@ -853,8 +945,8 @@ fn start_pair_session(
         sandbox.agent_a_dir().to_path_buf(),
         env.to_vec(),
         Some(prompt_a),
-        Some(make_wake(wake_tx.clone(), proxy.clone())),
-        Some(make_file_cb(wake_tx.clone())),
+        Some(make_wake(wake_tx.clone(), Arc::clone(wake_pending))),
+        Some(make_file_cb(wake_tx.clone(), Arc::clone(wake_pending))),
     ) {
         Ok(agent) => agent,
         Err(err) => {
@@ -868,8 +960,8 @@ fn start_pair_session(
         sandbox.agent_b_dir().to_path_buf(),
         env.to_vec(),
         Some(prompt_b),
-        Some(make_wake(wake_tx.clone(), proxy.clone())),
-        Some(make_file_cb(wake_tx.clone())),
+        Some(make_wake(wake_tx.clone(), Arc::clone(wake_pending))),
+        Some(make_file_cb(wake_tx.clone(), Arc::clone(wake_pending))),
     ) {
         Ok(agent) => agent,
         Err(err) => {
@@ -898,6 +990,7 @@ fn start_pair_session(
     let [pa, pb] = session.all_peer_presences();
     let presences = [pa.clone(), pb.clone()];
     let dual_track = session.dual_track().clone();
+    let state = session.state();
     let timeline_len = session.timeline().len();
     Ok(RunningPair {
         session,
@@ -907,6 +1000,7 @@ fn start_pair_session(
         last_timeline_len: timeline_len,
         last_presences: presences,
         last_dual_track: dual_track,
+        last_state: state,
     })
 }
 
@@ -942,13 +1036,13 @@ fn sync_dev_saved(
             } else {
                 Vec::new()
             };
-            if active.take_changed() || !dev_paths_changed.is_empty() {
+            if let Some(delta) = active.take_delta(!dev_paths_changed.is_empty()) {
                 emit_ui(
                     ui_tx,
                     proxy,
                     PairUiMessage::Updated {
                         task_id,
-                        snapshot: Box::new(active.snapshot()),
+                        delta: Box::new(delta),
                         dev_paths_changed,
                     },
                 );
@@ -1021,13 +1115,13 @@ fn poll_active_session(
         }
     }
 
-    if active.take_changed() || !dev_paths_changed.is_empty() {
+    if let Some(delta) = active.take_delta(!dev_paths_changed.is_empty()) {
         emit_ui(
             ui_tx,
             proxy,
             PairUiMessage::Updated {
                 task_id,
-                snapshot: Box::new(active.snapshot()),
+                delta: Box::new(delta),
                 dev_paths_changed,
             },
         );
