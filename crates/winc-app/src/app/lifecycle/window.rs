@@ -498,6 +498,7 @@ impl App {
         self.place_preview_button();
         self.place_browser_button();
         self.place_run_button();
+        self.place_pair_pills();
         self.place_split();
         self.place_merge_panes();
         self.place_minimap();
@@ -562,6 +563,41 @@ impl App {
         let fx = &self.motion.module_fx;
         let share = fx.run_file.share(self.may_run_active_file());
         self.layout.run_file = self.take_tab_button(share);
+    }
+
+    /// 结对会话活跃且处于前台聚焦窗格时，在标签栏右端紧贴其余按钮左侧放置两位伙伴在场胶囊，
+    /// 并从 `layout.tabs.w` 中扣减实际宽度；空间不足时自动隐藏，不与标签、`+`、`⌄` 重叠。
+    pub(in crate::app) fn place_pair_pills(&mut self) {
+        self.layout.pair_pills = None;
+        let is_front_focused = self
+            .panes
+            .front
+            .is_none_or(|f| f == self.editor.panes.focused);
+        if !self.pair_active() || !is_front_focused || self.panes.drawing_background {
+            return;
+        }
+
+        let label_a = self.pair.peer_pill_label(wincco_pair::PairPeer::AgentA);
+        let label_b = self.pair.peer_pill_label(wincco_pair::PairPeer::AgentB);
+        let w_a = self.pair_pill_width(&label_a);
+        let w_b = self.pair_pill_width(&label_b);
+        let total_w = w_a + crate::layout::pair::PAIR_PILL_GAP + w_b;
+
+        let l = &mut self.layout;
+        // 与 `place_terminal_return` 一致，至少为标签栏保留 `BUTTON * 3.0`（>= `2 * BUTTON + 2 * TAB_GAP`），
+        // 确保溢出模式下 `+` 与 `⌄` 均有足够空间且绝不重叠；窄于该阈值时隐藏胶囊。
+        let min_tabs_w = BUTTON * 3.0;
+        if l.tabs.w < total_w + TAB_GAP + min_tabs_w {
+            return;
+        }
+
+        let right_edge = l.tabs.right();
+        let mut pills =
+            crate::layout::pair::layout_top_bar_peer_pills(l.tabs, right_edge, w_a, w_b);
+        // 在 `place_split` / `place_merge_panes` 收窄 `l.editor` 之前，捕获聚焦窗格完整的标签行裁剪区。
+        pills.clip = Rect::new(l.editor.x, l.tabs.y, l.editor.w, l.tabs.h);
+        l.pair_pills = Some(pills);
+        l.tabs.w = (l.tabs.w - total_w - TAB_GAP).max(0.0);
     }
 
     /// 在标签栏右端按出现的比例 `share`（0 到 1）留出一个按钮，标签栏让出该处，返回按钮的位置；

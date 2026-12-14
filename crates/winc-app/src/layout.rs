@@ -74,6 +74,8 @@ pub struct Layout {
     pub run_file: Rect,
     /// 终端或日志标签在标签栏右端的「移至面板」按钮；当前标签不是两者时为空矩形。
     pub terminal_return: Rect,
+    /// 结对会话活跃且处于前台聚焦窗格时，标签栏右端的两位伙伴在场胶囊排布；由 `App::place_editor_parts` 计算。
+    pub pair_pills: Option<crate::layout::pair::TopBarPeerPills>,
     /// 分栏模式下的预览区域，与源代码所在的编辑区分开。不分栏时为空矩形。
     pub split: Rect,
     /// 分栏预览时左右两半之间可拖动的范围，比分隔线两侧各宽出数个逻辑像素；不分栏时为空矩形。
@@ -251,6 +253,7 @@ impl Layout {
             browser: Rect::default(),
             run_file: Rect::default(),
             terminal_return: Rect::default(),
+            pair_pills: None,
             split: Rect::default(),
             split_divider: Rect::default(),
             editor,

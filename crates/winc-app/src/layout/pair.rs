@@ -5,12 +5,14 @@
 use cpui_render::Rect;
 use wincco_pair::PairPeer;
 
-use crate::theme::{TAB_GAP, TOP_BAR};
+use crate::theme::TAB_GAP;
 
 /// 顶栏伙伴在场胶囊的高度（逻辑像素）。
 pub const PAIR_PILL_H: f32 = 22.0;
 /// 顶栏两个伙伴胶囊之间的横向间距（逻辑像素）。
 pub const PAIR_PILL_GAP: f32 = 6.0;
+/// 单个顶栏伙伴胶囊除标签文字外的横向附加宽度（左内边距 7 + 圆点 6 + 圆点间距 6 + 右内边距 5，逻辑像素）。
+pub const PAIR_PILL_EXTRA_W: f32 = 24.0;
 /// 右侧停靠 `PairPanel` 顶栏内容相对窗口级按钮的水平安全间距（逻辑像素）。
 pub const PAIR_HEADER_RIGHT_GAP: f32 = 8.0;
 
@@ -53,21 +55,24 @@ pub struct TopBarPeerPills {
     pub pills: [TopBarPill; 2],
     /// 整组胶囊的最左端横坐标（供顶栏标签区在其左侧截断）。
     pub left: f32,
+    /// 聚焦窗格完整标签栏行的裁剪矩形（在 `place_split` / `place_merge_panes` 切分 `editor` 之前捕获）。
+    pub clip: Rect,
 }
 
-/// 在顶栏右端 `right_edge` 左侧放置两位伙伴的紧凑胶囊 `[● A · Codex]` `[● B · Agy]`。
+/// 在聚焦窗格标签栏 `tab_bar` 右端 `right_edge` 左侧放置两位伙伴的紧凑胶囊 `[● A · Codex]` `[● B · Agy]`。
 ///
-/// `width_a` 与 `width_b` 为按当前 UI 字体测得的两枚胶囊宽度；当顶栏剩余空间不足时仍按左边界裁剪。
+/// `width_a` 与 `width_b` 为按当前 UI 字体测得的两枚胶囊宽度；垂直位置对齐 `tab_bar`（兼容窗口顶栏与
+/// 上下分栏中的下方聚焦窗格标签栏），左边界按 `tab_bar.x` 钳制。
 #[must_use]
 pub fn layout_top_bar_peer_pills(
-    top_bar: Rect,
+    tab_bar: Rect,
     right_edge: f32,
     width_a: f32,
     width_b: f32,
 ) -> TopBarPeerPills {
-    let y = top_bar.y + ((TOP_BAR - PAIR_PILL_H) / 2.0).round();
-    let x_b = (right_edge - width_b).max(top_bar.x);
-    let x_a = (x_b - PAIR_PILL_GAP - width_a).max(top_bar.x);
+    let y = tab_bar.y + ((tab_bar.h - PAIR_PILL_H) / 2.0).round();
+    let x_b = (right_edge - width_b).max(tab_bar.x);
+    let x_a = (x_b - PAIR_PILL_GAP - width_a).max(tab_bar.x);
     TopBarPeerPills {
         pills: [
             TopBarPill {
@@ -80,6 +85,7 @@ pub fn layout_top_bar_peer_pills(
             },
         ],
         left: x_a - TAB_GAP,
+        clip: tab_bar,
     }
 }
 

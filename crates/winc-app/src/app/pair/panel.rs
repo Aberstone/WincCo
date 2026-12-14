@@ -652,6 +652,7 @@ impl App {
         if self.pair.tabs.iter().any(|t| t.id == id) {
             self.pair.active_tab_id = id;
             self.pair.modal = None;
+            self.relayout();
             self.request_redraw();
         }
     }
@@ -713,6 +714,7 @@ impl App {
         } else if self.pair.active_tab_id == id {
             let next_idx = idx.min(self.pair.tabs.len() - 1);
             self.pair.active_tab_id = self.pair.tabs[next_idx].id;
+            self.relayout();
         }
         self.request_redraw();
     }
