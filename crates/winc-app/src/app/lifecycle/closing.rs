@@ -579,6 +579,7 @@ impl App {
             if closing && self.editor.workspace.is_none() && self.editor.documents.is_empty() {
                 self.remember_session();
             }
+            self.pair_on_tabs_closed(closing, &taken);
             self.relayout();
             self.request_redraw();
         }

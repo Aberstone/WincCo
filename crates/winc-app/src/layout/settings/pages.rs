@@ -30,6 +30,8 @@ pub enum SettingsPage {
     Remote,
     /// AI：模型服务的地址、密钥、接口协议、调用的模型和超时时间。
     Ai,
+    /// Agent 结对：Agent 配置、模型、推理强度、Codex 速度档位与订阅用量；模块关闭时不列出。
+    Pair,
     /// 模块：可选模块的开关。
     Modules,
     /// 快捷键：只列出键位，不含设置项，整页由 [`KeysLayout`] 单独布局。
@@ -47,11 +49,13 @@ pub struct Modules {
     pub lsp: bool,
     /// 插件模块是否开启。
     pub plugins: bool,
+    /// Agent 结对模块是否开启。
+    pub pair: bool,
 }
 
 impl SettingsPage {
     /// 全部分类，顺序与分类栏从上到下的顺序一致。
-    pub const ALL: [SettingsPage; 15] = [
+    pub const ALL: [SettingsPage; 16] = [
         SettingsPage::General,
         SettingsPage::Appearance,
         SettingsPage::Editor,
@@ -64,6 +68,7 @@ impl SettingsPage {
         SettingsPage::Remote,
         SettingsPage::Plugins,
         SettingsPage::Ai,
+        SettingsPage::Pair,
         SettingsPage::Modules,
         SettingsPage::Keys,
         SettingsPage::About,
@@ -77,6 +82,7 @@ impl SettingsPage {
             SettingsPage::Remote => modules.remote,
             SettingsPage::LanguageServices => modules.lsp,
             SettingsPage::Plugins => modules.plugins,
+            SettingsPage::Pair => modules.pair,
             _ => true,
         })
     }
@@ -96,6 +102,7 @@ impl SettingsPage {
             SettingsPage::Terminal => t!("settings-page-terminal"),
             SettingsPage::Remote => t!("settings-page-remote"),
             SettingsPage::Ai => t!("settings-page-ai"),
+            SettingsPage::Pair => t!("pair-sidebar-tab"),
             SettingsPage::Modules => t!("settings-page-modules"),
             SettingsPage::Keys => t!("settings-page-keys"),
             SettingsPage::About => t!("settings-page-about"),
@@ -505,6 +512,7 @@ impl SettingsPage {
                 S::RemoteModule,
                 S::LspModule,
                 S::PluginsModule,
+                S::PairModule,
             ])],
             SettingsPage::Format => {
                 let tools = |ids: &[&'static str], make: fn(&'static str) -> Setting, add| {
@@ -551,6 +559,7 @@ impl SettingsPage {
                     group(servers_title, servers.chain([S::AddLspLanguage]).collect()),
                 ]
             }
+            SettingsPage::Pair => Vec::new(),
             SettingsPage::Keys => Vec::new(),
             SettingsPage::About => vec![
                 plain(vec![S::Version]),
@@ -579,6 +588,7 @@ impl SettingsPage {
         match self {
             SettingsPage::Keys => Setting::KeySearch,
             SettingsPage::Plugins => Setting::PluginSearch,
+            SettingsPage::Pair => Setting::PairSettings,
             page => page.sections(&Listed::default())[0].items[0],
         }
     }
@@ -785,7 +795,8 @@ impl Setting {
             | S::TerminalModule
             | S::RemoteModule
             | S::LspModule
-            | S::PluginsModule => SettingsPage::Modules,
+            | S::PluginsModule
+            | S::PairModule => SettingsPage::Modules,
             S::RemoteRememberPasswords | S::RemoteGitIdentity => SettingsPage::Remote,
             S::RemoteServerDir
             | S::RemoteEnv(_)
@@ -798,6 +809,7 @@ impl Setting {
                 SettingsPage::About
             }
             S::Community | S::Discord | S::Sponsor | S::License => SettingsPage::About,
+            S::PairSettings => SettingsPage::Pair,
             S::Keymap | S::KeyMatches | S::KeySearch => SettingsPage::Keys,
         }
     }
@@ -818,6 +830,8 @@ pub fn search_sections(query: &str, listed: &Listed, modules: Modules) -> Vec<Se
             keymap.into_iter().chain(commands).collect()
         } else if page == SettingsPage::Plugins {
             listed.search_plugins(whole, named)
+        } else if page == SettingsPage::Pair {
+            crate::layout::pair::search_pair_settings(whole, query)
         } else {
             let items = page.sections(listed).into_iter().flat_map(|section| {
                 let whole = whole || section.title.is_some_and(named);

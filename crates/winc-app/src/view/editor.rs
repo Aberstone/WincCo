@@ -102,6 +102,7 @@ pub(super) fn draw_editor(app: &mut App, frame: &mut Frame<'_>) {
     let area = app.layout.editor;
     if let Some(index) = frame.within(area, |frame| draw_surface(app, frame)) {
         draw_text_area(app, frame, index);
+        super::pair::editor_overlay::draw_pair_editor_overlay(app, frame, index);
     }
 }
 

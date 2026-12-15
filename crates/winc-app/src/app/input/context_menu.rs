@@ -209,6 +209,8 @@ pub enum MenuCommand {
     CopyAsPrompt,
     /// 编辑区：复制 `路径:行`。
     CopyReference,
+    /// 编辑区：将选中代码发送至结对伙伴。
+    PairSendSelection,
     Rename,
     Delete,
     /// 文件树里多选时：在编辑区打开选中的各个文件（目录跳过）；搜索结果里：打开这一行所在的

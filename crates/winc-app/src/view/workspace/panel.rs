@@ -947,6 +947,7 @@ pub(in crate::view) fn tooltip(app: &App) -> Option<(Rect, String)> {
             };
             Some((rect, with_key(label, Some(Action::GitShowLog))))
         }
+        Hover::Pair(hit) => crate::view::pair::top_bar::pair_tooltip(app, hit),
         Hover::Status(item @ crate::app::StatusItem::Remote) => {
             let rect = app.hits.status.iter().find(|(_, i)| *i == item)?.0;
             // 已打开远端目录时说明连着哪台主机。

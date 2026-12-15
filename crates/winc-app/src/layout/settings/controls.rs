@@ -218,6 +218,7 @@ impl Setting {
             | Setting::PluginCheckUpdates
             | Setting::Plugin(_)
             | Setting::PluginHeader(_)
+            | Setting::PairModule
             | Setting::RemoteRememberPasswords
             | Setting::RemoteGitIdentity
             | Setting::TerminalCursorBlinking
@@ -331,6 +332,7 @@ impl Setting {
             | Setting::License => SettingControl::Link,
             Setting::Updates
             | Setting::KeyMatches
+            | Setting::PairSettings
             | Setting::InstallPlugin
             | Setting::CommunityLoad
             | Setting::CommunityRefresh

@@ -447,6 +447,7 @@ impl App {
         self.settings.logo = None;
         self.settings.icons = None;
         self.ime.field_preedit.clear();
+        self.pair_on_settings_closed();
 
         self.set_recording(false);
         if matches!(
@@ -602,6 +603,7 @@ impl App {
             remote: self.motion.module_fx.remote.share(self.remote_enabled()),
             lsp: self.motion.module_fx.lsp.share(self.lsp_enabled()),
             plugins: self.plugins_enabled(),
+            pair: self.motion.module_fx.pair.share(self.pair_enabled()),
             editing: self.settings.editing.as_ref().map(|(s, _)| *s),
             nav_scroll: self.settings.nav_scroll,
             scroll: self.settings.scroll,
@@ -640,6 +642,7 @@ impl App {
             remote: self.remote_enabled(),
             lsp: self.lsp_enabled(),
             plugins: self.plugins_enabled(),
+            pair: self.pair_enabled(),
         }
     }
 
@@ -783,6 +786,7 @@ impl App {
             self.settings.scroll = 0.0;
             self.settings.error = self.broken_font(page);
         }
+        self.pair_on_settings_page(page);
         self.set_recording(false);
         let focus = if page == SettingsPage::Keys {
             Focus::KeySearch
@@ -1012,6 +1016,8 @@ impl App {
         if self.settings.selected.page() == SettingsPage::Keys {
             let keys = self.keys_layout();
             (keys.list, keys.max_scroll())
+        } else if let Some(area) = self.pair_settings_scroll_area() {
+            area
         } else {
             let layout = self.settings_layout();
             (layout.body, layout.max_scroll())

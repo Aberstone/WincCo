@@ -133,6 +133,9 @@ impl App {
         self.end_pane_hold_of(button);
         let pressed_tab = self.pointer.pressed_tab.take();
         let (x, y) = self.pointer.mouse;
+        if self.pair_on_settings_mouse_press(x, y, button) {
+            return;
+        }
         // 就地重命名期间的按下先确认重命名；等待应答时语言提示卡片上的按下不起作用：快速修复的
         // 编辑会被拒绝。
         if self.lsp_renaming() {
@@ -443,6 +446,10 @@ impl App {
             self.click_settings(x, y);
             return;
         }
+        if self.pair_on_workspace_mouse_press(x, y, button) {
+            return;
+        }
+
         // 全屏查看的图位于编辑区上层，落在其范围内的点击只由查看器处理。
         if self.diagram_view_mouse_down(x, y) {
             return;
@@ -507,7 +514,10 @@ impl App {
             Target::Picker => {
                 self.click_picker(x, y);
             }
-            Target::Scrollbar(bar @ (Scrollbar::Picker | Scrollbar::SearchResults), grab) => {
+            Target::Scrollbar(
+                bar @ (Scrollbar::Picker | Scrollbar::SearchResults | Scrollbar::PairTimeline),
+                grab,
+            ) => {
                 self.grab_scrollbar(bar, grab);
             }
             Target::SearchDialog(part) => self.press_search_dialog(part, x, y),
@@ -562,6 +572,7 @@ impl App {
             Target::Browser => self.open_in_browser(),
             Target::RunFile => self.run_active_file(),
             Target::PluginButton(bar, index) => self.press_plugin_button(bar, index),
+            Target::Pair(hit) => self.pair_click_target(hit),
             Target::MarkdownLink(link) => self.open_markdown_link(link),
             Target::MarkdownToc(target) => self.press_toc(target),
             Target::MarkdownText(_) => self.click_markdown(x, y),
@@ -936,7 +947,7 @@ impl App {
 
     /// 按下滚动条 `bar`，抓住滑块 `grab` 处开始拖；点在轨道上时滑块立即跳到鼠标处，
     /// 无需等待鼠标移动。
-    pub(super) fn grab_scrollbar(&mut self, bar: Scrollbar, grab: f32) {
+    pub(in crate::app) fn grab_scrollbar(&mut self, bar: Scrollbar, grab: f32) {
         self.settle_glides();
         self.pointer.drag = Drag::Scrollbar { bar, grab };
         let (x, y) = self.pointer.mouse;

@@ -201,9 +201,10 @@ pub fn run(args: &[String]) -> Result<bool, String> {
         })
         .unwrap_or_default();
     if args.iter().any(|a| a == "--check") {
-        let current = files
-            .iter()
-            .all(|(path, code)| std::fs::read_to_string(path).is_ok_and(|text| text == *code));
+        let current = files.iter().all(|(path, code)| {
+            std::fs::read_to_string(path)
+                .is_ok_and(|text| text.replace("\r\n", "\n") == code.replace("\r\n", "\n"))
+        });
         if !current || !stale.is_empty() {
             return Err("生成的元数据不是最新的，请运行 `cargo xtask syntax`".to_owned());
         }

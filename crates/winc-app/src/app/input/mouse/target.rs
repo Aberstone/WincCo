@@ -111,6 +111,7 @@ impl App {
             client.extend(self.window_control_areas().map(|(r, _)| r));
         }
         client.extend(self.tab_bar_controls());
+        self.pair_extend_caption_controls(&mut client);
         client.extend(self.background_tab_controls());
         client.extend(self.pane_divider_grips());
         client.extend(self.sidebar_tabs().iter().map(|(r, _)| *r));
@@ -162,6 +163,7 @@ impl App {
         if l.terminal_return.w > 0.0 {
             controls.push(l.terminal_return);
         }
+        self.pair_extend_tab_bar_controls(&mut controls);
         controls
     }
 
@@ -172,6 +174,7 @@ impl App {
             || self.overlays.has_dialog()
             || self.overlays.picker.open
             || self.panels.name_input.is_some()
+            || self.pair_modal_open()
     }
 
     /// 窗口内的提示框或菜单是否处于打开状态；二者位于最上层且为模态，打开期间下方的部件不响应鼠标。
@@ -226,6 +229,7 @@ impl App {
                 | Target::MarkdownHandle(_)
                 | Target::Minimap
                 | Target::Splitter
+                | Target::Pair(crate::app::pair::PairHover::Divider)
                 | Target::TerminalDivider(_)
                 | Target::GitPanel(crate::app::git::panel::PanelHit::Divider)
                 | Target::OutlineDivider
@@ -307,6 +311,7 @@ impl App {
             Target::Browser => Hover::Browser,
             Target::RunFile => Hover::RunFile,
             Target::PluginButton(bar, index) => Hover::PluginButton(bar, index),
+            Target::Pair(hit) => Hover::Pair(hit),
             Target::MarkdownLink(link) => Hover::MarkdownLink(link),
             Target::Suggest(row) => Hover::Suggest(row),
             Target::SelectionTool(tool) => Hover::SelectionTool(tool),
@@ -411,7 +416,7 @@ impl App {
             && matches!(self.target_at(x, y), Target::CombinedBody | Target::Diff(_))
     }
 
-    pub(super) fn target_at(&self, x: f32, y: f32) -> Target {
+    pub(in crate::app) fn target_at(&self, x: f32, y: f32) -> Target {
         if self.picker_chooses_form_base() {
             if let Some(target) = self.list_scrollbar_at(Scrollbar::Picker, x, y) {
                 return target;
@@ -433,6 +438,9 @@ impl App {
         }
         if let Some(control) = self.window_control_at(x, y) {
             return Target::WindowControl(control);
+        }
+        if let Some(target) = self.pair_chrome_target_at(x, y) {
+            return target;
         }
         // 最大化的 Git 面板盖住了编辑区：编辑区里的补全、选区工具、改动卡片和冲突按钮在面板下面，
         // 不响应；提示条、快速打开面板和查找对话框仍在面板上面。
@@ -630,6 +638,9 @@ impl App {
         if l.run_file.contains(x, y) && self.may_run_active_file() {
             return Target::RunFile;
         }
+        if let Some(target) = self.pair_pill_target_at(x, y, under_panel) {
+            return target;
+        }
         if l.terminal_return.contains(x, y) && self.editor.active().is_some_and(|doc| doc.terminal)
         {
             return Target::TerminalHeader(crate::app::terminal::HeaderHit::Panel);
@@ -708,6 +719,9 @@ impl App {
             return Target::TerminalListEdge(group);
         }
         if y < TOP_BAR_END {
+            if self.pair_blocks_top_bar_drag(x, y) {
+                return Target::Blocked;
+            }
             // 前台以外窗格的标签栏控件：按下时先切换到该窗格（见 `on_mouse_down`）。
             if self.background_tab_controls().any(|r| r.contains(x, y)) {
                 return Target::Blocked;
@@ -1150,7 +1164,7 @@ impl App {
 
 /// 窗口中某一点上最上层的可交互目标，见 [`App::target_at`]。
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) enum Target {
+pub(in crate::app) enum Target {
     /// 在文件中查找的对话框中的部位。
     SearchDialog(crate::app::workspace::search_dialog::DialogPart),
     /// 辅助栏的「搜索」标签中的部位。
@@ -1306,12 +1320,14 @@ pub(super) enum Target {
     CombinedBody,
     /// 终端中命令块的色带与吸顶的命令行。
     TerminalBlock(crate::app::terminal::BlockHit),
+    /// Agent 结对界面的窗口开关按钮、分隔条与顶栏伙伴胶囊。
+    Pair(crate::app::pair::PairHover),
     None,
 }
 
 /// Markdown 预览正文区域悬停时附带的提示目标。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::app::input::mouse) enum MarkdownTip {
+pub(in crate::app) enum MarkdownTip {
     /// 可编辑的预览中鼠标下的链接（单击放置光标，`⌘`/`Ctrl` 单击才打开）。
     Link(usize),
     /// 带有 `title` 属性的图片。

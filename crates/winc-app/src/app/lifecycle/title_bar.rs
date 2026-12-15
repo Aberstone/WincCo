@@ -134,6 +134,7 @@ impl App {
                 l.tabs.w = (end - l.tabs.x).max(0.0);
             }
         }
+        self.place_pair_window_button(top);
     }
 
     /// 顶栏左端一组窗口按钮的右端距窗口左边缘的距离（逻辑像素），与 `place_window_controls`

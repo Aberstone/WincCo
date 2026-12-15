@@ -113,7 +113,15 @@ impl App {
                 self.set_cursor_icon(resize_cursor(direction));
                 return;
             }
+            if let Some(icon) = self.pair_settings_cursor_icon(x, y) {
+                self.set_cursor_icon(icon);
+                return;
+            }
             self.update_settings_cursor(x, y);
+            return;
+        }
+        if let Some(icon) = self.pair_workspace_cursor(x, y, self.on_sidebar_splitter(x, y)) {
+            self.set_cursor_icon(icon);
             return;
         }
 
@@ -238,6 +246,7 @@ impl App {
         } else if matches!(
             self.pointer.drag,
             Drag::Splitter { .. }
+                | Drag::PairPanelDivider { .. }
                 | Drag::LogDivider { .. }
                 | Drag::LogBranches { .. }
                 | Drag::DiffFiles { .. }
@@ -246,6 +255,7 @@ impl App {
         ) || matches!(
             self.pointer.hover,
             Hover::Splitter
+                | Hover::Pair(crate::app::pair::PairHover::Divider)
                 | Hover::Log(crate::app::git::log::LogTarget::Divider)
                 | Hover::Log(crate::app::git::log::LogTarget::BranchesEdge)
                 | Hover::Log(crate::app::git::log::LogTarget::AuthorEdge)
@@ -269,8 +279,10 @@ impl App {
                     crate::app::preview::markdown::TocTarget::Heading(_)
                         | crate::app::preview::markdown::TocTarget::Pin
                 )
-        ) || matches!(target, Target::BlameOpen(_))
-            || matches!(target, Target::InlineBlame(_)) && self.command_held()
+        ) || matches!(
+            target,
+            Target::BlameOpen(_) | Target::Pair(crate::app::pair::PairHover::Pill(_))
+        ) || matches!(target, Target::InlineBlame(_)) && self.command_held()
             || self.terminal.link.is_some()
             || self.pointer.link.is_some()
             || matches!(target, Target::Panel(Hover::Panel(PanelButton::OpenFolder)))

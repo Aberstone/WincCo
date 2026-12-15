@@ -185,8 +185,13 @@ impl App {
             self.on_key_dialog(event, &base, cmd);
             return;
         }
+        // 设置浮层是模态的：打开期间只处理它自己的按键，其他快捷键不会传到下层。
         if self.settings.open {
             self.on_key_settings(event, &base, cmd);
+            return;
+        }
+        // 新建工作树对话框也是模态窗口。
+        if self.pair_on_key_input(event, modifier) {
             return;
         }
 
@@ -266,6 +271,7 @@ impl App {
             Focus::TerminalFind => self.on_key_terminal_find(event, &base, cmd),
             Focus::TerminalRename => self.on_key_terminal_rename(event, &base, cmd),
             Focus::TabRename => self.on_key_tab_rename(event, &base, cmd),
+            Focus::Pair => self.on_key_field(event, &base, cmd),
         }
     }
 

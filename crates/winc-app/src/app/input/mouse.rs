@@ -11,7 +11,7 @@ mod shortcut;
 mod target;
 mod text_drag;
 
-use target::*;
+pub(in crate::app) use target::Target;
 
 use std::time::Instant;
 
@@ -130,6 +130,7 @@ impl App {
             Drag::Splitter { .. }
                 | Drag::TerminalDivider { .. }
                 | Drag::GitPanelDivider { .. }
+                | Drag::PairPanelDivider { .. }
                 | Drag::SplitDivider { .. }
                 | Drag::PaneDivider { .. }
                 | Drag::TerminalSplit { .. }
@@ -187,6 +188,7 @@ impl App {
         self.overlays.alert.is_some()
             || self.popup().is_some()
             || self.overlays.form_dialog.is_some()
+            || self.pair.workspace_modal_open()
             || self.settings.open
             || (self.overlays.picker.open && self.layout.picker.contains(x, y))
     }
@@ -220,6 +222,9 @@ impl App {
             if self.scroll_log_refs_popover(x, y, dy) {
                 return;
             }
+        }
+        if self.pair_on_mouse_wheel(x, y, delta) {
+            return;
         }
         // 在文件中查找的对话框（或辅助栏的「搜索」）在鼠标下、上面没有盖着别的东西时才交给它：
         // 设置、对话框、提示框、菜单和命令面板都在它上面。

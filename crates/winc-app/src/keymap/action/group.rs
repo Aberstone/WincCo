@@ -355,7 +355,13 @@ impl Action {
             | Unsplit
             | NextPane
             | PreviousPane
-            | ToggleExpandedPane => Group::View,
+            | ToggleExpandedPane
+            | ShowPair
+            | CreatePair
+            | PairSendSelection
+            | PairFinish
+            | PairFollowA
+            | PairFollowB => Group::View,
         }
     }
 
@@ -467,6 +473,12 @@ impl Action {
             | Action::LspComplete
             | Action::LspCodeActions
             | Action::LspRename => Some(Module::Lsp),
+            Action::ShowPair
+            | Action::CreatePair
+            | Action::PairSendSelection
+            | Action::PairFinish
+            | Action::PairFollowA
+            | Action::PairFollowB => Some(Module::Pair),
             _ => None,
         }
     }

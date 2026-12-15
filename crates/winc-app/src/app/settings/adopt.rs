@@ -83,6 +83,7 @@ impl App {
             || old.plugins_settings != new.plugins_settings
             || old.plugins_dev != new.plugins_dev
             || old.plugins_check_updates != new.plugins_check_updates;
+        let pair_module = old.module_pair != new.module_pair;
         let inlays = old.lsp_inlay_hints != new.lsp_inlay_hints;
         let lsp_servers = old.lsp_servers != new.lsp_servers;
         let extension_languages = old.extension_languages != new.extension_languages;
@@ -222,6 +223,9 @@ impl App {
         }
         if lsp_module {
             self.lsp_module_changed();
+        }
+        if pair_module {
+            self.pair_module_changed();
         }
         if inlays {
             self.lsp_inlays_changed();

@@ -142,6 +142,9 @@ impl App {
         {
             return ScrollTarget::TerminalFind(self.field_at(x, y) == Some(Focus::TerminalFind));
         }
+        if self.in_pair_panel(x, y) {
+            return ScrollTarget::Nothing;
+        }
         // Git 面板最大化时盖在侧栏、编辑区和终端上面：先于它们判断。
         if self.in_git_panel(x, y) {
             let parts = self.log_parts();

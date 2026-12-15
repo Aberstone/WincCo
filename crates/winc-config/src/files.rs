@@ -65,7 +65,7 @@ pub(crate) fn import_missing(into: &Path, sources: [(Option<PathBuf>, &str); 2])
 
 /// 返回 winc 的配置目录：便携版为便携数据目录（见 [`portable_dir`]），否则为用户目录中的配置
 /// 目录，规则与 [`config_path`](crate::config_path) 相同；无法确定用户目录时返回 `None`。
-pub(crate) fn config_dir() -> Option<PathBuf> {
+pub fn config_dir() -> Option<PathBuf> {
     portable_dir().or_else(user_config_dir)
 }
 
@@ -197,7 +197,7 @@ fn simplify_verbatim(path: PathBuf) -> PathBuf {
 /// # Errors
 ///
 /// 目录创建失败、临时文件写入或落盘失败、改名失败时返回对应的 `std::io::Error`。
-pub(crate) fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+pub fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     write_atomic_as(path, text.as_bytes(), false)
 }
 

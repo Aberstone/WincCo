@@ -638,6 +638,24 @@ pub fn swap(frame: &mut Frame<'_>, center: (f32, f32), color: Color, clip: Rect)
     );
 }
 
+/// 绘制「Agent 结对」统一双人图标（`IconName::Users`，`fit(13.5, 19.0)`，带 `-0.5px` 光学居中补偿）。
+pub fn pair(frame: &mut Frame<'_>, (cx, cy): (f32, f32), color: Color, clip: Rect) {
+    draw(
+        frame,
+        Icon::Users,
+        (cx, cy - 0.5),
+        fit(13.5, 19.0),
+        STROKE,
+        color,
+        clip,
+    );
+}
+
+/// 绘制「GitHub Issue」圆圈图标（`IconName::Circle`，11 逻辑像素）。
+pub fn circle_outline(frame: &mut Frame<'_>, center: (f32, f32), color: Color, clip: Rect) {
+    draw(frame, Icon::Circle, center, 11.0, STROKE, color, clip);
+}
+
 /// 绘制小号分支图标，约 10×10：图形与 `git` 相同，用于状态栏与侧栏分支名旁的小号文字。
 pub fn branch_small(frame: &mut Frame<'_>, center: (f32, f32), color: Color, clip: Rect) {
     draw(frame, Icon::GitBranch, center, 10.08, 1.25, color, clip);

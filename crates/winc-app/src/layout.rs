@@ -16,6 +16,7 @@ use crate::theme::*;
 
 mod dialog;
 mod overlays;
+pub(crate) mod pair;
 mod plugin_input;
 mod settings;
 mod workspace;
@@ -113,6 +114,8 @@ pub struct Layout {
     pub git_panel: Rect,
     /// 编辑区和 Git 面板之间的间距：上下拖动调整面板的高度。
     pub git_divider: Rect,
+    /// Agent 结对界面的共享布局几何（窗口开关按钮、顶栏伙伴胶囊、右侧面板与分隔条）。
+    pub pair: crate::layout::pair::PairLayout,
 }
 
 impl Layout {
@@ -252,6 +255,7 @@ impl Layout {
             column: Rect::default(),
             git_panel: Rect::default(),
             git_divider: Rect::default(),
+            pair: Default::default(),
         }
     }
 
@@ -557,6 +561,8 @@ pub enum Scrollbar {
     CommitHistory,
     /// Git 面板中日志提交列表的竖直滚动条。
     GitPanel,
+    /// Agent 结对面板「实时结对」时间线列表的竖直滚动条。
+    PairTimeline,
     /// Git 日志左侧的分支面板。
     LogBranches,
     /// 终端面板的竖直滚动条（回滚缓冲）。

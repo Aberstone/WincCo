@@ -52,6 +52,7 @@ impl App {
         if self.tabs.width_lock.take().is_some() || self.preview.markdown.drag.clear_hover() {
             self.request_redraw();
         }
+        self.pair_on_cursor_left();
         self.set_hover(Hover::None);
     }
 
@@ -525,6 +526,7 @@ impl App {
         self.layout.minimap_row_height = (MINIMAP_ROW * scale).floor().max(2.0) / scale;
 
         self.place_git_panel();
+        self.place_pair_panel();
         self.place_terminal();
         self.place_docked_outline();
         self.place_window_controls();
@@ -597,6 +599,7 @@ impl App {
         self.place_browser_button();
         self.place_run_button();
         self.place_plugin_buttons();
+        self.place_pair_pills();
         self.place_split();
         self.place_merge_panes();
         self.place_minimap();

@@ -51,6 +51,8 @@ pub(crate) enum ScrollArea {
     CommitHistory,
     /// Git 面板中日志的提交列表。
     GitPanel,
+    /// Agent 结对面板「实时结对」时间线列表。
+    PairTimeline,
     /// 文件视图底部大纲的符号列表。
     Outline,
     /// Git 日志左侧的分支面板。
@@ -89,7 +91,7 @@ pub(crate) enum ScrollArea {
 
 impl ScrollArea {
     /// 全部区域，遍历时用。浮在其他区域之上的选择面板和查找对话框排在前面，悬停时先匹配。
-    const ALL: [ScrollArea; 29] = [
+    const ALL: [ScrollArea; 30] = [
         ScrollArea::Picker,
         ScrollArea::SearchResults,
         ScrollArea::Editor,
@@ -102,6 +104,7 @@ impl ScrollArea {
         ScrollArea::Commit,
         ScrollArea::CommitHistory,
         ScrollArea::GitPanel,
+        ScrollArea::PairTimeline,
         ScrollArea::Outline,
         ScrollArea::LogBranches,
         ScrollArea::Settings,
@@ -136,6 +139,7 @@ impl ScrollArea {
             ScrollArea::Commit => Some(Scrollbar::Commit),
             ScrollArea::CommitHistory => Some(Scrollbar::CommitHistory),
             ScrollArea::GitPanel => Some(Scrollbar::GitPanel),
+            ScrollArea::PairTimeline => Some(Scrollbar::PairTimeline),
             ScrollArea::Outline => Some(Scrollbar::Outline),
             ScrollArea::LogBranches => Some(Scrollbar::LogBranches),
             ScrollArea::Settings => Some(Scrollbar::Settings),
@@ -386,6 +390,7 @@ impl App {
         match bar {
             Scrollbar::Picker => self.picker_list_extent(),
             Scrollbar::SearchResults => self.search_results_extent(),
+            Scrollbar::PairTimeline => self.pair_timeline_extent(),
             _ => None,
         }
     }

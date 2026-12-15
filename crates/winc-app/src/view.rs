@@ -34,6 +34,7 @@ mod fields;
 mod find_bar;
 mod git;
 mod overlays;
+pub(crate) mod pair;
 mod plugin_buttons;
 mod plugin_input;
 mod popover;
@@ -159,8 +160,10 @@ pub fn draw(app: &mut App, frame: &mut Frame<'_>) {
     }
     if app.is_settings_window() {
         app.hits.clear();
+        app.pair.clear_hits();
         app.begin_scrollbars();
         settings::draw_standalone(app, frame);
+        pair::draw_settings_dropdowns(app, frame);
         draw_window_controls(app, frame);
         // Git 下载表单位于设置页上方，下载完成后的插件选择框和确认框仍在最上层。
         let dialog_open = app.overlays.form_dialog.is_some();
@@ -180,6 +183,7 @@ pub fn draw(app: &mut App, frame: &mut Frame<'_>) {
     // 上一帧没有绘制或内容已改变的语言提示卡片回到顶部，其中的选区清除。
     app.lsp_tips_settle();
     app.hits.clear();
+    app.pair.clear_hits();
     frame.base(&base(app));
     let layout = app.layout;
     app.panels.tree.overflow = tree_overflow(app, frame);
@@ -228,8 +232,10 @@ pub fn draw(app: &mut App, frame: &mut Frame<'_>) {
         }
     }
     git::panel::draw_git_panel(app, frame);
+    pair::panel::draw_pair_panel(app, frame);
     // 侧栏开关和窗口按钮画在终端之上：面板在右边、最大化且侧栏收起时伸到它们下面。
     draw_sidebar_button(app, frame);
+    pair::top_bar::draw_pair_button(app, frame);
     draw_window_controls(app, frame);
     draw_status(app, frame);
     draw_island_corners(app, frame, !covered && !git_full, !git_full);
@@ -295,10 +301,16 @@ pub fn draw(app: &mut App, frame: &mut Frame<'_>) {
         return;
     }
 
+    if pair::draw_workspace_modals(app, frame) {
+        draw_modal(app, frame);
+        return;
+    }
+
     // 设置浮层遮住整个窗口（侧栏、编辑区、状态栏）；绘制后直接返回，不再绘制主界面的悬停提示。
     // 关闭后淡出期间仍继续绘制（`SettingsState::motion`）。
     if app.settings.open {
         settings::draw(app, frame);
+        pair::draw_settings_dropdowns(app, frame);
         draw_over_settings(app, frame);
         return;
     }
@@ -389,6 +401,7 @@ fn draw_island_corners(app: &App, frame: &mut Frame<'_>, editor: bool, sidebar: 
             round_island(app, frame, card);
         }
     }
+    pair::draw_panel_corners(app, frame);
     if l.git_panel.h > 0.0 {
         round_island(app, frame, l.git_panel);
     }

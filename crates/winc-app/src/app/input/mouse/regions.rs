@@ -167,12 +167,16 @@ impl App {
     ///
     /// 点在卡片外面（遮罩上）时关闭设置，不会同时点到下方的内容。正在编辑时，点到输入框
     /// 以外的地方先离开输入框（见 [`App::settings_leave_field`]），再处理这次点击。
-    pub(super) fn click_settings(&mut self, x: f32, y: f32) {
+    pub(in crate::app) fn click_settings(&mut self, x: f32, y: f32) {
         let layout = self.settings_layout();
         let part = self.settings_part_at(x, y);
 
         if !layout.card.contains(x, y) {
             self.close_settings();
+            return;
+        }
+        // 「设置 › Agent 结对」页内控件（含标题栏面包屑与移除确认）优先于空白处拖动卡片/窗口。
+        if part.is_none() && self.pair_handle_settings_click(x, y, MouseButton::Left) {
             return;
         }
         // 顶部一条的空白处：独立窗口调用系统窗口拖动，浮层卡片拖动卡片，正在编辑的输入框保持不变。

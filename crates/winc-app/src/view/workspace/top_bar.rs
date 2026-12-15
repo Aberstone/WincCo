@@ -9,6 +9,7 @@ use crate::app::TabHit;
 /// 标签为胶囊形状，一直排到顶栏右端；右端不放按钮。
 pub(in crate::view) fn draw_top_bar(app: &mut App, frame: &mut Frame<'_>) {
     draw_tabs(app, frame);
+    super::pair::top_bar::draw_pair_top_bar_pills(app, frame);
 }
 
 /// 绘制顶栏两端的窗口按钮（最小化、最大化或还原、关闭），由应用绘制标题栏时才有。

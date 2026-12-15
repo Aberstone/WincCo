@@ -257,6 +257,7 @@ impl App {
             remote: true,
             lsp: true,
             plugins: true,
+            pair: true,
         };
         let mut changed = Vec::new();
         for setting in Setting::all(&self.settings.listed, modules) {

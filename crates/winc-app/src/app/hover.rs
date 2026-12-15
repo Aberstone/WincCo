@@ -156,6 +156,8 @@ pub enum Hover {
     Blame(usize),
     /// 行尾当前行追溯标注，参数为行序号（从 0 起）。
     InlineBlame(usize),
+    /// Agent 结对界面的窗口开关按钮、分隔条与顶栏伙伴胶囊。
+    Pair(pair::PairHover),
 }
 
 impl Hover {
@@ -186,6 +188,7 @@ impl Hover {
                         | StatusItem::Lsp
                         | StatusItem::Settings
                 )
+                | Hover::Pair(pair::PairHover::Button)
                 | Hover::StatusMessage
                 | Hover::Start(StartAction::Recent(_) | StartAction::RecentFile(_))
                 | Hover::TreeMore

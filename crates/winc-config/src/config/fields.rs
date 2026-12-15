@@ -163,6 +163,7 @@ pub(super) const SECTIONS: &[(&str, &[Field])] = &[
     ("files", FILES),
     ("lsp", LSP),
     ("plugins", super::plugins::PLUGINS),
+    ("pair", PAIR),
 ];
 
 pub(super) const PROJECT_SECTIONS: &[(&str, &[Field])] = &[
@@ -772,6 +773,9 @@ const TERMINAL: &[Field] = &[
         },
     },
 ];
+
+/// `pair` 一节：双智能体结对编程模块开关。
+const PAIR: &[Field] = &[bool_field!("enabled", module_pair)];
 
 /// `git` 一节。
 const GIT: &[Field] = &[

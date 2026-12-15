@@ -178,6 +178,7 @@ impl Setting {
             S::TerminalModule => "terminal.enabled",
             S::RemoteModule => "remote.enabled",
             S::LspModule => "lsp.enabled",
+            S::PairModule => "pair.enabled",
             S::RemoteRememberPasswords => "remote.rememberPasswords",
             S::RemoteGitIdentity => "remote.gitIdentity",
             S::RemoteServerDir => "remote.serverDir",
@@ -202,7 +203,7 @@ impl Setting {
             S::Website | S::Repository | S::Community | S::Discord | S::Sponsor | S::License => {
                 return None;
             }
-            S::KeySearch => return None,
+            S::KeySearch | S::PairSettings => return None,
             S::Keymap
             | S::KeyMatches
             | S::NewTheme(_)
@@ -469,6 +470,7 @@ impl Setting {
             Setting::TerminalModule => t!("settings-terminal-module"),
             Setting::RemoteModule => t!("settings-remote-module"),
             Setting::LspModule => t!("settings-lsp-module"),
+            Setting::PairModule => t!("pair-module-name"),
             Setting::RemoteRememberPasswords => t!("settings-remote-remember-passwords"),
             Setting::RemoteGitIdentity => t!("settings-remote-git-identity"),
             Setting::RemoteServerDir => t!("settings-host-server-dir"),
@@ -482,6 +484,7 @@ impl Setting {
             Setting::FileAssociations => t!("settings-file-associations"),
             Setting::ExportSettings => t!("settings-export"),
             Setting::ImportSettings => t!("settings-import"),
+            Setting::PairSettings => t!("pair-sidebar-tab"),
             Setting::KeySearch => t!("settings-key-search"),
             Setting::Keymap => t!("settings-keys-keymap"),
             Setting::KeyMatches => t!("settings-key-matches"),

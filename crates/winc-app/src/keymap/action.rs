@@ -517,6 +517,18 @@ pub enum Action {
     NextError,
     PreviousError,
     SendToTerminal,
+    /// 显示侧栏结对编程视图。
+    ShowPair,
+    /// 打开创建结对会话对话框。
+    CreatePair,
+    /// 将当前编辑器选区发送给结对伙伴。
+    PairSendSelection,
+    /// 完成结对开发并进入验证与分支交付预览。
+    PairFinish,
+    /// 切换跟随 Agent A。
+    PairFollowA,
+    /// 切换跟随 Agent B。
+    PairFollowB,
 }
 
 /// 可选模块。
@@ -534,6 +546,8 @@ pub enum Module {
     Lsp,
     /// 插件模块。
     Plugins,
+    /// 实时双智能体结对编程模块。
+    Pair,
 }
 
 impl Action {
